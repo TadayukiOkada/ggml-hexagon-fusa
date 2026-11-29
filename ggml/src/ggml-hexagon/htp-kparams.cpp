@@ -1005,32 +1005,44 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
-                uint32_t best_n_prefetch = 2;
-                uint32_t few_rows_group  = (src1_nrows > 1 && src1_nrows <= HTP_MM_HMX_MIN_NROWS) ? HTP_MM_FEW_ROWS_GROUP : 0;
-                for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
-                    htp_mm_hvx_vtcm_layout_build_ex(
-                        &L, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, d, false, false, few_rows_group
-                    );
-                    if (L.total_bytes <= vtcm_budget) {
-                        best_n_prefetch = d;
-                        break;
+                const uint32_t max_prefetch = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+                // the deepest weight prefetch whose layout for all rows fits, with the given output stage
+                auto pick_prefetch = [&](uint32_t group) {
+                    for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
+                        struct htp_mm_hvx_vtcm_layout Ld;
+                        htp_mm_hvx_vtcm_layout_build_ex(
+                            &Ld, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
+                            dst_row_size, src0->nb[1], act_elem_size, bias_row_size, d, false, false, group
+                        );
+                        if (Ld.total_bytes <= vtcm_budget) {
+                            return d;
+                        }
                     }
-                }
-
-                uint32_t m_chunk = 0;
-                bool     solved  = htp_mm_hvx_solve_vtcm_params(
-                    kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                    dst_row_size, src0->nb[1], act_elem_size, bias_row_size, best_n_prefetch, few_rows_group,
-                    vtcm_budget, &L, &m_chunk);
-                if (few_rows_group && (!solved || m_chunk < (uint32_t) src1_nrows)) {
-                    // the larger output stage costs the rows a chunk: use the 4 KB stage instead
-                    few_rows_group = 0;
-                    solved = htp_mm_hvx_solve_vtcm_params(
+                    return 2u;
+                };
+                auto solve = [&](uint32_t group, uint32_t d, struct htp_mm_hvx_vtcm_layout * Lo, uint32_t * mc) {
+                    return htp_mm_hvx_solve_vtcm_params(
                         kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, best_n_prefetch, 0,
-                        vtcm_budget, &L, &m_chunk);
+                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, d, group, vtcm_budget, Lo, mc);
+                };
+
+                uint32_t few_rows_group  = (src1_nrows > 1 && src1_nrows <= HTP_MM_HMX_MIN_NROWS) ? HTP_MM_FEW_ROWS_GROUP : 0;
+                uint32_t best_n_prefetch = pick_prefetch(few_rows_group);
+                uint32_t m_chunk         = 0;
+                bool     solved          = solve(few_rows_group, best_n_prefetch, &L, &m_chunk);
+                if (few_rows_group && (!solved || m_chunk < (uint32_t) src1_nrows)) {
+                    // the larger output stage costs rows per chunk: the 4 KB stage (with its own prefetch
+                    // depth) when it solves the matmul with more rows per chunk
+                    struct htp_mm_hvx_vtcm_layout L0;
+                    uint32_t       m_chunk0 = 0;
+                    const uint32_t d0       = pick_prefetch(0);
+                    if (solve(0, d0, &L0, &m_chunk0) && (!solved || m_chunk0 > m_chunk)) {
+                        few_rows_group  = 0;
+                        best_n_prefetch = d0;
+                        L               = L0;
+                        m_chunk         = m_chunk0;
+                        solved          = true;
+                    }
                 }
                 if (solved) {
                     kparams->few_rows_group = (uint8_t) few_rows_group;
