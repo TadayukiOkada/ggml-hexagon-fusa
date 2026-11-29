@@ -8,7 +8,7 @@
 # groups (default: all of the mode's, in this order)
 #   ops      device-tests.sh --ops (every supported op against the CPU)          --evk only
 #   long     device-tests.sh --long --leak (single ops of tens of ms), probed    --evk only
-#   compare  compare-packages.sh leak llm bench prefill asr sv servers vlm, one step at a time;
+#   compare  compare-packages.sh leak llm bench mtp lora prefill asr sv servers vlm, one step at a time;
 #            prefill, asr, servers and vlm probed on --evk (vlm on both cDSPs)
 #   extra    300 s NeMo CLI input and a Gemma prefill of about 2k tokens (new package), probed
 #            on --evk; on --fusa only the 300 s input, unprobed
@@ -102,7 +102,7 @@ for g in $groups; do
     long)
         doms=cdsp probe=1 run long long sh "$here/device-tests.sh" "$new" "$out/long" --long --leak ;;
     compare)
-        for s in ${STEPS:-leak llm bench prefill asr sv servers vlm}; do
+        for s in ${STEPS:-leak llm bench mtp lora prefill asr sv servers vlm}; do
             case $s in prefill|asr|servers) p=1 d=cdsp ;; vlm) p=1 d="cdsp cdsp1" ;; *) p=0 d=cdsp ;; esac
             doms=$d probe=$p run compare "$s" sh "$here/compare-packages.sh" "$new" "$old" "$kit" "$out/compare" "$s"
             if grep -Eq 'rc=-?[1-9]|alive=(nemo|sv)' "$out/compare/summary.txt"; then
