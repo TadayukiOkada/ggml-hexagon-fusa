@@ -968,7 +968,7 @@ static void htp_kparams_solve_hvx_mm(
 
     if (is_tiled) {
         kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-        kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        kparams->aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
 
         const bool k_align = (ne10 % htp_tensor_get_tile_k(wtype) == 0);
 
@@ -1338,7 +1338,7 @@ bool htp_kparams_solve_mmnx(
         if (opt_mm_select >= 1 && L.total_bytes <= vtcm_budget) {
             kparams->kernel_type       = hvx_ktype;
             kparams->tile_size         = htp_tensor_get_tile_size(wtype);
-            kparams->aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+            kparams->aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
             kparams->act_row_size      = act_row_size;
             kparams->vtcm_bias_size    = 0;
             kparams->vtcm_size         = L.total_bytes;
@@ -1722,7 +1722,7 @@ bool htp_kparams_solve_matmul_lora(
                 kparams->n_prefetch        = (uint8_t) d;
                 kparams->b_chunk_tiles     = (uint16_t) b_chunk;
                 kparams->tile_size         = (int32_t) htp_tensor_get_tile_size(wtype);
-                kparams->aligned_tile_size = (int32_t) htp_tensor_get_tile_padded_size(wtype);
+                kparams->aligned_tile_size = (int32_t) htp_mm_hvx_vtcm_tile_stride(wtype);
                 kparams->act_row_size      = (int32_t) act_row_size;
                 kparams->vtcm_size         = (int32_t) L_lora.total_bytes;
                 return true;

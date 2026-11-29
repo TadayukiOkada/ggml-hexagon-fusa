@@ -28,6 +28,15 @@ extern "C" {
 #define HTP_MM_WEIGHT_TILE_SIZE_Q2_0          HTP_TENSOR_TILE_SIZE_Q2_0
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q2_0  640
 
+// --- VTCM stride of weight tiles in the HVX kernels ---
+// Q4_0 tiles stay packed in VTCM (their DDR stride), so the weight DMA is one contiguous transfer
+// instead of 576-byte rows; the HVX Q4_0 kernels load them unaligned.
+#define HTP_MM_VTCM_TILE_STRIDE_Q4_0          HTP_TENSOR_TILE_SIZE_Q4_0
+
+static inline uint32_t htp_mm_hvx_vtcm_tile_stride(int type) {
+    return (type == HTP_TYPE_Q4_0) ? HTP_MM_VTCM_TILE_STRIDE_Q4_0 : htp_tensor_get_tile_padded_size(type);
+}
+
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_BLOCK_K             128
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152
@@ -683,9 +692,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
 
     if (is_fused_nx) {
-        uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
         uint32_t n_k_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        uint32_t tile_row_size = n_k_tiles * aligned_tile_size;
+        uint32_t tile_row_size = hex_round_up(n_k_tiles * aligned_tile_size, 128);
         size_t weight_sz_per_hvx = hex_round_up(n_prefetch * tile_row_size, 128);
 
         size_t tiled_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
@@ -705,9 +714,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
         act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
     } else if (is_matmul_id) {
         const size_t act_row_size_tiled = htp_mm_tiled_act_row_size(wtype, ne10);
-        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        const uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
         const uint32_t n_k_tiles         = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        const uint32_t tile_row_size     = n_k_tiles * aligned_tile_size;
+        const uint32_t tile_row_size     = hex_round_up(n_k_tiles * aligned_tile_size, 128);
         size_t src0_sz_per_hvx           = htp_mm_round_up(n_prefetch * tile_row_size, 256);
 
         act_sz = htp_mm_round_up(act_row_size_tiled * act_nrows, 256);
@@ -747,9 +756,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
             case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
             case HTP_MM_KERNEL_HVX_QUANT_ROW: {
                 size_t q_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
-                uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+                uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
                 uint32_t n_weight_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-                uint32_t tile_row_size = n_weight_tiles * aligned_tile_size;
+                uint32_t tile_row_size = hex_round_up(n_weight_tiles * aligned_tile_size, 128);
                 size_t tiled_vtcm_size = htp_mm_round_up(n_prefetch * tile_row_size, 256);
 
                 src0_sz = tiled_vtcm_size * n_hvx;
