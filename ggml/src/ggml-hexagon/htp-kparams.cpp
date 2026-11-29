@@ -318,8 +318,9 @@ static bool htp_flash_attn_is_hmx_eligible(
         return true;
     }
 
-    // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for Q8_0 KV decode.
-    if (k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0) {
+    // W8A8 HMX pads M=1 decode rows to 64, so HVX is much faster for Q8_0 KV decode. Without W8A8 the
+    // Q8_0 rows are decoded into FP16 tiles, and Q8_0 (or mixed) caches follow the F16 rules below.
+    if (opt_fa_select >= 3 && (k->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q8_0)) {
         return false;
     }
 
