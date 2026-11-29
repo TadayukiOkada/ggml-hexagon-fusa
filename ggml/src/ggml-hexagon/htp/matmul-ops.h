@@ -647,6 +647,17 @@ static inline void htp_mm_hmx_vtcm_layout_build(
     htp_mm_hmx_vtcm_layout_build_ex(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, 0, 0);
 }
 
+// 2 to HTP_MM_HMX_MIN_NROWS activation rows on the tiled HVX kernels: the outputs of up to
+// HTP_MM_FEW_ROWS_GROUP column tiles per HVX are staged in VTCM and written back once per group.
+#define HTP_MM_FEW_ROWS_GROUP 64
+
+static inline size_t htp_mm_few_rows_dst_bytes(uint32_t act_nrows, size_t dst_row_size, uint32_t n_hvx) {
+    const size_t tiles   = (dst_row_size / sizeof(float) + 31) / 32;
+    const size_t per_hvx = (tiles + n_hvx - 1) / n_hvx;
+    const size_t group   = per_hvx < HTP_MM_FEW_ROWS_GROUP ? per_hvx : HTP_MM_FEW_ROWS_GROUP;
+    return (size_t) act_nrows * group * 128;
+}
+
 static inline void htp_mm_hvx_vtcm_layout_build(
     struct htp_mm_hvx_vtcm_layout * L,
     int kernel_type,
@@ -683,7 +694,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
 
         size_t dst_per_hvx = (act_nrows == 1)
                            ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                           : hvx_dst_stage_bytes;
+                           : (act_nrows <= HTP_MM_HMX_MIN_NROWS
+                              ? hex_smax(htp_mm_few_rows_dst_bytes(act_nrows, dst_row_size, n_hvx), hvx_dst_stage_bytes)
+                              : hvx_dst_stage_bytes);
 
         src0_sz    = weight_sz_per_hvx * n_hvx; // shared single-weight prefetch buffer
         act_sz     = q_act_sz;                         // quantized activation buffer
@@ -744,7 +757,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
 
                 size_t dst_per_hvx = (act_nrows == 1)
                                    ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                                   : hvx_dst_stage_bytes;
+                                   : (act_nrows <= HTP_MM_HMX_MIN_NROWS
+                                      ? hex_smax(htp_mm_few_rows_dst_bytes(act_nrows, dst_row_size, n_hvx), hvx_dst_stage_bytes)
+                                      : hvx_dst_stage_bytes);
                 dst_sz = dst_per_hvx * n_hvx;
                 size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
                 act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
