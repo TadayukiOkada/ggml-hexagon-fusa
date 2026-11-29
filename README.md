@@ -254,7 +254,10 @@ divergence of the logits against the CPU backend on Wikitext-2, context 512, 32 
 With K and V both Q8_0, flash attention can run as W8A8 on HMX (queries and probabilities quantized to 8
 bits) or on FP16 HMX with the Q8_0 rows decoded straight into the tiles. On v73 the default is FP16
 HMX (`GGML_HEXAGON_FA_SELECT=2`); `3` selects W8A8 as upstream does with one HTP session. Decode does
-not use W8A8 in either mode. Other cache types are not affected.
+not use W8A8 in either mode. With `2`, decode with Q8_0 or mixed caches (for example K Q8_0, V Q5_0)
+chooses between HMX and HVX by the same rules as an F16 cache; with `3` it stays on HVX. On the EVK
+this raised tg32 at depth 12288 from 7.7 to 14.1 tokens/s (Qwen3-0.6B, Q8_0 cache) and from 5.9 to
+14.5 (K Q8_0, V Q5_0).
 
 Measured on the v73 EVK (Q4_0 weights; mean KL divergence of the logits against the CPU backend with
 an F16 cache on Wikitext-2, context 4096, 4 chunks; `llama-bench` pp512 at depth 4096 in tokens/s):

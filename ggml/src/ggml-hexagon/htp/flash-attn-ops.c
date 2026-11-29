@@ -4206,8 +4206,10 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
     const size_t   vd       = htp_tensor_get_row_size(v->type, DV);
 
     // K as the activation when the queries fit one row tile (the head dimension is a multiple of 64
-    // in every model seen; the padded Q tiles of other sizes keep the K weight tiles)
-    const bool k_rows = n_rows_g <= HMX_FP16_TILE_N_ROWS && g_br == HMX_FP16_TILE_N_ROWS && DK % 64 == 0;
+    // in every model seen; the padded Q tiles of other sizes keep the K weight tiles). Only from head
+    // dim 256: with 64 and 128 the K weight tiles decode faster here (v73 EVK, Llama-3.2-1B tg32 at
+    // depth 12288 +12%), with 256 K rows do (Qwen3.5-0.8B +4..6%).
+    const bool k_rows = DK >= 256 && n_rows_g <= HMX_FP16_TILE_N_ROWS && g_br == HMX_FP16_TILE_N_ROWS && DK % 64 == 0;
 
     // largest KV block (multiple of 64, at most 1024) whose buffers fit, chosen from the KV cache
     // rows and the most query rows this path takes: the same blocks, and so the same rounding of
