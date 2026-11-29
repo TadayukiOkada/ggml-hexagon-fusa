@@ -1537,7 +1537,7 @@ static void hvx_mm_lora_2d_tiled(const htp_thread_t * th, unsigned int nth, unsi
 
         const uint32_t ne01            = src_w->ne[1];
         const uint32_t tile_size       = htp_tensor_get_tile_size(src_w->type);
-        const uint32_t aligned_tile    = htp_tensor_get_tile_padded_size(src_w->type);
+        const uint32_t aligned_tile    = htp_mm_hvx_vtcm_tile_stride(src_w->type);
         const uint32_t n_k_tiles_w     = src_w->ne[0] / htp_tensor_get_tile_k(src_w->type);
         const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
         const uint32_t tile_row_vtcm   = hex_align_up(n_k_tiles_w * aligned_tile, 128);

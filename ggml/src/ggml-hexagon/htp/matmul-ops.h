@@ -28,6 +28,15 @@ extern "C" {
 #define HTP_MM_WEIGHT_TILE_SIZE_Q2_0          HTP_TENSOR_TILE_SIZE_Q2_0
 #define HTP_MM_WEIGHT_ALIGNED_TILE_SIZE_Q2_0  640
 
+// --- VTCM stride of weight tiles in the HVX kernels ---
+// Q4_0 tiles stay packed in VTCM (their DDR stride), so the weight DMA is one contiguous transfer
+// instead of 576-byte rows; the HVX Q4_0 kernels load them unaligned.
+#define HTP_MM_VTCM_TILE_STRIDE_Q4_0          HTP_TENSOR_TILE_SIZE_Q4_0
+
+static inline uint32_t htp_mm_hvx_vtcm_tile_stride(int type) {
+    return (type == HTP_TYPE_Q4_0) ? HTP_MM_VTCM_TILE_STRIDE_Q4_0 : htp_tensor_get_tile_padded_size(type);
+}
+
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_BLOCK_K             128
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152
@@ -117,6 +126,10 @@ struct htp_mm_kernel_params {
     uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
     uint8_t  n_weights;          // Number of weights for fused NX
     uint8_t  glu_op;             // HTP_OP_GLU_* for fused MUL_MAT_NX_GLU (0 if none)
+
+    uint8_t  few_rows_group;     // 2 to HTP_MM_HMX_MIN_NROWS rows on tiled HVX: output tiles staged per HVX
+                                 // (up to this many; 0 = the 4 KB stage), see htp_mm_few_rows_dst_bytes
+    uint8_t  reserved[3];
 
     int32_t  m_chunk;            // Row chunk size (M chunk)
     int32_t  n_chunk;            // Col chunk size (N chunk)
@@ -647,7 +660,22 @@ static inline void htp_mm_hmx_vtcm_layout_build(
     htp_mm_hmx_vtcm_layout_build_ex(L, kernel_type, wtype, k, mc, nc, group_size, pipeline, act_hvx, aligned_tile_size, bias_size, 0, 0);
 }
 
-static inline void htp_mm_hvx_vtcm_layout_build(
+// 2 to HTP_MM_HMX_MIN_NROWS activation rows on the tiled HVX kernels: the outputs of up to
+// few_rows_group (at most HTP_MM_FEW_ROWS_GROUP) column tiles per HVX are staged in VTCM and written
+// back once per group. The solvers try HTP_MM_FEW_ROWS_GROUP first and fall back to 0 (the 4 KB stage
+// every other row count uses) when the larger stage does not fit; the kernel sizes its groups from the
+// stage it gets, and the DSP rebuilds the layout with the group in the kernel params.
+#define HTP_MM_FEW_ROWS_GROUP 64
+
+static inline size_t htp_mm_few_rows_dst_bytes(uint32_t act_nrows, size_t dst_row_size, uint32_t n_hvx,
+                                               uint32_t few_rows_group) {
+    const size_t tiles   = (dst_row_size / sizeof(float) + 31) / 32;
+    const size_t per_hvx = (tiles + n_hvx - 1) / n_hvx;
+    const size_t group   = per_hvx < few_rows_group ? per_hvx : few_rows_group;
+    return (size_t) act_nrows * group * 128;
+}
+
+static inline void htp_mm_hvx_vtcm_layout_build_ex(
     struct htp_mm_hvx_vtcm_layout * L,
     int kernel_type,
     int wtype,
@@ -660,7 +688,8 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     size_t bias_row_size,
     uint32_t n_prefetch,
     bool is_matmul_id,
-    bool is_fused_nx
+    bool is_fused_nx,
+    uint32_t few_rows_group  // see HTP_MM_FEW_ROWS_GROUP
 ) {
     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
     const size_t hvx_dst_stage_bytes = 32u * 128u; // 4KB per HVX for DMA output staging
@@ -672,9 +701,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
 
     if (is_fused_nx) {
-        uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
         uint32_t n_k_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        uint32_t tile_row_size = n_k_tiles * aligned_tile_size;
+        uint32_t tile_row_size = hex_round_up(n_k_tiles * aligned_tile_size, 128);
         size_t weight_sz_per_hvx = hex_round_up(n_prefetch * tile_row_size, 128);
 
         size_t tiled_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
@@ -683,7 +712,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
 
         size_t dst_per_hvx = (act_nrows == 1)
                            ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                           : hvx_dst_stage_bytes;
+                           : (act_nrows <= HTP_MM_HMX_MIN_NROWS
+                              ? hex_smax(htp_mm_few_rows_dst_bytes(act_nrows, dst_row_size, n_hvx, few_rows_group), hvx_dst_stage_bytes)
+                              : hvx_dst_stage_bytes);
 
         src0_sz    = weight_sz_per_hvx * n_hvx; // shared single-weight prefetch buffer
         act_sz     = q_act_sz;                         // quantized activation buffer
@@ -692,9 +723,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
         act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
     } else if (is_matmul_id) {
         const size_t act_row_size_tiled = htp_mm_tiled_act_row_size(wtype, ne10);
-        const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+        const uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
         const uint32_t n_k_tiles         = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-        const uint32_t tile_row_size     = n_k_tiles * aligned_tile_size;
+        const uint32_t tile_row_size     = hex_round_up(n_k_tiles * aligned_tile_size, 128);
         size_t src0_sz_per_hvx           = htp_mm_round_up(n_prefetch * tile_row_size, 256);
 
         act_sz = htp_mm_round_up(act_row_size_tiled * act_nrows, 256);
@@ -734,9 +765,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
             case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
             case HTP_MM_KERNEL_HVX_QUANT_ROW: {
                 size_t q_act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
-                uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+                uint32_t aligned_tile_size = htp_mm_hvx_vtcm_tile_stride(wtype);
                 uint32_t n_weight_tiles = (ne10 + htp_tensor_get_tile_k(wtype) - 1) / htp_tensor_get_tile_k(wtype);
-                uint32_t tile_row_size = n_weight_tiles * aligned_tile_size;
+                uint32_t tile_row_size = hex_round_up(n_weight_tiles * aligned_tile_size, 128);
                 size_t tiled_vtcm_size = htp_mm_round_up(n_prefetch * tile_row_size, 256);
 
                 src0_sz = tiled_vtcm_size * n_hvx;
@@ -744,7 +775,9 @@ static inline void htp_mm_hvx_vtcm_layout_build(
 
                 size_t dst_per_hvx = (act_nrows == 1)
                                    ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                                   : hvx_dst_stage_bytes;
+                                   : (act_nrows <= HTP_MM_HMX_MIN_NROWS
+                                      ? hex_smax(htp_mm_few_rows_dst_bytes(act_nrows, dst_row_size, n_hvx, few_rows_group), hvx_dst_stage_bytes)
+                                      : hvx_dst_stage_bytes);
                 dst_sz = dst_per_hvx * n_hvx;
                 size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
                 act_raw_sz = hex_round_up(raw_row_size * act_nrows, 128);
@@ -781,6 +814,17 @@ static inline void htp_mm_hvx_vtcm_layout_build(
     L->total_bytes   = off_group_a + hex_smax(group_b_size, group_c_size);
 }
 
+// The layout without the few-row output stage (matmul-id, LoRA, F16/F32 and everything that does not
+// pass a group).
+static inline void htp_mm_hvx_vtcm_layout_build(
+    struct htp_mm_hvx_vtcm_layout * L, int kernel_type, int wtype, uint32_t ne10, uint32_t act_nrows,
+    uint32_t n_hvx, size_t dst_row_size, size_t src0_row_size, size_t act_elem_size, size_t bias_row_size,
+    uint32_t n_prefetch, bool is_matmul_id, bool is_fused_nx
+) {
+    htp_mm_hvx_vtcm_layout_build_ex(L, kernel_type, wtype, ne10, act_nrows, n_hvx, dst_row_size, src0_row_size,
+                                    act_elem_size, bias_row_size, n_prefetch, is_matmul_id, is_fused_nx, 0);
+}
+
 static inline bool htp_mm_hvx_solve_vtcm_params(
     int kernel_type,
     int wtype,
@@ -792,15 +836,16 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
     size_t act_elem_size,
     size_t bias_row_size,
     uint32_t n_prefetch,
+    uint32_t few_rows_group,
     size_t vtcm_budget,
     struct htp_mm_hvx_vtcm_layout * L_out,
     uint32_t * m_chunk_out
 ) {
     const size_t raw_elem_size = (act_elem_size == sizeof(__fp16)) ? sizeof(__fp16) : sizeof(float);
     struct htp_mm_hvx_vtcm_layout L;
-    htp_mm_hvx_vtcm_layout_build(
+    htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, act_nrows, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false, few_rows_group
     );
 
     if (L.total_bytes <= vtcm_budget) {
@@ -809,12 +854,10 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
         return true;
     }
 
+    // The fixed bytes are those of act_nrows rows. 2 to HTP_MM_HMX_MIN_NROWS rows stage more outputs
+    // than one row does, so when they leave no room a chunk of one row is still tried below.
     const size_t fixed_bytes = L.src0_bytes + L.bias_bytes + L.dst_bytes + L.lut_bytes;
-    if (vtcm_budget <= fixed_bytes) {
-        return false;
-    }
-
-    const size_t avail_act = vtcm_budget - fixed_bytes;
+    const size_t avail_act   = (vtcm_budget > fixed_bytes) ? vtcm_budget - fixed_bytes : 0;
     size_t row_size = 0;
     if (kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
         row_size = htp_mm_tiled_act_row_size(wtype, ne10);
@@ -840,27 +883,27 @@ static inline bool htp_mm_hvx_solve_vtcm_params(
         m_chunk = act_nrows;
     }
     if (m_chunk < 1) {
-        return false;
+        m_chunk = 1; // the layout check at the end decides
     }
 
-    htp_mm_hvx_vtcm_layout_build(
+    htp_mm_hvx_vtcm_layout_build_ex(
         &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+        dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false, few_rows_group
     );
 
     while (m_chunk > 2 && L.total_bytes > vtcm_budget) {
         m_chunk -= 2;
-        htp_mm_hvx_vtcm_layout_build(
+        htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false, few_rows_group
         );
     }
 
     if (m_chunk > 1 && L.total_bytes > vtcm_budget) {
         m_chunk = 1;
-        htp_mm_hvx_vtcm_layout_build(
+        htp_mm_hvx_vtcm_layout_build_ex(
             &L, kernel_type, wtype, ne10, m_chunk, n_hvx,
-            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false
+            dst_row_size, src0_row_size, raw_elem_size, bias_row_size, n_prefetch, false, false, few_rows_group
         );
     }
 
