@@ -65,14 +65,19 @@ if [ $ops -eq 1 ]; then
     # the fused-graph tests of tests/patches have names of their own, which the support run does not list
     # LORA_FUSION_UNFUSED: the LORA_FUSION cases with the chains left unfused (GGML_HEXAGON_LORA_UNFUSED),
     # the adapter weights flat on the flat-weight matmuls, as when a fused op does not fit
-    fused="F16_DIV_PRECISION FA_SINK_NORMALIZATION GDN_DECAY LORA_FUSION LORA_FUSION_UNFUSED MUL_MAT_ADD_RESIDUAL
+    # FLASH_ATTN_EXT_W8A8: FLASH_ATTN_EXT with GGML_HEXAGON_FA_SELECT=3 (W8A8 for Q8_0 K/V, not the v73 default)
+    fused="F16_DIV_PRECISION FA_SINK_NORMALIZATION FLASH_ATTN_EXT_W8A8 GDN_DECAY LORA_FUSION LORA_FUSION_UNFUSED MUL_MAT_ADD_RESIDUAL
         MUL_MAT_GLU MUL_MAT_SOFTCAP NORM_MUL_MAT RMS_NORM_ADD_SCALE RMS_NORM_ROPE"
     { grep -aoE '^  [A-Z_0-9]+\(' "$out/support.log" | tr -d ' ('; printf '%s\n' $fused; } | sort -u > "$out/ops.txt"
     echo "ops: $(wc -l < "$out/ops.txt")" | tee -a "$summary"
     ops_bad=0
     for op in $(cat "$out/ops.txt"); do
         o=${op%_UNFUSED}; unfused=0; [ "$o" != "$op" ] && unfused=1
-        GGML_HEXAGON_LORA_UNFUSED=$unfused GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "$o"
+        if [ "$op" = FLASH_ATTN_EXT_W8A8 ]; then
+            GGML_HEXAGON_FA_SELECT=3 GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o FLASH_ATTN_EXT
+        else
+            GGML_HEXAGON_LORA_UNFUSED=$unfused GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "$o"
+        fi
         rc=$?
         echo "test $op rc=$rc $(grep -aE '[0-9]+/[0-9]+ tests passed' "$out/test_$op.log" | tail -1 | tr -s ' ')" | tee -a "$summary"
         if [ $rc -ne 0 ]; then

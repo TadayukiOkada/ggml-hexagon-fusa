@@ -249,6 +249,24 @@ divergence of the logits against the CPU backend on Wikitext-2, context 512, 32 
 | Qwen3.5-0.8B | 0.0154 / 0.0054 | 3398 / 3114 |
 | Gemma-4-E2B | 0.0267 / 0.0184 | 4197 / 3634 |
 
+## Flash attention with Q8_0 caches
+
+With K and V both Q8_0, flash attention can run as W8A8 on HMX (queries and probabilities quantized to 8
+bits) or on FP16 HMX with the Q8_0 rows decoded straight into the tiles. On v73 the default is FP16
+HMX (`GGML_HEXAGON_FA_SELECT=2`); `3` selects W8A8 as upstream does with one HTP session. Decode does
+not use W8A8 in either mode. Other cache types are not affected.
+
+Measured on the v73 EVK (Q4_0 weights; mean KL divergence of the logits against the CPU backend with
+an F16 cache on Wikitext-2, context 4096, 4 chunks; `llama-bench` pp512 at depth 4096 in tokens/s):
+
+| Model | KLD F16 cache | KLD Q8_0 `3` / `2` | pp512 at depth 4096 `3` / `2` |
+|---|---|---|---|
+| Qwen3-0.6B | 0.0301 | 0.0403 / 0.0320 | 629 / 1174 |
+| Qwen3.5-0.8B | 0.0165 | 0.0180 / 0.0166 | 2030 / 2502 |
+| Gemma-4-E2B | 0.0271 | 0.0305 / 0.0275 | 2048 / 2479 |
+| Llama-3.2-1B | 0.0101 | 0.0131 / 0.0104 | 607 / 1196 |
+| LFM3-1.7B | 0.0212 | 0.0248 / 0.0224 | 1428 / 2173 |
+
 ## Speech recognition
 
 `GGML_HEXAGON_ASR=ON` (the `arm64-oe-linux-v73-fusa-asr` preset) also builds

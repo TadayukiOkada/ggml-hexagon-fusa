@@ -137,7 +137,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default, as upstream), 4 = 3 with post-GLU projections on FP16 HMX (more accurate, slower prefill), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
-int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_fa_select     = 3; // 3 = INT HMX W8A8 -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU (default on v73), 1 = HVX -> CPU, 0 = CPU
 int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
 int    opt_fa_q8_prep    = 1; // Q8_0 K/V decoded straight into the HMX FA tiles (0: dequantize to F16 first)
 int    opt_fa_mh         = 1; // 1 = HMX decode runs all KV heads per KV block, 0 = a head at a time
@@ -4349,9 +4349,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         opt_mm_select = 2;
         GGML_LOG_INFO("ggml-hex: defaulting MM_SELECT=2 on multi-session v73 hardware\n");
     }
-    if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
+    // v73: W8A8 flash attention (Q8_0 K and V) is slower in prefill and less accurate than FP16 HMX with
+    // the Q8_0 rows decoded into the tiles, so W8A8 FA is used only when FA_SELECT is set
+    if (!str_fa_select && hw_arch == 73) {
         opt_fa_select = 2;
-        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
+        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on v73 hardware\n");
     }
 
     if (str_profile) {
