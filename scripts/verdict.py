@@ -55,6 +55,8 @@ COMPARE_LINES = {
     "llm":     (2, 0),
     "bench":   (2, 0),
     "bench-abba": (4, 0),
+    "mtp":     (2, 0),
+    "lora":    (1, 0),
     "prefill": (0, 2),
     "asr":     (4, 1),
     "sv":      (8, 0),

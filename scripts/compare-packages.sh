@@ -9,6 +9,12 @@
 #   bench    llama-bench pp512 / tg128 on the same two models, old vs new
 #   bench-abba  llama-bench pp512 / tg128 -r 5 in the order old, new, new, old per model, so that
 #            drift over time cancels (scripts/verdict.py compares the means)
+#   mtp      llama-server, Gemma 4 E2B without and with its MTP drafter (draft-mtp, 1 draft token): the
+#            512-token prompt, 128 tokens greedy (ignore_eos), one warm-up and 3 timed requests; output and
+#            decode speed (and accepted drafts), old vs new. 2-4 row matmuls (the verify batch) dominate it
+#   lora     llama-server, Gemma 4 E2B with a LoRA adapter applied at runtime ($LORA, default
+#            <kit>/loras/gemma-4-E2B-lora.gguf), the same requests; output and decode speed, old vs new
+#            (mtp and lora write "bench" lines, so scripts/verdict.py checks their speed like bench)
 #   prefill  Qwen3-0.6B, a 12.7k-token prompt, flash attention on and off (new only)
 #   asr      run-asr.sh (streaming) on HTP0 and HTP1, old vs new, and a 60 s clip (new only)
 #   sv       run-sensevoice.sh --json on HTP0 and HTP1, 4 inputs, old vs new
@@ -37,6 +43,7 @@ M=$kit/models A=$kit/audio
 Q3=$M/Qwen3-0.6B-Q4_0.gguf Q35=$M/Qwen3.5-0.8B-Q4_0.gguf
 NM=$M/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf SM=$M/sensevoice-small-q8.gguf
 VL=$M/LFM2.5-VL-450M-Q4_0.gguf VLP=$M/mmproj-LFM2.5-VL-450m-Q8_0.gguf IMG=$kit/images/coco_000000002261.jpg
+G4=$M/gemma-4-E2B_q4_0-it.gguf G4D=$M/mtp-gemma-4-E2B-it-qat-Q4_0.gguf LORA=${LORA:-$kit/loras/gemma-4-E2B-lora.gguf}
 
 log() { echo "$*" | tee -a "$summary"; }
 md5() { md5sum < "$1" | cut -c1-12; }
@@ -56,6 +63,40 @@ for _ in range(180):
     except Exception: time.sleep(1)
 sys.exit(1)
 PY
+}
+
+g4_requests() { python3 - "$@" <<'PY'
+# prompt file, text out: one warm-up and 3 timed completions of 128 tokens; prints "tg128 <mean> [accept=a/b]"
+import json, sys, urllib.request
+prompt = open(sys.argv[1]).read()
+def once():
+    body = {"prompt": prompt, "n_predict": 128, "temperature": 0, "cache_prompt": False, "ignore_eos": True}
+    req = urllib.request.Request("http://127.0.0.1:8099/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=600))
+once()
+runs = [once() for _ in range(3)]
+open(sys.argv[2], "w").write(runs[0]["content"])
+tps = [r["timings"]["predicted_per_second"] for r in runs]
+acc = ""
+if "draft_n" in runs[0]["timings"]:
+    acc = " accept=%d/%d" % (sum(r["timings"].get("draft_n_accepted", 0) for r in runs), sum(r["timings"]["draft_n"] for r in runs))
+print("tg128 %.2f%s" % (sum(tps) / len(tps), acc))
+PY
+}
+g4_serve() { # version name extra-args...: one llama-server on HTP0, the timed requests, a "bench" line
+    v=$1 name=$2; shift 2
+    "$(pkg $v)/run.sh" llama-server -m "$G4" -ngl 99 -dev HTP0 -c 4096 -np 1 -t 8 -b 512 -ub 128 --no-cache-prompt \
+        --cache-ram 0 --no-webui --no-warmup "$@" --host 127.0.0.1 --port 8099 > "$out/${name}_$v.log" 2>&1 &
+    pid=$!
+    if ready http://127.0.0.1:8099/health; then
+        r=$(g4_requests "$kit/prompts/prompt512.txt" "$out/${name}_$v.txt" 2> "$out/${name}_$v.client.err"); rc=$?
+    else
+        r=""; rc=1
+    fi
+    kill $pid 2> /dev/null; wait $pid 2> /dev/null
+    h=$(md5 "$out/${name}_$v.txt" 2> /dev/null || echo none)
+    log "bench $v $name rc=$rc $r md5=$h $(same $name "$h" $v)"
+    sleep 5
 }
 
 log "new: $(head -1 "$new/BUILD_INFO.txt")"
@@ -87,6 +128,14 @@ for step in "$@"; do
                     > "$out/abba_${m}_${i}_$v.md" 2> "$out/abba_${m}_${i}_$v.err"
                 log "bench $v $m rc=$? $(grep -E '\| *(pp|tg)[0-9]+ ' "$out/abba_${m}_${i}_$v.md" | awk -F'|' '{gsub(/ /,"",$8); gsub(/^ +| +$/,"",$9); printf "%s %s  ", $8, $9}')"
                 sleep 10; done; done ;;
+    mtp)
+        for v in $(versions); do
+            g4_serve $v G4
+            g4_serve $v G4MTP1 -md "$G4D" --spec-type draft-mtp -devd HTP0 -ngld 99 --spec-draft-n-max 1
+        done ;;
+    lora)
+        [ -f "$LORA" ] || { log "lora rc=2 no adapter at $LORA (set LORA)"; continue; }
+        for v in $(versions); do g4_serve $v G4LORA --lora "$LORA"; done ;;
     prefill)
         for fa in on off; do
             timeout 900 "$new/run.sh" llama-completion -m "$Q3" -ngl 99 -dev HTP0 -no-cnv --temp 0 -n 4 -c 13312 -fa $fa \

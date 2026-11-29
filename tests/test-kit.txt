@@ -1,13 +1,15 @@
 # Test kit for scripts/compare-packages.sh and device-tests.sh --bench: file, size, SHA-256, use.
 # The files are not in this repository (model weights and recorded speech have their own terms);
-# any copy with the same SHA-256 works. Keep the layout: <kit>/models, <kit>/audio, <kit>/prompts, <kit>/images.
+# any copy with the same SHA-256 works. Keep the layout: <kit>/models, <kit>/loras, <kit>/audio, <kit>/prompts, <kit>/images.
 # 16 kHz mono PCM16 WAV for all audio.
 models/Qwen3-0.6B-Q4_0.gguf  382156480  33bcc57074ec7b6eada5a90651ee546ec0c2b271002c22baf9f1b2dd1e8f75cb  llm, bench, prefill
 models/Qwen3.5-0.8B-Q4_0.gguf  563036064  57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf  llm, bench (GATED_DELTA_NET)
 models/Qwen3.5-0.8B-Q4_K_M-AR-tool.gguf  529297472  e6a63cee6540f0f10489870603db553c4b4077f29dbc73d1d796755fb02f866e  llm, bench (accuracy candidate)
 models/Qwen3.5-0.8B-Q4_0-AR-tool.gguf  501452864  75ffce9e5e3332f585401ec9205ac847d79bba81b63e91fd2168100a59cb26f0  llm, bench (speed candidate)
 models/Llama-3.2-1B-Instruct-Q4_0.gguf  773025920  fa0390e7c043f89ae1847bd6682d748041a99d4ef3de0e0b27d33b6af97a8be8  device-tests.sh --bench
-models/gemma-4-E2B_q4_0-it.gguf  3349516256  fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634  device-tests.sh --bench (262144-token vocabulary)
+models/gemma-4-E2B_q4_0-it.gguf  3349516256  fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634  device-tests.sh --bench (262144-token vocabulary), mtp, lora (google/gemma-4-E2B-it-qat-q4_0-gguf)
+models/mtp-gemma-4-E2B-it-qat-Q4_0.gguf  59235872  5bef2b7778cecc95214b9a917507023f1156a4e74233b84996b9ce9c2efbca07  mtp: the MTP drafter of Gemma 4 E2B (QAT assistant converted to Q4_0)
+loras/gemma-4-E2B-lora.gguf  48345056  52ebc02be32dc83e6b48fc407a5c12bc840dbc858eebaa703a5754305d2e90c8  lora: an F16 LoRA adapter for Gemma 4 E2B (not public; any adapter for this model works with LORA=<file>, with other speeds and outputs)
 models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf  742090464  3fc991d3badad7277c11030a7519832cddaf2057aafed6d4b25147e953a070b1  asr, servers (NeMo-Speech.cpp)
 models/sensevoice-small-q8.gguf  254208320  4ae45c94422de949b387e2e0fb10d7e14e4c42c69db30c3444ecc7d4b844b7c5  sv, servers (SenseVoice)
 models/fsmn-vad.gguf  1720512  1270f2559c495f4e7b6e739541151027d360761a3fda43fc147034f5719f5479  run-sensevoice.sh --vad
