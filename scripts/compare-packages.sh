@@ -126,21 +126,28 @@ g4_serve() { # version name plain|draft extra-args...: one llama-server on HTP0,
     v=$1 name=$2 mode=$3; shift 3
     rm -f "$out/${name}_$v.txt"
     if port_busy 8099; then
+        same $name none $v > /dev/null   # the old package's value is recorded even when it fails
         log "bench $v $name rc=5 port 8099 in use before the start"
         return
     fi
     "$(pkg $v)/run.sh" llama-server -m "$G4" -ngl 99 -dev HTP0 -c 4096 -np 1 -t 8 -b 512 -ub 128 --no-cache-prompt \
         --cache-ram 0 --no-webui --no-warmup "$@" --host 127.0.0.1 --port 8099 > "$out/${name}_$v.log" 2>&1 &
     pid=$!
+    trap 'stop $pid; exit 130' INT TERM   # an interrupted run does not leave the server on HTP0 and port 8099
     if ready_pid $pid http://127.0.0.1:8099/health; then
         r=$(g4_requests "$kit/prompts/prompt512.txt" "$out/${name}_$v.txt" $mode 2> "$out/${name}_$v.client.err"); rc=$?
     else
         r=""; rc=1
     fi
     stop $pid
+    trap - INT TERM
     [ -z "$alive" ] || [ $rc -ne 0 ] || rc=4
-    if [ -s "$out/${name}_$v.txt" ]; then h=$(md5 "$out/${name}_$v.txt"); else h=none; fi
-    log "bench $v $name rc=$rc $r md5=$h $(same $name "$h" $v)$alive"
+    if [ -s "$out/${name}_$v.txt" ]; then
+        h=$(md5 "$out/${name}_$v.txt"); c=$(same $name "$h" $v)
+    else
+        h=none c=""; same $name none $v > /dev/null   # no output: nothing to compare
+    fi
+    log "bench $v $name rc=$rc $r md5=$h $c$alive"
     sleep 5
 }
 
@@ -257,4 +264,4 @@ YAML
     *) log "unknown step $step"; exit 2 ;;
     esac
 done
-rm -f "$out"/.llm_* "$out"/.asr_* "$out"/.sv_*
+rm -f "$out"/.llm_* "$out"/.asr_* "$out"/.sv_* "$out"/.G4*
