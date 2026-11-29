@@ -10,11 +10,15 @@
 #   bench-abba  llama-bench pp512 / tg128 -r 5 in the order old, new, new, old per model, so that
 #            drift over time cancels (scripts/verdict.py compares the means)
 #   mtp      llama-server, Gemma 4 E2B without and with its MTP drafter (draft-mtp, 1 draft token): the
-#            512-token prompt, 128 tokens greedy (ignore_eos), one warm-up and 3 timed requests; output and
-#            decode speed (and accepted drafts), old vs new. 2-4 row matmuls (the verify batch) dominate it
+#            prompt of <kit>/prompts/prompt512.txt (the line logs its token count), 128 tokens greedy
+#            (ignore_eos), one warm-up and 3 timed requests; the output of all three, decode speed and
+#            accepted drafts, old vs new. Each timed request must generate 128 tokens and, with the drafter,
+#            draft at least one. 2-4 row matmuls (the verify batch) dominate it
 #   lora     llama-server, Gemma 4 E2B with a LoRA adapter applied at runtime ($LORA, default
-#            <kit>/loras/gemma-4-E2B-lora.gguf), the same requests; output and decode speed, old vs new
-#            (mtp and lora write "bench" lines, so scripts/verdict.py checks their speed like bench)
+#            <kit>/loras/gemma-4-E2B-lora.gguf), the same requests and checks; output and decode speed, old
+#            vs new. mtp and lora write "bench" lines, so scripts/verdict.py checks their speed like bench;
+#            another server on port 8099 before the start, or the server still running 30 s after SIGTERM,
+#            fails the line
 #   prefill  Qwen3-0.6B, a 12.7k-token prompt, flash attention on and off (new only)
 #   asr      run-asr.sh (streaming) on HTP0 and HTP1, old vs new, and a 60 s clip (new only)
 #   sv       run-sensevoice.sh --json on HTP0 and HTP1, 4 inputs, old vs new
@@ -66,36 +70,77 @@ PY
 }
 
 g4_requests() { python3 - "$@" <<'PY'
-# prompt file, text out: one warm-up and 3 timed completions of 128 tokens; prints "tg128 <mean> [accept=a/b]"
+# prompt file, text out, plain|draft: one warm-up and 3 timed completions of 128 tokens; writes the three
+# outputs, prints "tg128 <mean> prompt=<tokens> [accept=a/b]"; exit 1 when a timed request generated other
+# than 128 tokens or (draft) drafted none
 import json, sys, urllib.request
 prompt = open(sys.argv[1]).read()
+draft = sys.argv[3] == "draft"
 def once():
     body = {"prompt": prompt, "n_predict": 128, "temperature": 0, "cache_prompt": False, "ignore_eos": True}
     req = urllib.request.Request("http://127.0.0.1:8099/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(req, timeout=600))
 once()
 runs = [once() for _ in range(3)]
-open(sys.argv[2], "w").write(runs[0]["content"])
-tps = [r["timings"]["predicted_per_second"] for r in runs]
-acc = ""
-if "draft_n" in runs[0]["timings"]:
-    acc = " accept=%d/%d" % (sum(r["timings"].get("draft_n_accepted", 0) for r in runs), sum(r["timings"]["draft_n"] for r in runs))
-print("tg128 %.2f%s" % (sum(tps) / len(tps), acc))
+with open(sys.argv[2], "w") as f:
+    for i, r in enumerate(runs):
+        f.write("=== request %d\n%s\n" % (i + 1, r["content"]))
+t = [r["timings"] for r in runs]
+bad = ["request %d generated %s tokens" % (i + 1, x.get("predicted_n")) for i, x in enumerate(t) if x.get("predicted_n") != 128]
+if draft:
+    bad += ["request %d drafted no token" % (i + 1) for i, x in enumerate(t) if x.get("draft_n", 0) <= 0]
+line = "tg128 %.2f prompt=%d" % (sum(x["predicted_per_second"] for x in t) / len(t), t[0].get("prompt_n", -1))
+if draft:
+    line += " accept=%d/%d" % (sum(x.get("draft_n_accepted", 0) for x in t), sum(x.get("draft_n", 0) for x in t))
+print(line)
+if bad:
+    print("; ".join(bad), file=sys.stderr)
+    sys.exit(1)
 PY
 }
-g4_serve() { # version name extra-args...: one llama-server on HTP0, the timed requests, a "bench" line
-    v=$1 name=$2; shift 2
+port_busy() { python3 -c 'import socket, sys; s = socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$1"; }
+ready_pid() { python3 - "$@" <<'PY'
+# pid url: 0 when url answers, 2 when pid is gone first, 1 after 180 s
+import os, sys, time, urllib.request
+pid, url = int(sys.argv[1]), sys.argv[2]
+for _ in range(180):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        sys.exit(2)
+    try:
+        urllib.request.urlopen(url, timeout=2).read()
+        sys.exit(0)
+    except Exception:
+        time.sleep(1)
+sys.exit(1)
+PY
+}
+stop() { # pid: SIGTERM, then up to 30 s; sets alive=" alive=<pid>" when it is still running (no SIGKILL).
+    # Not in $(...): only this shell reaps its child, a subshell sees the exited server as a zombie
+    kill "$1" 2> /dev/null; i=0
+    while [ $i -lt 30 ] && kill -0 "$1" 2> /dev/null; do sleep 1; i=$((i + 1)); done
+    if kill -0 "$1" 2> /dev/null; then alive=" alive=$1"; else alive=""; wait "$1" 2> /dev/null; fi
+}
+g4_serve() { # version name plain|draft extra-args...: one llama-server on HTP0, the timed requests, a "bench" line
+    v=$1 name=$2 mode=$3; shift 3
+    rm -f "$out/${name}_$v.txt"
+    if port_busy 8099; then
+        log "bench $v $name rc=5 port 8099 in use before the start"
+        return
+    fi
     "$(pkg $v)/run.sh" llama-server -m "$G4" -ngl 99 -dev HTP0 -c 4096 -np 1 -t 8 -b 512 -ub 128 --no-cache-prompt \
         --cache-ram 0 --no-webui --no-warmup "$@" --host 127.0.0.1 --port 8099 > "$out/${name}_$v.log" 2>&1 &
     pid=$!
-    if ready http://127.0.0.1:8099/health; then
-        r=$(g4_requests "$kit/prompts/prompt512.txt" "$out/${name}_$v.txt" 2> "$out/${name}_$v.client.err"); rc=$?
+    if ready_pid $pid http://127.0.0.1:8099/health; then
+        r=$(g4_requests "$kit/prompts/prompt512.txt" "$out/${name}_$v.txt" $mode 2> "$out/${name}_$v.client.err"); rc=$?
     else
         r=""; rc=1
     fi
-    kill $pid 2> /dev/null; wait $pid 2> /dev/null
-    h=$(md5 "$out/${name}_$v.txt" 2> /dev/null || echo none)
-    log "bench $v $name rc=$rc $r md5=$h $(same $name "$h" $v)"
+    stop $pid
+    [ -z "$alive" ] || [ $rc -ne 0 ] || rc=4
+    if [ -s "$out/${name}_$v.txt" ]; then h=$(md5 "$out/${name}_$v.txt"); else h=none; fi
+    log "bench $v $name rc=$rc $r md5=$h $(same $name "$h" $v)$alive"
     sleep 5
 }
 
@@ -130,12 +175,15 @@ for step in "$@"; do
                 sleep 10; done; done ;;
     mtp)
         for v in $(versions); do
-            g4_serve $v G4
-            g4_serve $v G4MTP1 -md "$G4D" --spec-type draft-mtp -devd HTP0 -ngld 99 --spec-draft-n-max 1
+            g4_serve $v G4 plain
+            g4_serve $v G4MTP1 draft -md "$G4D" --spec-type draft-mtp -devd HTP0 -ngld 99 --spec-draft-n-max 1
         done ;;
     lora)
-        [ -f "$LORA" ] || { log "lora rc=2 no adapter at $LORA (set LORA)"; continue; }
-        for v in $(versions); do g4_serve $v G4LORA --lora "$LORA"; done ;;
+        if [ ! -f "$LORA" ]; then
+            for v in $(versions); do log "bench $v G4LORA rc=2 no adapter at $LORA (set LORA)"; done
+            continue
+        fi
+        for v in $(versions); do g4_serve $v G4LORA plain --lora "$LORA"; done ;;
     prefill)
         for fa in on off; do
             timeout 900 "$new/run.sh" llama-completion -m "$Q3" -ngl 99 -dev HTP0 -no-cnv --temp 0 -n 4 -c 13312 -fa $fa \
