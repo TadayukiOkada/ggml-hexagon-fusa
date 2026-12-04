@@ -251,7 +251,7 @@ static inline void get_src_y_window(
         const uint32_t y1 = ly[last_oy];
         *out_src_y_start = y0;
         *out_src_y_count = y1 - y0 + 1;
-    } else if (htp_upscale_is_separable(p->mode, p->antialias)) {
+    } else if (htp_upscale_is_separable(p->mode, (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) != 0)) {
         const struct upscale_sep_y * ly = (const struct upscale_sep_y *) lut_y;
         const int32_t y0 = ly[dst_y_start].y_min;
         const int32_t y1 = ly[last_oy].y_max;
@@ -856,7 +856,7 @@ int op_upscale(struct htp_ops_context * octx) {
     }
 
     size_t lut_x_size, lut_y_size, lut_wy_size;
-    htp_upscale_lut_sizes(p->mode, p->antialias, dst_x, dst_y, p->taps0, p->taps1, &lut_x_size, &lut_y_size, &lut_wy_size);
+    htp_upscale_lut_sizes(p->mode, (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) != 0, dst_x, dst_y, p->taps0, p->taps1, &lut_x_size, &lut_y_size, &lut_wy_size);
     if (lut_x_size + lut_y_size + lut_wy_size > octx->ctx->ddr_spad_size) {
         return HTP_STATUS_NO_SUPPORT;
     }
@@ -869,7 +869,7 @@ int op_upscale(struct htp_ops_context * octx) {
 
     if (p->mode == HTP_UPSCALE_MODE_NEAREST) {
         upscale_init_luts_nearest((uint32_t *) lut_x, (uint32_t *) lut_y, src0, dst, p);
-    } else if (htp_upscale_is_separable(p->mode, p->antialias)) {
+    } else if (htp_upscale_is_separable(p->mode, (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) != 0)) {
         upscale_init_luts_separable((struct upscale_sep_x_tap *) lut_x, (struct upscale_sep_y *) lut_y, lut_wy, src0, dst, p);
     } else {
         upscale_init_luts_bilinear((struct upscale_bilinear_x_chunk *) lut_x, (struct upscale_bilinear_y *) lut_y, src0, dst, p);

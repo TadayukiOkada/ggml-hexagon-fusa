@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index efac98c2e..281312d64 100644
+index 0f005f72d..0fc30ea8d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6861,6 +6861,45 @@ struct test_mul_mat_id_shared : public test_case {
+@@ -7226,6 +7226,45 @@ struct test_mul_mat_id_shared : public test_case {
      }
  };
  
@@ -48,7 +48,7 @@ index efac98c2e..281312d64 100644
  // GGML_OP_OUT_PROD
  struct test_out_prod : public test_case {
      const ggml_type type_a;
-@@ -15043,6 +15082,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15890,6 +15929,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  

@@ -47,10 +47,16 @@ static inline bool htp_fa_cache_type(int type) {
            type == HTP_TYPE_IQ4_NL || type == HTP_TYPE_F8_E4M3;
 }
 
-// Multicore: gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
-#define HTP_FA_FLAG_TEAM_SPLIT 0x01
-#define HTP_FA_FLAG_FUSED_Q8_PREP 0x02
-#define HTP_FA_FLAG_NO_MH      0x80  // HMX: keep the per-head step loop for one Q block
+enum htp_fa_flags {
+    HTP_FA_FLAG_TEAM_SPLIT = (1u << 0), // gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
+    HTP_FA_FLAG_HEAD_SPLIT = (1u << 1), // partition by KV heads in multicore (0 = token partition)
+    HTP_FA_FLAG_MASK_BCAST = (1u << 2), // mask broadcast across heads
+    HTP_FA_FLAG_PIPELINE   = (1u << 3), // pipelined HMX execution
+
+    // Not in upstream; numbered from the top so that upstream can keep adding below
+    HTP_FA_FLAG_FUSED_Q8_PREP = (1u << 6), // Q8_0 K/V decoded into the HMX tiles during the load
+    HTP_FA_FLAG_NO_MH         = (1u << 7), // HMX: keep the per-head step loop for one Q block
+};
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
@@ -61,8 +67,7 @@ static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, b
 
 struct htp_fa_kernel_params {
     uint8_t  kernel_type;        // enum htp_fa_kernel_type
-    uint8_t  head_split;         // 1 = partition by KV heads in multicore, 0 = token partition
-    uint8_t  flags;              // HTP_FA_FLAG_*
+    uint8_t  flags;              // bitmask of enum htp_fa_flags
     uint8_t  n_hvx;              // Number of threads to run
 
     // Common parameters
@@ -91,8 +96,6 @@ struct htp_fa_kernel_params {
     union {
         struct {
             uint32_t g_br;
-            int32_t  mask_broadcast;
-            int32_t  pipeline;
             struct fastdiv_values div_G;
             uint32_t kv_cap;     // KV rows of the cache that K views (>= n_kv): fixed for a context
         } hmx;

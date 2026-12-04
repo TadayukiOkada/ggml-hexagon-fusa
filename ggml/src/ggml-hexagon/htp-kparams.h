@@ -81,48 +81,7 @@ bool htp_kparams_solve_allreduce(
     struct htp_allreduce_kernel_params * kparams
 );
 
-bool htp_kparams_solve_rms_norm_mul(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_unary_kernel_params * kparams
-);
-bool htp_kparams_solve_rms_norm_mul_add(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_unary_kernel_params * kparams
-);
-
-bool htp_kparams_solve_rms_norm_mul_add(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * src2,
-    const struct ggml_tensor * dst,
-    struct htp_unary_kernel_params * kparams
-);
-
-bool htp_kparams_solve_matmul_add(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * bias,
-    const struct ggml_tensor * dst,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_mmnx(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
-);
-
+// Not in upstream: runtime LoRA fusion (lora-ops.c)
 struct htp_lora_adapter_desc {
     const struct ggml_tensor * a;
     const struct ggml_tensor * b;
@@ -156,49 +115,6 @@ bool htp_kparams_solve_lora_add(
     struct htp_lora_kernel_params * kparams
 );
 
-bool htp_kparams_solve_mmnx_glu(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * w_gate,
-    const struct ggml_tensor * w_up,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    uint8_t glu_op,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_mmidnx(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * act,
-    const struct ggml_tensor * dst,
-    int32_t n_weights,
-    struct htp_mm_kernel_params * kparams
-);
-
-bool htp_kparams_solve_repeat_get_rows(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_get_rows_kernel_params * kparams
-);
-
-bool htp_kparams_solve_unary_mul_glu(
-    const struct ggml_hexagon_session * sess,
-    uint32_t op,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst,
-    struct htp_glu_kernel_params * kparams
-);
-
-bool htp_kparams_solve_upscale(
-    const struct ggml_hexagon_session * sess,
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * dst,
-    struct htp_upscale_kernel_params * kparams
-);
-
 // Upscale cost model, per element on one HVX thread of v73 (QCS9075, GGML_HEXAGON_PROFILE of the
 // UPSCALE cases of test-backend-ops), rounded up: an output of the vector kernels (2x nearest and
 // bilinear: 0.55-0.6 ns) or of a pass over a source row, an output of one gathered tap (bilinear 2
@@ -212,6 +128,18 @@ bool htp_kparams_solve_upscale(
 
 double htp_upscale_chunk_ms(const struct htp_upscale_kernel_params * kp, const struct ggml_tensor * src0,
                             const struct ggml_tensor * dst);
+
+struct htp_opnode htp_mm_make_scale_opnode(
+    const struct ggml_tensor * op,
+    const struct ggml_tensor * scale
+);
+
+// Not in upstream (op budget): the UPSCALE solver, also used to estimate its time
+bool htp_kparams_solve_upscale(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * dst,
+    struct htp_upscale_kernel_params * kparams);
 
 static inline bool htp_kparams_solve_upscale(
     const struct ggml_hexagon_session * sess,

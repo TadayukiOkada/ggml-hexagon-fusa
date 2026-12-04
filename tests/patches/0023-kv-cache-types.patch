@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 9bfa2f256..4c0fddab9 100644
+index b9e7a8e80..b2a79fa6b 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12117,9 +12117,60 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
+@@ -12627,9 +12627,60 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
  }
  
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
@@ -63,7 +63,7 @@ index 9bfa2f256..4c0fddab9 100644
  
      // unary ops
      test_cases.emplace_back(new test_unary_softplus_neg());
-@@ -15583,6 +15634,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16430,6 +16481,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 2, 10000));
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 7, 1000));
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));

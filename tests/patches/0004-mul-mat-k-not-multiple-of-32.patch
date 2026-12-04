@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 1947d10ad..ca807710b 100644
+index 5b2f7ecd4..f85b257ab 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13496,6 +13496,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14219,6 +14219,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 45,  64, { 8,  1}, {4, 1}));
      // GQA broadcast with more than one weight chunk (hexagon)
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 3072, 512, 128, { 8,  1}, {2, 1}));

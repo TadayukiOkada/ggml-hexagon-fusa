@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 2a9d66cf9..68f406c89 100644
+index 04a2285d3..5331c27ee 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12528,6 +12528,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13083,6 +13083,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
