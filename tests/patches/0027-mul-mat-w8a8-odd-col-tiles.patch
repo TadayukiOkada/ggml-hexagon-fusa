@@ -1,0 +1,22 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index dc941c2d9..c6e7b50af 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14891,6 +14891,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_softcap_rows(GGML_TYPE_Q6_K, 2560, 8200, n));
+     }
+ 
++    // W8A8 HMX matmul (128 activation rows) with an odd number of 32-column weight tiles and K of 2048
++    // or more: the odd last tile goes through one deep load of up to 64 activation tiles, where the
++    // flash attention path splits the load at 32 tiles
++    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
++        for (int64_t k : {2048, 4096, 8192}) {
++            for (int64_t m : {96, 1056}) {
++                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 128, k, {1, 1}, {1, 1}));
++            }
++        }
++    }
++
+ #if 0
+     {
+         // Test paths in OpenCL
