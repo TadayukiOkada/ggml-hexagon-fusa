@@ -939,6 +939,12 @@ bool htp_fusion_can_stack(const struct ggml_tensor * a, const struct ggml_tensor
     return ggml_hexagon_tensor_is_tiled(w0) == ggml_hexagon_tensor_is_tiled(w1);
 }
 
+// A MUL_MAT with a fused weight or activation scale (ggml_mul_mat_ext) cannot go into the LoRA kernels,
+// which take no scale input.
+static bool htp_lora_mm_has_scale(const ggml_tensor * mm) {
+    return mm && mm->op == GGML_OP_MUL_MAT && (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr);
+}
+
 static bool htp_lora_is_float_weight_ok(const ggml_tensor * t) {
     if (!t || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_BF16)) {
         return false;
@@ -971,7 +977,8 @@ static int htp_lora_match_chain_graph(
     if (!mm_a || !mm_b || mm_a->op != GGML_OP_MUL_MAT || mm_b->op != GGML_OP_MUL_MAT) {
         return 0;
     }
-    if (htp_is_hadamard(mm_a) || htp_is_hadamard(mm_b) || mm_b->src[1] != mm_a) {
+    if (htp_is_hadamard(mm_a) || htp_is_hadamard(mm_b) || mm_b->src[1] != mm_a ||
+        htp_lora_mm_has_scale(mm_a) || htp_lora_mm_has_scale(mm_b)) {
         return 0;
     }
     const ggml_tensor * a = mm_a->src[0];
@@ -1042,7 +1049,8 @@ static int htp_lora_match_chain_graph(
 int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
     const int n = graph->n_nodes;
     const ggml_op op0 = graph->nodes[idx]->op;
-    if (htp_fusion_enabled(HTP_FUSE_LORA) && op0 == GGML_OP_MUL_MAT && htp_fusion_can_stack(graph->nodes[idx])) {
+    if (htp_fusion_enabled(HTP_FUSE_LORA) && op0 == GGML_OP_MUL_MAT && htp_fusion_can_stack(graph->nodes[idx]) &&
+        !htp_lora_mm_has_scale(graph->nodes[idx])) {
         const ggml_tensor * base_mm  = graph->nodes[idx];
         const ggml_tensor * cur_prev = base_mm;
         const ggml_tensor * x        = base_mm->src[1];
@@ -1193,7 +1201,8 @@ static int htp_lora_match_chain_nodes(
     if (n_a.opcode != HTP_OP_MUL_MAT || n_b.opcode != HTP_OP_MUL_MAT || !n_a.node || !n_b.node) {
         return 0;
     }
-    if (!n_a.fused.empty() || !n_b.fused.empty() || htp_is_hadamard(n_a.node) || htp_is_hadamard(n_b.node)) {
+    if (!n_a.fused.empty() || !n_b.fused.empty() || htp_is_hadamard(n_a.node) || htp_is_hadamard(n_b.node) ||
+        htp_lora_mm_has_scale(n_a.node) || htp_lora_mm_has_scale(n_b.node)) {
         return 0;
     }
     const ggml_tensor * a = n_a.node->src[0];
@@ -1315,7 +1324,7 @@ void htp_fusion_lora(const struct ggml_hexagon_session * sess, const struct ggml
             // Try folding directly into immediately preceding base MUL_MAT
             bool folded_into_base = false;
             if (out_n > 0 && nodes[out_n - 1].opcode == HTP_OP_MUL_MAT && nodes[out_n - 1].fused.empty() &&
-                nodes[out_n - 1].node == base_t && !base_t->view_src &&
+                nodes[out_n - 1].node == base_t && !base_t->view_src && !htp_lora_mm_has_scale(base_t) &&
                 ggml_hexagon_tensor_is_fuseable(base_t) && !(base_t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                 const ggml_tensor * base_w = base_t->src[0];
                 if (base_t->src[1] == x_orig && base_w &&
@@ -1433,7 +1442,8 @@ void htp_fusion_lora(const struct ggml_hexagon_session * sess, const struct ggml
                 has_lora    = true;
                 return true;
             }
-            if (n.opcode == HTP_OP_MUL_MAT && n.fused.empty() && n.node && !htp_is_hadamard(n.node)) {
+            if (n.opcode == HTP_OP_MUL_MAT && n.fused.empty() && n.node && !htp_is_hadamard(n.node) &&
+                !htp_lora_mm_has_scale(n.node)) {
                 nw          = 1;
                 nl          = 0;
                 ws[0]       = n.inputs[0];
@@ -1448,7 +1458,7 @@ void htp_fusion_lora(const struct ggml_hexagon_session * sess, const struct ggml
         for (size_t i = 0; i < nodes.size(); ++i) {
             if (nodes[i].opcode != HTP_OP_MUL_MAT_LORA &&
                 (nodes[i].opcode != HTP_OP_MUL_MAT || !nodes[i].fused.empty() || !nodes[i].node ||
-                 htp_is_hadamard(nodes[i].node))) {
+                 htp_is_hadamard(nodes[i].node) || htp_lora_mm_has_scale(nodes[i].node))) {
                 if (out_n != i) {
                     nodes[out_n] = std::move(nodes[i]);
                 }
