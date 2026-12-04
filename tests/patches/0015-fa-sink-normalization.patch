@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8af73b1f9..c55c23a90 100644
+index 86f39fdfa..f23739c61 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11059,6 +11059,38 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
+@@ -11138,6 +11138,38 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
      }
  };
  
@@ -41,7 +41,7 @@ index 8af73b1f9..c55c23a90 100644
  // GGML_OP_CROSS_ENTROPY_LOSS
  struct test_cross_entropy_loss : public test_case {
      const ggml_type type;
-@@ -16025,6 +16057,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16201,6 +16233,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
          test_cases.emplace_back(new test_gdn_decay(64, 127, 2, 2, g_lo));
      }

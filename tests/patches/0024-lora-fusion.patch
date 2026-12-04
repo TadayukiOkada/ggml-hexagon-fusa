@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b2a79fa6b..27942bc0f 100644
+index 153f144a3..9c5f85c6f 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -7524,6 +7524,129 @@ struct test_rms_norm_rope : public test_case {
+@@ -7592,6 +7592,129 @@ struct test_rms_norm_rope : public test_case {
      }
  };
  
@@ -132,7 +132,7 @@ index b2a79fa6b..27942bc0f 100644
  // GGML_OP_OUT_PROD
  struct test_out_prod : public test_case {
      const ggml_type type_a;
-@@ -16436,6 +16559,98 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16612,6 +16735,98 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  

@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5331c27ee..3324f394e 100644
+index 5a8f4a897..4bbdaafc6 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12491,6 +12491,44 @@ static const ggml_type other_types[] = {
+@@ -12604,6 +12604,44 @@ static const ggml_type other_types[] = {
  #pragma optimize("", off)
  #endif
  
@@ -47,7 +47,7 @@ index 5331c27ee..3324f394e 100644
  // Single ops that may run for tens of ms at model shapes.
  // A backend that holds shared accelerator resources for a whole op can starve other clients.
  static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
-@@ -12527,6 +12565,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
+@@ -12640,6 +12678,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, kv, 512, 128, { 8, 1 }, { 2, 1 }));
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 512, kv, { 8, 1 }, { 2, 1 }));
      }
@@ -63,7 +63,7 @@ index 5331c27ee..3324f394e 100644
  
      // concat outside the DMA paths, element-wise copy
      for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
-@@ -16287,6 +16334,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16463,6 +16510,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
