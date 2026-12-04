@@ -759,6 +759,12 @@ static const conv2d_dw_compute_fn_t conv2d_dw_kernels[HTP_CONV2D_DW_KERNEL_COUNT
 
 // ---- 5x5 s1 p2 d1 WHCN kernel ----
 
+#ifdef HTP_YIELD_IN_OPS
+// Not in upstream: the fixed cost of one task (DMA submissions, input staging, weight setup) in bytes
+// of output when the rounds between VTCM releases are sized (about 2 MiB of output per round)
+#define HTP_CONV2D_DW_TASK_BYTES 4096u
+#endif
+
 typedef void (*conv_2d_dw5_prep_weights_fn)(const void * restrict, HVX_Vector * restrict);
 typedef void (*conv_2d_dw5_plane_fn)(const uint8_t * restrict, const HVX_Vector * restrict, void * restrict, uint32_t, uint32_t, uint32_t);
 
@@ -1035,9 +1041,11 @@ static int op_conv_2d_dw5(struct htp_ops_context * octx) {
     };
 
     // Not in upstream: with yield inside ops the planes run in rounds of about 2 MiB of output, so
-    // VTCM/HMX can be given away between rounds (each thread call sets up its own VTCM state).
+    // VTCM/HMX can be given away between rounds (each thread call sets up its own VTCM state). Each
+    // plane also costs its DMA transfers and weight setup, counted as HTP_CONV2D_DW_TASK_BYTES of
+    // output, so a round of small planes stays short (at most 512 planes).
 #ifdef HTP_YIELD_IN_OPS
-    const size_t   plane_bytes = (size_t) octx->dst->ne[0] * octx->dst->ne[1] * dst_es;
+    const size_t   plane_bytes = (size_t) octx->dst->ne[0] * octx->dst->ne[1] * dst_es + HTP_CONV2D_DW_TASK_BYTES;
     const uint32_t planes_2m   = (uint32_t) MIN((size_t) UINT32_MAX, (2u << 20) / MAX(plane_bytes, (size_t) 1));
     const uint32_t round       = MAX(n_threads, planes_2m / n_threads * n_threads);
 #else
@@ -1306,7 +1314,7 @@ int op_conv_2d_dw(struct htp_ops_context * octx) {
     // self-test): the offline NeMo pre-encoder convolves the whole input at once. The weights in
     // VTCM are loaded again after a release.
 #ifdef HTP_YIELD_IN_OPS
-    const uint32_t max_dst_bytes = kp->oh_chunk * kp->row_dst_bytes + 128;
+    const uint32_t max_dst_bytes = kp->oh_chunk * kp->row_dst_bytes + HTP_CONV2D_DW_TASK_BYTES;
     const uint32_t tasks_2m      = (2u << 20) / MAX(max_dst_bytes, 1u);
     const uint32_t round         = MAX(nth, tasks_2m / nth * nth);
 #else
