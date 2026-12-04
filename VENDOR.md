@@ -112,7 +112,7 @@ For the next import: check every new upstream DSP path against `htp-budget.cpp` 
 (`review-ops`); upstream's HVX flash attention split over KV blocks (`can_split_kv`, decode) has no
 yield point and no budget entry yet. The W8A8 deep load at an odd column-tile count (`n_col_tiles & 1`
 in `hmx-mm-w8a8-kernels.h`) passes up to 64 tiles in one instruction, where the FA path splits at 32;
-not yet tested with N/32 odd and K >= 2048. Grep new kernels for
+tested on the device by `tests/patches/0027` (N/32 odd, K 2048 to 8192). Grep new kernels for
 qf32 magic-bias rounding (`0x4B400000`): it is wrong below v81. The fork's changes to
 `htp-lower.cpp` are the LoRA exclusion in `can_lower` and the call into `htp-lower-fast.inc`, which
 relies on how `can_lower`, `is_selected_root` and `htp_kparams_solve` depend on the lowered flags:
