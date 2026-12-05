@@ -231,23 +231,20 @@ Decode uses HVX and is the same in every mode. `GGML_HEXAGON_MM_SELECT` chooses:
 | Value | Prefill matmuls |
 |---|---|
 | `3` (default) | W8A8 INT HMX, FP16 HMX where W8A8 does not apply (as upstream) |
-| `4` | As `3`, but projections whose input comes from a GLU (`ffn_down`, gated attention output, Qwen3.5 `ssm_out`, Gemma per-layer `proj`) run on FP16 HMX: more accurate, slower prefill |
 | `2` | FP16 HMX |
 | `1`, `0` | HVX, CPU |
 
-On v73 with more than one HTP session (for example `GGML_HEXAGON_DEVICES=HTP0,HTP1`) the default
-is `2` unless `GGML_HEXAGON_MM_SELECT` is set.
-
-The activations of GLU outputs have large per-channel outliers, so W8A8 loses accuracy there. Choose
-`4` when output quality matters more than prefill speed. Measured on the v73 EVK (Q4_0; mean KL
+When output quality matters more than prefill speed, enable upstream's online block-32 FWHT
+rotation (`GGML_HEXAGON_MM_FWHT=1`, off by default). Measured on the v73 EVK (Q4_0; mean KL
 divergence of the logits against the CPU backend on Wikitext-2, context 512, 32 chunks;
 `llama-bench` pp512 in tokens/s):
 
-| Model | KLD `3` / `4` | pp512 `3` / `4` |
+| Model | KLD `FWHT=0` / `FWHT=1` | pp512 `FWHT=0` / `FWHT=1` |
 |---|---|---|
-| Qwen3-0.6B | 0.0319 / 0.0245 | 3682 / 3458 |
-| Qwen3.5-0.8B | 0.0154 / 0.0054 | 3398 / 3114 |
-| Gemma-4-E2B | 0.0267 / 0.0184 | 4197 / 3634 |
+| Qwen3-0.6B | 0.0316 / 0.0155 | 3687 / 3374 |
+| Qwen3.5-0.8B | 0.0157 / 0.0073 | 3370 / 3132 |
+| LFM3-1.7B | 0.0258 / 0.0130 | 3251 / 2814 |
+| Gemma-4-E2B | 0.0269 / 0.0123 | 3378 / 2964 |
 
 ## Flash attention with Q8_0 caches
 

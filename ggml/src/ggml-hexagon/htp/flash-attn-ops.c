@@ -4629,11 +4629,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
     // Decode with several KV heads: all of them per KV block (fa_mh_run). One head keeps the step
     // loop, which pipelines the blocks. Compressed K/V use fused prep (staged rows are packed per
-    // head, there is no room to dequantize them in place).
-    const bool mh_k_ok = k->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
-    const bool mh_v_ok = v->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
+    // head, there is no room to dequantize them in place); for head dim >= 128 the step loop's
+    // pipelined blocks and scatter-free K-row tiles beat fa_mh_run on compressed KV.
+    const bool mh_k_ok  = k->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
+    const bool mh_v_ok  = v->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
+    const bool mh_kv_ok = (k->type == HTP_TYPE_F16 && v->type == HTP_TYPE_F16) || DK < 128;
     if (!factx.is_w8a8 && !(kparams->flags & HTP_FA_FLAG_NO_MH) && n_q_blocks == 1 && neq3 == 1 && kparams->max_bias == 0.0f && DK == DK_pad &&
-        DV == DV_pad && mh_k_ok && mh_v_ok && k->ne[3] == 1 && v->ne[3] == 1 &&
+        DV == DV_pad && mh_k_ok && mh_v_ok && mh_kv_ok && k->ne[3] == 1 && v->ne[3] == 1 &&
         (!mask || (factx.mask_broadcast && mask->ne[3] == 1)) && kv_head_max - kv_head_min >= 2 &&
         kv_head_max - kv_head_min <= FA_MH_MAX_HEADS &&
         q_start_min < q_start_max && q_start_max - q_start_min <= FA_MH_MAX_ROWS &&

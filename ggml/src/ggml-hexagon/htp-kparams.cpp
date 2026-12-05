@@ -787,30 +787,6 @@ static bool htp_matmul_is_hmx_eligible(
     return true;
 }
 
-// Post-GLU/gated projections (e.g. ffn_down, gated attn_output) have sharp channel outliers
-// that degrade W8A8 activation quantization; MM_SELECT=4 routes them to FP16 HMX (the W8A8 + FP16
-// hybrid that upstream ca123ba76 dropped; the default MM_SELECT=3 is upstream's pure W8A8).
-static bool htp_mm_is_post_glu(const struct ggml_tensor * act) {
-    while (act && (act->op == GGML_OP_VIEW || act->op == GGML_OP_RESHAPE || act->op == GGML_OP_CONT || act->op == GGML_OP_CPY)) {
-        act = act->view_src ? act->view_src : act->src[0];
-    }
-    if (!act) {
-        return false;
-    }
-    if (act->op == GGML_OP_GLU) {
-        return true;
-    }
-    if (act->op == GGML_OP_MUL) {
-        const struct ggml_tensor * a0 = act->src[0];
-        const struct ggml_tensor * a1 = act->src[1];
-        if ((a0 && (a0->op == GGML_OP_UNARY || a0->op == GGML_OP_GLU)) ||
-            (a1 && (a1->op == GGML_OP_UNARY || a1->op == GGML_OP_GLU))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static inline uint8_t htp_mm_scale_to_fused_mode(enum htp_mm_scale_mode mode) {
     switch (mode) {
         case HTP_MM_SCALE_PER_TENSOR:         return HTP_MM_FUSED_SCALE_PER_TENSOR;
@@ -896,7 +872,7 @@ static bool htp_kparams_solve_hmx_mm(
     uint8_t        kernel_type     = f16_kernel_type;
     const uint32_t min_k           = htp_hmx_w8a8_min_k((int) wtype);
     const bool     needs_scale     = ggml_needs_scale((ggml_type) wtype);
-    const bool     allow_w8a8      = (opt_mm_select >= 3) && !(opt_mm_select == 4 && htp_mm_is_post_glu(act)) &&
+    const bool     allow_w8a8      = (opt_mm_select >= 3) &&
                                      (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
     if (is_tiled && htp_is_hmx_w8a8_weight_type((int) wtype) && allow_w8a8 &&
         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
