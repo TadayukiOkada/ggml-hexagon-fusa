@@ -40,6 +40,15 @@ def compare_summary(two=True, drop_line=None, edit=None):
     for v in versions:
         for m in ("Q3", "Q35"):
             lines.append(f"bench {v} {m} rc=0 pp512 1000.0  tg128 50.0  ")
+    # mtp and lora run old, new, new, old with an old package (compare-packages.sh abba)
+    abba = ["old", "new", "new", "old"] if two else ["new"]
+    lines.append("## mtp 2026-11-04T00:00:00Z")
+    for v in abba:
+        lines.append(f"bench {v} G4 rc=0 tg128 30.00 prompt=664 md5=ffff {'same' if v == 'new' and two else ''}")
+        lines.append(f"bench {v} G4MTP1 rc=0 tg128 35.00 prompt=664 accept=100/200 md5=ffff {'same' if v == 'new' and two else ''}")
+    lines.append("## lora 2026-11-04T00:00:00Z")
+    for v in abba:
+        lines.append(f"bench {v} G4LORA rc=0 tg128 27.00 prompt=664 md5=eeee {'same' if v == 'new' and two else ''}")
     lines.append("## prefill 2026-11-04T00:00:00Z")
     lines += ["prefill fa=on rc=0 1000 ms", "prefill fa=off rc=0 2000 ms"]
     lines.append("## asr 2026-11-04T00:00:00Z")
@@ -267,6 +276,29 @@ class VerdictTest(unittest.TestCase):
 
     def test_compare_new_only(self):
         self.assertEqual(self.compare(compare_summary(two=False)), PASS, self.output)
+
+    def test_compare_abba_means(self):
+        # one slow server process each way (-3.3% alone) is within the limit as a mean of two
+        speeds = {"old": iter(["30.00", "29.00"]), "new": iter(["29.00", "29.80"])}
+        def edit(l):
+            for v in ("old", "new"):
+                if l.startswith(f"bench {v} G4 rc=0 tg128 30.00"):
+                    return l.replace("tg128 30.00", "tg128 " + next(speeds[v]))
+            return l
+        self.assertEqual(self.compare(compare_summary(edit=edit)), PASS, self.output)
+        self.assertIn("bench G4 tg128 29.5 -> 29.4 (-0.3%) (means of 2/2)", self.output)
+
+    def test_compare_abba_drop_fails(self):
+        s = compare_summary(edit=lambda l: l.replace("bench new G4LORA rc=0 tg128 27.00", "bench new G4LORA rc=0 tg128 26.00"))
+        self.assertEqual(self.compare(s), FAIL, self.output)
+        self.assertIn("bench G4LORA tg128 27 -> 26 (-3.7%) (means of 2/2)", self.output)
+
+    def test_compare_abba_interrupted(self):
+        lines = compare_summary().splitlines(keepends=True)
+        last_old = max(i for i, l in enumerate(lines) if l.startswith("bench old G4LORA "))
+        del lines[last_old]
+        self.assertEqual(self.compare("".join(lines)), FAIL, self.output)
+        self.assertIn("compare: step lora has 3 of 4 result lines", self.output)
 
     def test_compare_rc127_old(self):
         s = compare_summary(edit=lambda l: l.replace("llm old Q3 rc=0", "llm old Q3 rc=127"))

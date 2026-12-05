@@ -5,4 +5,5 @@
 # Recorded on the llama.cpp 7aca0d2ea import (2026-10-27).
 ADD              type=f16                     1e-6  f16 rounding on tiny tensors: NMSE above 1e-7 when there are few elements
 SUB              type=f16                     1e-6  same as ADD
+DIV              type=f16                     1e-6  same as ADD (1.22e-07 on 8 elements, EVK 2026-12-04; 99/99 in other runs)
 CEIL             type=f16                     any   upstream f16 CEIL differs on some elements; graphs use it in f32

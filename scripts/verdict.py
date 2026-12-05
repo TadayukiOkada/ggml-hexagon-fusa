@@ -64,6 +64,9 @@ COMPARE_LINES = {
     "asr300":  (0, 1),
     "vlm":     (0, 2),
 }
+# Steps that compare-packages.sh runs in the order old, new, new, old when there is an old package:
+# twice the lines per version.
+COMPARE_ABBA = {"mtp", "lora"}
 
 
 def load_known(path):
@@ -297,7 +300,7 @@ def check_compare(path, drop, out):
         if step not in COMPARE_LINES:
             continue
         per_version, new_only = COMPARE_LINES[step]
-        want = per_version * (2 if two else 1) + new_only
+        want = per_version * (2 if two else 1) * (2 if two and step in COMPARE_ABBA else 1) + new_only
         if n < want:
             out.fail(f"compare: step {step} has {n} of {want} result lines (interrupted?)")
         elif n > want and not step.startswith("bench"):

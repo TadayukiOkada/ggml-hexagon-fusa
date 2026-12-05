@@ -33,47 +33,12 @@
 #include "htp-vtcm.h"
 #include "lora-ops.h"
 
-// LUT tables required by hvx-mm-kernels-tiled.h (kept file-local so matmul-ops.c stays untouched)
-static const uint8_t __attribute__((aligned(128))) expand_x32_e8m0[128] = {
-    0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x02, 0x00, 0x08, 0x08, 0x01, 0x02, 0x00, 0x04, 0x04, 0x00, 0x00,
-    0x00, 0x11, 0x10, 0x10, 0x10, 0x02, 0x00, 0x04, 0x00, 0x01, 0x02, 0x08, 0x08, 0x08, 0x08, 0x00, 0x00, 0x01, 0x04,
-    0x00, 0x00, 0x22, 0x20, 0x20, 0x20, 0x21, 0x22, 0x20, 0x24, 0x04, 0x00, 0x00, 0x00, 0x09, 0x08, 0x00, 0x00, 0x02,
-    0x00, 0x04, 0x00, 0x11, 0x12, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x01, 0x04, 0x00, 0x00, 0x02, 0x00, 0x08, 0x08,
-    0x01, 0x02, 0x00, 0x04, 0x44, 0x40, 0x40, 0x40, 0x41, 0x40, 0x40, 0x40, 0x42, 0x40, 0x44, 0x40, 0x41, 0x42, 0x48,
-    0x48, 0x08, 0x08, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x12, 0x10, 0x10, 0x10, 0x01, 0x02, 0x00, 0x04, 0x04, 0x00,
-    0x00, 0x00, 0x09, 0x08, 0x00, 0x00, 0x22, 0x20, 0x24, 0x20, 0x21, 0x22, 0x20, 0x20,
-};
-
-static const uint8_t __attribute__((aligned(VLEN))) kvalues_iq4nl_lut[] = {
-    0x81, 0, 0x98, 0, 0xAD, 0, 0xBF, 0, 0xCF, 0, 0xDD, 0, 0xEA, 0, 0xF6, 0, 0x01, 0, 0x0D, 0, 0x19, 0, 0x26, 0,
-    0x35, 0, 0x45, 0, 0x59, 0, 0x71, 0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
-};
-
-static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
-    0,    0, 1,    0, 2,    0, 3, 0, 4, 0, 6, 0, 8, 0, 12, 0, 0, 0, 0xff, 0, 0xfe, 0, 0xfd, 0, 0xfc, 0,
-    0xfa, 0, 0xf8, 0, 0xf4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0, 0,    0,
-    0,    0, 0,    0, 0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0,
-};
-
-#include "iq2xxs-tables.h"
-
-static const uint8_t * iq2xxs_vtcm_lut;
-
-static inline void iq2xxs_lut_copy(uint8_t * restrict lut) {
-    for (uint32_t i = 0; i < HTP_IQ2XXS_LUT_BYTES / VLEN; i++) {
-        hvx_vmem(lut + i * VLEN) = hvx_vmem(htp_iq2xxs_lut + i * VLEN);
-    }
-    iq2xxs_vtcm_lut = lut;
-}
+// The LUTs and quant unpack helpers of the kernel headers come from matmul-internal.h (defined in matmul-ops.c)
+#include "matmul-internal.h"
 
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
-#include "hmx-mm-kernels-tiled-fp.h"
+#include "hmx-mm-f16-kernels.h"
 
 // ============================================================================
 // Shared Kernel Dispatch & HMX Helpers (Replicated locally to leave matmul-ops.c untouched)
@@ -474,11 +439,11 @@ static void lora_out_col_worker(const htp_thread_t * th, unsigned int n, unsigne
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, c_first);
     const int chunk_dst_cols = (int) st->dst_cols - (int) c_first;
     if (chunk_dst_cols > 0) {
-        hmx_fp16_output_col_chunk_fn_t fn = resolve_fp16_output_col_chunk_fn(sizeof(float), st->src2, sizeof(float), false);
+        hmx_fp16_output_col_chunk_fn_t fn = resolve_fp16_output_col_chunk_fn(sizeof(float), st->src2, sizeof(float), false, NULL);
         fn(st->dst + c_first, st->src2 ? (st->src2 + c_first) : NULL,
            st->vtcm_src + b_first * HTP_MM_HMX_TILE_N_ELMS,
            0, st->n_rows, c_len, st->n_cols, st->dst_stride, st->src2_stride,
-           (uint32_t) chunk_dst_cols, sizeof(float));
+           (uint32_t) chunk_dst_cols, sizeof(float), NULL, 0);
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, c_first);
 }
@@ -487,7 +452,7 @@ static void lora_out_row_worker(const htp_thread_t * th, unsigned int n, unsigne
     const lora_out_row_state_t * st = (const lora_out_row_state_t *) data;
     struct htp_thread_trace *    tr = th->trace;
     const uint32_t start_chunk_idx  = i * st->n_chunks_per_task;
-    hmx_fp16_output_col_chunk_fn_t fn = resolve_fp16_output_col_chunk_fn(sizeof(float), st->src2, sizeof(float), false);
+    hmx_fp16_output_col_chunk_fn_t fn = resolve_fp16_output_col_chunk_fn(sizeof(float), st->src2, sizeof(float), false, NULL);
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, start_chunk_idx);
     for (unsigned int task_id = i; task_id < st->n_tasks; task_id += n) {
@@ -496,7 +461,7 @@ static void lora_out_row_worker(const htp_thread_t * th, unsigned int n, unsigne
         fn(st->dst + chunk_idx * st->dst_stride,
            st->src2 ? (st->src2 + chunk_idx * st->src2_stride) : NULL,
            st->vtcm_src, chunk_idx, chunk_size, st->n_cols, st->n_cols, st->dst_stride, st->src2_stride,
-           st->dst_cols, sizeof(float));
+           st->dst_cols, sizeof(float), NULL, 0);
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, start_chunk_idx);
 }
@@ -2546,7 +2511,7 @@ static int hmx_mm_lora_op(struct htp_ops_context * octx, const struct htp_lora_k
                               kp->lora_target, lora_r_tiles, max_r);
 
     struct htp_mm_hmx_vtcm_layout L_hmx;
-    htp_mm_hmx_vtcm_layout_build(&L_hmx, HTP_MM_KERNEL_HMX_2D, weight_type, k, mc, nc_cols, 1, pipeline, act_hvx,
+    htp_mm_hmx_vtcm_layout_build(&L_hmx, HTP_MM_KERNEL_HMX_F16_2D, weight_type, k, mc, nc_cols, 1, pipeline, act_hvx,
                                  aligned_ts, L_lora.total_group_a_bytes);
     if (L_hmx.total_bytes > ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;

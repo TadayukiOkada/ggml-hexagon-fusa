@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 1fa3814e5..59a51f094 100644
+index b5b327e04..dc941c2d9 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12276,6 +12276,36 @@ struct test_set_kv_grid : test_set_rows {
+@@ -12899,6 +12899,36 @@ struct test_set_kv_grid : test_set_rows {
      double max_nmse_err() override { return 0.0; }
  };
  
@@ -39,7 +39,7 @@ index 1fa3814e5..59a51f094 100644
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
      std::default_random_engine rng(0);
-@@ -13989,6 +14019,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14837,6 +14867,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 1000, 1024, true, 4, 2));
      }
  

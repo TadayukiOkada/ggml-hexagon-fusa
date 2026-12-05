@@ -13,10 +13,13 @@
 #            prompt of <kit>/prompts/prompt512.txt (the line logs its token count), 128 tokens greedy
 #            (ignore_eos), one warm-up and 3 timed requests; the output of all three, decode speed and
 #            accepted drafts, old vs new. Each timed request must generate 128 tokens and, with the drafter,
-#            draft at least one. 2-4 row matmuls (the verify batch) dominate it
+#            draft at least one. 2-4 row matmuls (the verify batch) dominate it. With an old package
+#            each configuration runs in the order old, new, new, old (one server each), so that drift
+#            between server processes cancels (scripts/verdict.py compares the means)
 #   lora     llama-server, Gemma 4 E2B with a LoRA adapter applied at runtime ($LORA, default
 #            <kit>/loras/gemma-4-E2B-lora.gguf), the same requests and checks; output and decode speed, old
-#            vs new. mtp and lora write "bench" lines, so scripts/verdict.py checks their speed like bench;
+#            vs new, in the order old, new, new, old as mtp. mtp and lora write "bench" lines, so
+#            scripts/verdict.py checks their speed like bench;
 #            another server on port 8099 before the start, or the server still running 30 s after SIGTERM,
 #            fails the line
 #   prefill  Qwen3-0.6B, a 12.7k-token prompt, flash attention on and off (new only)
@@ -53,6 +56,9 @@ log() { echo "$*" | tee -a "$summary"; }
 md5() { md5sum < "$1" | cut -c1-12; }
 asr_text() { python3 -c "import json,sys,hashlib; t=json.load(open(sys.argv[1])).get('text',''); print(hashlib.md5(t.encode()).hexdigest()[:12])" "$1" 2>/dev/null || echo none; }
 versions() { if [ "$old" = - ]; then echo new; else echo old new; fi; }
+# old, new, new, old: the decode speed of one llama-server process on the EVK varied by 3% from process
+# to process for the same package (Gemma 4 E2B, 2026-12-04), more than the speed-drop limit
+abba() { if [ "$old" = - ]; then echo new; else echo old new new old; fi; }
 pkg() { if [ "$1" = old ]; then echo "$old"; else echo "$new"; fi; }
 same() { # name value: compare with the old package's value of the same name
     if [ "$old" = - ] || [ "${3:-}" = old ]; then echo "$2" > "$out/.$1"; echo ""; return; fi
@@ -181,7 +187,7 @@ for step in "$@"; do
                 log "bench $v $m rc=$? $(grep -E '\| *(pp|tg)[0-9]+ ' "$out/abba_${m}_${i}_$v.md" | awk -F'|' '{gsub(/ /,"",$8); gsub(/^ +| +$/,"",$9); printf "%s %s  ", $8, $9}')"
                 sleep 10; done; done ;;
     mtp)
-        for v in $(versions); do
+        for v in $(abba); do
             g4_serve $v G4 plain
             g4_serve $v G4MTP1 draft -md "$G4D" --spec-type draft-mtp -devd HTP0 -ngld 99 --spec-draft-n-max 1
         done ;;
@@ -190,7 +196,7 @@ for step in "$@"; do
             for v in $(versions); do log "bench $v G4LORA rc=2 no adapter at $LORA (set LORA)"; done
             continue
         fi
-        for v in $(versions); do g4_serve $v G4LORA plain --lora "$LORA"; done ;;
+        for v in $(abba); do g4_serve $v G4LORA plain --lora "$LORA"; done ;;
     prefill)
         for fa in on off; do
             timeout 900 "$new/run.sh" llama-completion -m "$Q3" -ngl 99 -dev HTP0 -no-cnv --temp 0 -n 4 -c 13312 -fa $fa \

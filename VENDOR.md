@@ -33,6 +33,7 @@ firmware an op that holds VTCM/HMX past the self-test period stops the DSP.
 | 2026-11-13 | `b1b770d90` (v1.0.0) | Upstream counts threads and HVX contexts apart (`n_threads`/`n_hvx`, `htp_thread_t`, `ctx->hvx_queue`), keeps tensor state as flag bits in `tensor->extra` and tiles weights in place when a graph first uses them, fuses the post-norm residual (`RMS_NORM_MUL_ADD`), adds Q5_0/Q5_1 weights, CONV_3D and an absolute skel path. 28 conflicts; decisions in "v1.0.0 import" below |
 | 2026-11-14 | `c6c0ec6d5` | Four upstream changes after v1.0.0: buffer allocation and mapping rework (#32144), SSM_SCAN (#31921), IQ2_XXS and NVFP4 weights (#31954), the unmasked FA tail fix (#32243). Four conflicts: mapping follows upstream's `mmap_buffers` (the foreign-buffer check moved to `enqueue_op`); the IQ2_XXS decode table goes through `hmx_mm_2d_vtcm_setup`, so it is copied again after VTCM is released inside the op; `hmx_mm_nx_2d_f32` takes upstream's `rows_per_chunk` and keeps the single output of the fused GLU; `op_matmul_nx_impl` keeps both sides. SSM_SCAN stays on the CPU under the op budget (no release point, not timed on v73). One break merged without a conflict: upstream's `src2_bytes` truncation shrank the VTCM staging area of a streamed src2 (fixed in `ce00b99`). Fused GLU is not applied to tiled F16 weights (`94da20a`) |
 | 2026-11-26 | `171527522` (v1.1.0) | Upstream ggml-hexagon 2.0 foundation: INT-HMX W8A8 matmul and flash attention, automatic F32-to-F16 graph lowering (`htp-lower.cpp`), generic DMA pipelines (`dma-proxy.[ch]`), 32x4 weight tiling, new `work-queue.c` (`htp-dcache.[ch]` removed), `HTP_FUSE_MUL_MAT_NX_GLU`, `HTP_FUSE_GDN_STATE`, and `TIMESTEP_EMBEDDING`. 30 conflicts; decisions in "v1.1.0 import" below |
+| 2026-12-04 | `1579b0254` (v1.1.1) | Two vendor merges: `58bd04a05` (fused weight/activation scales of `ggml_mul_mat_ext`, FA bias, `matmul-ops.c` split into `matmul-hmx-f16.c` / `matmul-hmx-w8a8.c` / `matmul-hvx.c`, online FWHT for W8A8, F8_E4M3 weights, IQ2 gather) and `1579b0254` (conv2d_dw in `conv2d-dw-ops.c` with a 5x5 kernel, CONV_2D/CONV_3D Cin chunking). 15 conflicts in the first, one in the second; decisions in "v1.1.1 import" below |
 
 Upstream fixes taken into `main` ahead of an import. When an import brings
 the commit, its test patch no longer applies (configure stops): delete it.
@@ -93,10 +94,26 @@ For the next import: upstream's renames were mechanical in every DSP file except
 | none | W8A8 flash attention for Q8_0 K/V by default; `FA_SELECT=2` only with more than one HTP session on v73 | `FA_SELECT=2` on v73 with any number of sessions (README "Flash attention with Q8_0 caches"): on the EVK FP16 HMX with the fork's Q8_0 decode into the tiles prefills 6-152% faster than W8A8 and keeps the KLD of an F16 cache (Qwen3-0.6B, context 4096: 0.0320 vs 0.0403) |
 | Host buffers off up to v73, build ID check, dspqueue recovery, DSP state query, I/O trace, SWIV/SDK 5.5.7 | Host buffers on by default | Kept |
 
+## v1.1.1 import: what was kept, replaced and added
+
+| Local change | Upstream v1.1.1 | Decision |
+|---|---|---|
+| Release points inside the HMX matmuls (`HTP_YIELD_IN_OPS`) and between experts of MUL_MAT_ID | `matmul-ops.c` split into `matmul-hmx-f16.c`, `matmul-hmx-w8a8.c`, `matmul-hvx.c` with an `rt` struct and `_pipelined` / `_seq` variants per kernel | Moved into every F16 and W8A8 kernel (2D, NX-GLU, NX, MUL_MAT_ID; 36 points after the pipelined/seq split, the same places as before). After a release the kernels reload the column scales, IQ2 LUT, bias, the new weight scales and the fused RMS-norm weight, then restart from the next unfinished chunk |
+| Zero-padded K for flat F16/F32 HMX weights | No padding on the 2D path | Kept (`pad_k`, DMA width `k_valid`, row tails zeroed after each transfer); batched and MUL_MAT_ID still refuse a K that is not a multiple of 32 on the host |
+| Few-row HVX matmul, packed Q4_0 VTCM stride, batched flat DMA | none | Kept; the few-row path now applies the fused weight scales (`ffdf442`) |
+| Runtime LoRA fusion | Fused weight scales on MUL_MAT (`src[2]`/`src[3]`) | LoRA uses the new HMX output helpers and the shared IQ2 unpack code; scaled MUL_MATs are not folded into LoRA (`fa373ac`), the LoRA kernels take no scale |
+| `MM_SELECT=4` (W8A8 + F16 post-GLU) | Online block-32 FWHT for W8A8 (`GGML_HEXAGON_MM_FWHT=1`, off by default) | Both kept, defaults unchanged (`MM_SELECT=3`, FWHT off). EVK, KLD against the CPU (wikitext 16 x 512): Qwen3-0.6B Q4_0 0.0343 / FWHT 0.0159 / MM4 0.0258, pp512 -8% / -5%; Gemma 4 E2B Q4_0 0.0254 / 0.0143 / 0.0173, pp512 -10% / -13% |
+| v73 multi-session default `MM_SELECT=2`, `FA_SELECT=2` on v73 | none | Kept |
+| CONV_2D_DW rounds | conv2d_dw moved to `conv2d-dw-ops.c`, new 5x5 DMA kernel | Rounds moved with it and added to the 5x5 kernel (plane rounds of about 2 MiB, no reload: each thread call sets up its own VTCM state) |
+| Op budget | F8_E4M3 weights, scales, `MUL_ID`; CONV_2D cost-based tile solver | No new op (`review-ops`). On the EVK every F8_E4M3 matmul case that the HTP takes passed (121, 136 left to the CPU); the longest took 19.3 ms (a batch of 1536 small matrices), under the 25 ms budget. CONV_2D keeps its rate of 0.6 TFLOP/s for the whole op |
+| `ca123ba76` backport | In this import | `hmx-mm-w8a8-kernels.h` and `hmx-w8a8-utils.h` match upstream again; `hmx-fa-w8a8-kernels.h` keeps the split of the HMX deep load into 64 KiB ranges |
+| Fast graph lowering (`htp-lower-fast.inc`) | `htp_lower_graph` no longer checks `is_selected_root` on input expansion | Updated `htp-lower-fast.inc` to expand every unlowered lowerable input and output root directly and removed the now-dead waiting/cut-tree state; added `pinned_unselected_input` to `tests/test-hexagon-lower.cpp` |
+
 For the next import: check every new upstream DSP path against `htp-budget.cpp` and the yield points
 (`review-ops`); upstream's HVX flash attention split over KV blocks (`can_split_kv`, decode) has no
-yield point and no budget entry yet. `ca123ba76` is backported: from an import that includes it,
-`hmx-int-utils.h` and `hmx-mm-kernels-tiled-int.h` should match upstream again. Grep new kernels for
+yield point and no budget entry yet. The W8A8 deep load at an odd column-tile count (`n_col_tiles & 1`
+in `hmx-mm-w8a8-kernels.h`) passes up to 64 tiles in one instruction, where the FA path splits at 32;
+tested on the device by `tests/patches/0027` (N/32 odd, K 2048 to 8192). Grep new kernels for
 qf32 magic-bias rounding (`0x4B400000`): it is wrong below v81. The fork's changes to
 `htp-lower.cpp` are the LoRA exclusion in `can_lower` and the call into `htp-lower-fast.inc`, which
 relies on how `can_lower`, `is_selected_root` and `htp_kparams_solve` depend on the lowered flags:

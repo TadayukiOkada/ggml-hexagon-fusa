@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index e92194ce4..4b7b12929 100644
+index 4144a4d7c..86f39fdfa 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5924,6 +5924,36 @@ struct test_gated_delta_net_replay : public test_case {
+@@ -6298,6 +6298,36 @@ struct test_gated_delta_net_replay : public test_case {
      }
  };
  
@@ -39,7 +39,7 @@ index e92194ce4..4b7b12929 100644
  // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
  struct test_gated_delta_net_cache_fusion : public test_case {
      const ggml_type type;
-@@ -15140,6 +15170,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16163,6 +16193,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
      test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
  
