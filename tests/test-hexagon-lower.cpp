@@ -3,10 +3,11 @@
 // (ggml/src/ggml-hexagon/htp-lower-fast.inc). GGML_HEXAGON_LOWER_VERIFY=1 runs both on every graph and
 // aborts on any difference; this test sets it and computes small random F32 graphs on the HTP: mat-muls
 // with F16 weights, element-wise and broadcast binary ops, scale, RMS norm, unary ops, split GLUs, repeat,
-// sum_rows, softmax and transposes. Three graphs come first: a case where
+// sum_rows, softmax and transposes. Four graphs come first: a case where
 // an earlier fast version gave up a transaction that upstream completes (S = REPEAT(x), T = ADD(S, y),
 // U = SCALE(T), F = SWIGLU(S, U), G = SWIGLU(S, T), SUM_ROWS of F and G), a root with 65 users (more
-// touched nodes than one word of the fast version's bitset) and two branches on offset views of one root.
+// touched nodes than one word of the fast version's bitset), two branches on offset views of one root,
+// and a dirty node expanding a lowerable input that is not itself a selected root (llama.cpp v1.1.1).
 //
 // usage: test-hexagon-lower [device, default HTP0] [random graphs, default 300] [fast mode, default 2]
 //   fast mode: GGML_HEXAGON_LOWER_FAST (1 without the connectivity check, 2 with it)
@@ -122,6 +123,13 @@ struct graph_case {
         outs.push_back(ggml_sum_rows(cc, ggml_mul(cc, ggml_rms_norm(cc, v1, 1e-6f), vec())));
     }
 
+    // dirty node expands a lowerable input that is not itself a selected root (llama.cpp v1.1.1)
+    void pinned_unselected_input() {
+        ggml_tensor * a = ggml_add(cc, inputs[0], inputs[1]);
+        ggml_tensor * s = ggml_repeat(cc, vec(), inputs[2]);
+        outs.push_back(ggml_sum_rows(cc, ggml_swiglu_split(cc, s, a)));
+    }
+
     enum result { COMPUTED, FAILED, SKIPPED };
 
     result run() {
@@ -208,12 +216,17 @@ int main(int argc, char ** argv) {
         }
         return r;
     };
-    void (graph_case::*pinned[])() = { &graph_case::pinned, &graph_case::pinned_wide, &graph_case::pinned_views };
-    for (int i = 0; i < 3; ++i) {
+    void (graph_case::*pinned[])() = {
+        &graph_case::pinned,
+        &graph_case::pinned_wide,
+        &graph_case::pinned_views,
+        &graph_case::pinned_unselected_input,
+    };
+    for (size_t i = 0; i < sizeof(pinned) / sizeof(pinned[0]); ++i) {
         graph_case g(be, rng);
         (g.*pinned[i])();
-        if (count(g.run(), "pinned graph", i) == graph_case::SKIPPED) {
-            fprintf(stderr, "test-hexagon-lower: pinned graph %d has an op the device does not support\n", i);
+        if (count(g.run(), "pinned graph", (int) i) == graph_case::SKIPPED) {
+            fprintf(stderr, "test-hexagon-lower: pinned graph %zu has an op the device does not support\n", i);
             ++n_fail;
         }
     }

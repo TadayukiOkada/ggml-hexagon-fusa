@@ -98,7 +98,7 @@ For the next import: upstream's renames were mechanical in every DSP file except
 
 | Local change | Upstream v1.1.1 | Decision |
 |---|---|---|
-| Release points inside the HMX matmuls (`HTP_YIELD_IN_OPS`) and between experts of MUL_MAT_ID | `matmul-ops.c` split into `matmul-hmx-f16.c`, `matmul-hmx-w8a8.c`, `matmul-hvx.c` with an `rt` struct and `_pipelined` / `_seq` variants per kernel | Moved into every F16 and W8A8 kernel (2D, NX-GLU, NX, MUL_MAT_ID; 26 points, the same places as before). After a release the kernels reload the column scales, IQ2 LUT, bias, the new weight scales and the fused RMS-norm weight, then restart from the next unfinished chunk |
+| Release points inside the HMX matmuls (`HTP_YIELD_IN_OPS`) and between experts of MUL_MAT_ID | `matmul-ops.c` split into `matmul-hmx-f16.c`, `matmul-hmx-w8a8.c`, `matmul-hvx.c` with an `rt` struct and `_pipelined` / `_seq` variants per kernel | Moved into every F16 and W8A8 kernel (2D, NX-GLU, NX, MUL_MAT_ID; 36 points after the pipelined/seq split, the same places as before). After a release the kernels reload the column scales, IQ2 LUT, bias, the new weight scales and the fused RMS-norm weight, then restart from the next unfinished chunk |
 | Zero-padded K for flat F16/F32 HMX weights | No padding on the 2D path | Kept (`pad_k`, DMA width `k_valid`, row tails zeroed after each transfer); batched and MUL_MAT_ID still refuse a K that is not a multiple of 32 on the host |
 | Few-row HVX matmul, packed Q4_0 VTCM stride, batched flat DMA | none | Kept; the few-row path now applies the fused weight scales (`ffdf442`) |
 | Runtime LoRA fusion | Fused weight scales on MUL_MAT (`src[2]`/`src[3]`) | LoRA uses the new HMX output helpers and the shared IQ2 unpack code; scaled MUL_MATs are not folded into LoRA (`fa373ac`), the LoRA kernels take no scale |
@@ -107,6 +107,7 @@ For the next import: upstream's renames were mechanical in every DSP file except
 | CONV_2D_DW rounds | conv2d_dw moved to `conv2d-dw-ops.c`, new 5x5 DMA kernel | Rounds moved with it and added to the 5x5 kernel (plane rounds of about 2 MiB, no reload: each thread call sets up its own VTCM state) |
 | Op budget | F8_E4M3 weights, scales, `MUL_ID`; CONV_2D cost-based tile solver | No new op (`review-ops`). On the EVK every F8_E4M3 matmul case that the HTP takes passed (121, 136 left to the CPU); the longest took 19.3 ms (a batch of 1536 small matrices), under the 25 ms budget. CONV_2D keeps its rate of 0.6 TFLOP/s for the whole op |
 | `ca123ba76` backport | In this import | `hmx-mm-w8a8-kernels.h` and `hmx-w8a8-utils.h` match upstream again; `hmx-fa-w8a8-kernels.h` keeps the split of the HMX deep load into 64 KiB ranges |
+| Fast graph lowering (`htp-lower-fast.inc`) | `htp_lower_graph` no longer checks `is_selected_root` on input expansion | Updated `htp-lower-fast.inc` to expand every unlowered lowerable input and output root directly and removed the now-dead waiting/cut-tree state; added `pinned_unselected_input` to `tests/test-hexagon-lower.cpp` |
 
 For the next import: check every new upstream DSP path against `htp-budget.cpp` and the yield points
 (`review-ops`); upstream's HVX flash attention split over KV blocks (`can_split_kv`, decode) has no

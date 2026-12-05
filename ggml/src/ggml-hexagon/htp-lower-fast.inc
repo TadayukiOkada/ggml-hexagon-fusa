@@ -2,78 +2,30 @@
 // same lowered roots and kernel params as upstream's loops and much less work.
 //
 // Upstream applies a root, then scans the touched nodes in the order they were first touched: a dirty
-// node is solved; if that fails, its lowerable outputs and its lowerable selected inputs are lowered
-// (an expansion) and the scan starts again from the first node. The transaction is rolled back when a
-// scan without an expansion leaves a node unsolved. SenseVoice's 70-layer encoder takes 1.1 s on the
-// host CPU this way. Here:
+// node is solved; if that fails, every unlowered lowerable output and input root of the node is
+// lowered (an expansion) and the scan starts again from the first node. The transaction is rolled
+// back when a scan without an expansion leaves a node unsolved. SenseVoice's 70-layer encoder takes
+// 1.1 s on the host CPU this way. Here:
 //
 // - A visit of a dirty node can do something only if one of its roots was lowered since its last visit
-//   (stale: the solve may give another answer, and its outputs or inputs may not be lowerable any more)
-//   or one of its lowerable inputs may have become a selected root (woken). The other visits fail
-//   without an expansion and change nothing. Upstream's scan therefore does the same solves and
-//   expansions as always taking the first touched node that is stale or woken.
+//   (stale: the solve may give another answer, and its outputs or inputs may not be lowerable any more).
+//   The other visits fail without an expansion and change nothing, so upstream's scan does the same
+//   solves and expansions as always taking the first touched node that is stale.
+// - If a dirty node fails to solve and has no unlowered lowerable output or input root left to expand,
+//   it stays unsolved and the transaction immediately rolls back (dead_end).
 // - htp_lower_inplace_types_ok() and htp_kparams_solve() depend only on the node, the lowered flags of
 //   its inputs and outputs and its kernel params, so their results are kept for the whole graph.
-// - A transaction ends as soon as a dirty node can no longer change, because upstream then rolls it
-//   back too: either all its roots are lowered or not lowerable, or none of the nodes that can still
-//   act is connected to it through lowerable roots that are not lowered yet (found with cuts in the
-//   node order that no such root spans).
 //
-// GGML_HEXAGON_LOWER_FAST=0 runs upstream's loops, =1 runs this without the connectivity check.
+// GGML_HEXAGON_LOWER_FAST=0 runs upstream's loops; >0 runs this fast path.
 // GGML_HEXAGON_LOWER_VERIFY=1 runs upstream's loops first and aborts if the results differ.
 
 #include <chrono>
-#include <climits>
 #include <cstdlib>
 
 static int htp_lower_env(const char * name, int def) {
     const char * v = getenv(name);
     return (v && *v) ? atoi(v) : def;
 }
-
-// Range add and range minimum over the cut positions 0..n-1 (cut k lies between nodes k-1 and k).
-struct htp_lower_cut_tree {
-    int              n = 1;
-    std::vector<int> mn, lz;
-
-    void init(int n_) {
-        n = n_ > 0 ? n_ : 1;
-        mn.assign(4 * (size_t) n, 0);
-        lz.assign(4 * (size_t) n, 0);
-    }
-    void add(int l, int r, int v) {
-        if (l <= r) {
-            add(1, 0, n - 1, l, r, v);
-        }
-    }
-    int min(int l, int r) const { return l <= r ? min(1, 0, n - 1, l, r) : INT_MAX / 2; }
-
-  private:
-    void add(int x, int lo, int hi, int l, int r, int v) {
-        if (r < lo || hi < l) {
-            return;
-        }
-        if (l <= lo && hi <= r) {
-            mn[x] += v;
-            lz[x] += v;
-            return;
-        }
-        const int m = (lo + hi) / 2;
-        add(2 * x, lo, m, l, r, v);
-        add(2 * x + 1, m + 1, hi, l, r, v);
-        mn[x] = std::min(mn[2 * x], mn[2 * x + 1]) + lz[x];
-    }
-    int min(int x, int lo, int hi, int l, int r) const {
-        if (r < lo || hi < l) {
-            return INT_MAX / 2;
-        }
-        if (l <= lo && hi <= r) {
-            return mn[x];
-        }
-        const int m = (lo + hi) / 2;
-        return std::min(min(2 * x, lo, m, l, r), min(2 * x + 1, m + 1, hi, l, r)) + lz[x];
-    }
-};
 
 template <typename CanLower, typename IsSelected, typename IsSeed, typename TryLowerRoot>
 static bool htp_lower_transactions_fast(
@@ -198,22 +150,6 @@ static bool htp_lower_transactions_fast(
         }
     }
 
-    // span: for each cut, the lowerable roots not lowered yet whose users lie on both sides of it.
-    // root_users lists are in node order.
-    htp_lower_cut_tree span;
-    span.init((int) n_nodes + 1);
-    auto span_add = [&](int r, int v) {
-        const std::vector<size_t> & u = *users[r];
-        if (!u.empty()) {
-            span.add((int) u.front() + 1, (int) u.back(), v);
-        }
-    };
-    for (int r = 0; r < n_roots; ++r) {
-        if (lowerable[r]) {
-            span_add(r, 1);
-        }
-    }
-
     auto is_selected = [&](int r) -> bool {
         if (selected[r] < 0) {
             selected[r] = is_selected_root(roots[r]) ? 1 : 0;
@@ -263,12 +199,11 @@ static bool htp_lower_transactions_fast(
         size_t  idx;
         bool    dirty;
         bool    stale;
-        bool    woken;
         int32_t kernel_params[n_kp];
     };
     std::vector<touched_node> touched;
     std::vector<int>          touched_pos(n_nodes, -1);
-    std::vector<uint64_t>     active;  // touched positions that are dirty and stale or woken
+    std::vector<uint64_t>     active;  // touched positions that are dirty and stale
     std::vector<int>          tx_roots;
     size_t                    n_dirty = 0;
 
@@ -296,7 +231,6 @@ static bool htp_lower_transactions_fast(
             }
         }
         lowered[r] = on;
-        span_add(r, on ? -1 : 1);
         for (int w : sel_deps[r]) {
             selected[w] = -1;
         }
@@ -325,68 +259,10 @@ static bool htp_lower_transactions_fast(
             touched[pos].stale = true;
             set_active(pos);
         }
-        for (int w : sel_deps[r]) {
-            if (lowered[w]) {
-                continue;
-            }
-            for (size_t idx : *users[w]) {
-                const int pos = touched_pos[idx];
-                if (pos >= 0 && touched[pos].dirty) {
-                    touched[pos].woken = true;
-                    set_active(pos);
-                }
-            }
-        }
         return true;
     };
 
-    // Whether a dirty node that is not active can never change again: no active node is connected to
-    // it through lowerable roots that are not lowered yet. Checked for the first and last such node.
-    std::vector<size_t> active_idx;
-    auto stuck_for_good = [&]() -> bool {
-        size_t n_active = 0;
-        for (uint64_t w : active) {
-            n_active += (size_t) __builtin_popcountll(w);
-        }
-        if (n_active == n_dirty || n_active == 0) {
-            return false;  // no stuck node, or the transaction ends anyway
-        }
-        size_t s_min = SIZE_MAX, s_max = 0;
-        active_idx.clear();
-        for (size_t pos = 0; pos < touched.size(); ++pos) {
-            const touched_node & t = touched[pos];
-            if (!t.dirty) {
-                continue;
-            }
-            if (pos / 64 < active.size() && ((active[pos / 64] >> (pos % 64)) & 1)) {
-                active_idx.push_back(t.idx);
-            } else {
-                s_min = std::min(s_min, t.idx);
-                s_max = std::max(s_max, t.idx);
-            }
-        }
-        if (s_min == SIZE_MAX || active_idx.empty()) {
-            return false;
-        }
-        auto isolated = [&](size_t s) -> bool {
-            bool   has_below = false, has_above = false;
-            size_t below = 0, above = SIZE_MAX;
-            for (size_t a : active_idx) {
-                if (a < s) {
-                    has_below = true;
-                    below     = std::max(below, a);
-                } else {
-                    has_above = true;
-                    above     = std::min(above, a);
-                }
-            }
-            return (!has_below || span.min((int) below + 1, (int) s) == 0) &&
-                   (!has_above || span.min((int) s + 1, (int) above) == 0);
-        };
-        return isolated(s_min) || (s_max != s_min && isolated(s_max));
-    };
-
-    size_t n_tx = 0, n_ok = 0, n_visits = 0, n_dead = 0, n_cut = 0, max_touched = 0;
+    size_t n_tx = 0, n_ok = 0, n_visits = 0, n_dead = 0, max_touched = 0;
 
     auto try_lower = [&](int seed) {
         ++n_tx;
@@ -406,7 +282,6 @@ static bool htp_lower_transactions_fast(
             active[pos / 64] &= ~(1ull << (pos % 64));
             touched_node & t = touched[pos];
             ++n_visits;
-            t.woken = false;
             if (t.stale) {
                 t.stale = false;
                 if (solve(t.idx)) {
@@ -417,32 +292,20 @@ static bool htp_lower_transactions_fast(
             }
             const size_t idx      = t.idx;
             bool         expanded = false;
-            bool         waiting  = false;
             for (int r : out_rids[idx]) {
                 if (r >= 0 && lowerable[r] && !lowered[r] && apply_root(r)) {
                     expanded = true;
                 }
             }
             for (int r : in_rids[idx]) {
-                if (r >= 0 && lowerable[r] && !lowered[r]) {
-                    if (is_selected(r)) {
-                        if (apply_root(r)) {
-                            expanded = true;
-                        }
-                    } else {
-                        waiting = true;
-                    }
+                if (r >= 0 && lowerable[r] && !lowered[r] && apply_root(r)) {
+                    expanded = true;
                 }
             }
             // All roots of the node are lowered or not lowerable: it stays unsolved.
-            if (!expanded && !waiting) {
+            if (!expanded) {
                 dead_end = true;
                 ++n_dead;
-                break;
-            }
-            if (opt_fast >= 2 && stuck_for_good()) {
-                dead_end = true;
-                ++n_cut;
                 break;
             }
         }
@@ -484,9 +347,9 @@ static bool htp_lower_transactions_fast(
     }
 
     const double t_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-    HEX_VERBOSE("ggml-hex: %s lower-fast mode=%d tx=%zu ok=%zu visits=%zu solves=%zu memo_hits=%zu dead=%zu cut=%zu "
+    HEX_VERBOSE("ggml-hex: %s lower-fast mode=%d tx=%zu ok=%zu visits=%zu solves=%zu memo_hits=%zu dead=%zu "
                 "max_touched=%zu %.3f ms\n",
-                htp_session_name(sess), opt_fast, n_tx, n_ok, n_visits, n_solves, n_memo_hits, n_dead, n_cut,
+                htp_session_name(sess), opt_fast, n_tx, n_ok, n_visits, n_solves, n_memo_hits, n_dead,
                 max_touched, t_ms);
 
     if (opt_verify) {
