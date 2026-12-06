@@ -1964,6 +1964,132 @@ static bool htp_post_fuse_is_safe(
     return !htp_has_intervening_write(nodes, p + 1, c, nodes.size(), protected_tensors, n_protected);
 }
 
+// fork: GET_ROWS (state rows -> temporary) + CPY (temporary -> cell) + GATED_DELTA_NET (reads the cell, stores the
+// new state over it) becomes the GDN reading the state rows by index, as before llama.cpp 7b74cb92d. The move is
+// dead after the fusion: its only reader is the GDN and the GDN's state store covers the same bytes. One sequence
+// only, so that the store cannot overwrite a cell that is still to be read.
+static bool htp_fuse_gdn_state_moved(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes, size_t & c) {
+    const htp_opnode & g = nodes[c];
+    const ggml_tensor * v = g.inputs[2];
+    const ggml_tensor * s = g.inputs[5];
+    if (v->ne[3] != 1 || g.outputs.size() < 2 || !g.outputs[1] || g.fused.size() + 2 > HTP_OP_MAX_FUSED) {
+        return false;
+    }
+    const ggml_tensor * store = g.outputs[1];
+    const uint8_t *     s_ptr = htp_tensor_data_ptr(s);
+    const size_t        s_len = htp_tensor_nbytes(s);
+    if (htp_tensor_data_ptr(store) != s_ptr || htp_tensor_nbytes(store) != s_len || !ggml_is_contiguous(s)) {
+        return false;
+    }
+
+    // the move: the last CPY before c that writes exactly the bytes the GDN reads
+    size_t m = c;
+    for (size_t i = c; i > 0; --i) {
+        const htp_opnode & n = nodes[i - 1];
+        if (n.opcode == HTP_OP_CPY && n.fused.empty() && n.outputs.size() == 1 &&
+            htp_tensor_data_ptr(n.dst()) == s_ptr && htp_tensor_nbytes(n.dst()) == s_len) {
+            m = i - 1;
+            break;
+        }
+    }
+    if (m == c) {
+        return false;
+    }
+    const ggml_tensor * moved = nodes[m].src0();
+    const ggml_tensor * cell  = nodes[m].dst();
+    if (!moved || !moved->view_src || moved->view_offs != 0 || !ggml_is_contiguous(moved) ||
+        !ggml_is_contiguous(cell) || moved->type != s->type || cell->type != s->type ||
+        ggml_nelements(moved) != ggml_nelements(s) || (moved->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    const ggml_tensor * tmp = moved->view_src;
+
+    // the gather that wrote the temporary
+    size_t p = m;
+    for (size_t i = 0; i < m; ++i) {
+        if (nodes[i].opcode == HTP_OP_GET_ROWS && nodes[i].fused.empty() && nodes[i].outputs.size() == 1 &&
+            nodes[i].dst() == tmp) {
+            p = i;
+            break;
+        }
+    }
+    if (p == m) {
+        return false;
+    }
+    const ggml_tensor * gr_src0 = nodes[p].src0();
+    const ggml_tensor * gr_src1 = nodes[p].src1();
+    if (tmp->ne[1] != 1 || gr_src1->ne[0] != 1 || ggml_is_view(tmp) || (tmp->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        (htp_tensor_root(store)->flags & GGML_TENSOR_FLAG_OUTPUT) || tmp->type != gr_src0->type ||
+        htp_tensors_overlap(g.outputs[0], gr_src0) || htp_tensors_overlap(g.outputs[0], gr_src1) ||
+        htp_tensors_overlap(store, gr_src1)) {
+        return false;
+    }
+    // the store is one row of the state rows, at a row boundary (as the slot_aligned case above)
+    if (htp_tensors_overlap(store, gr_src0)) {
+        const uintptr_t src0_ptr = (uintptr_t) htp_tensor_data_ptr(gr_src0);
+        const uintptr_t dst_ptr  = (uintptr_t) s_ptr;
+        if (store->type != gr_src0->type || dst_ptr < src0_ptr || gr_src0->nb[1] == 0 ||
+            (dst_ptr - src0_ptr) % gr_src0->nb[1] != 0 || (store->ne[2] != 1 && gr_src0->nb[1] != store->nb[2])) {
+            return false;
+        }
+    }
+    // the GDN's other inputs do not read the cell (the move into it is dropped)
+    for (size_t j = 0; j < 5; ++j) {
+        if (g.inputs[j] && htp_tensors_overlap(g.inputs[j], s)) {
+            return false;
+        }
+    }
+    // the temporary has no other reader (by tensor: its memory is reused after the move); nothing between the
+    // move and the GDN touches the cell
+    for (size_t k = 0; k < nodes.size(); ++k) {
+        if (k == p || k == m) {
+            continue;
+        }
+        for (const ggml_tensor * in : nodes[k].inputs) {
+            if (!in) {
+                continue;
+            }
+            if (htp_tensor_is_view_of(in, tmp)) {
+                return false;
+            }
+            if (k > m && k < c && htp_tensors_overlap(in, s)) {
+                return false;
+            }
+        }
+        if (k > m && k < c) {
+            for (const ggml_tensor * out : nodes[k].outputs) {
+                if (out && htp_tensors_overlap(out, s)) {
+                    return false;
+                }
+            }
+        }
+    }
+    // the state rows and the index are not written between the gather and the GDN (the move is dropped)
+    const ggml_tensor * protected_t[] = { gr_src0, gr_src1 };
+    if (htp_has_intervening_write(nodes, p + 1, c, m, protected_t, 2)) {
+        return false;
+    }
+    // nothing writes the temporary between the gather and the move (after the move its memory may be reused)
+    if (htp_has_intervening_write(nodes, p + 1, m, m, &tmp, 1)) {
+        return false;
+    }
+
+    htp_opnode cand = g;
+    cand.inputs[5] = gr_src0;
+    cand.inputs.push_back(gr_src1);
+    cand.fused.insert(cand.fused.begin(), nodes[m].node);
+    cand.fused.insert(cand.fused.begin(), nodes[p].node);
+    if (!htp_kparams_solve(sess, cand)) {
+        return false;
+    }
+
+    nodes[c] = std::move(cand);
+    nodes.erase(nodes.begin() + (ptrdiff_t) m);
+    nodes.erase(nodes.begin() + (ptrdiff_t) p);
+    c -= 2;
+    return true;
+}
+
 static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_GATED_DELTA_NET || nodes[c].inputs.size() != 6 ||
@@ -1989,7 +2115,13 @@ static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::ve
                 break;
             }
         }
-        if (p == c) continue;
+        if (p == c) {
+            // fork: llama.cpp 7b74cb92d reads recurrent states from their cells. When they are not in place
+            // (a new sequence: the zeroed state), the gather writes a temporary and a CPY moves it into the cell
+            // that the GDN then reads, so the state input is no longer the GET_ROWS output.
+            htp_fuse_gdn_state_moved(sess, nodes, c);
+            continue;
+        }
 
         const ggml_tensor * gr_src0 = nodes[p].src0();
         const ggml_tensor * gr_src1 = nodes[p].src1();
