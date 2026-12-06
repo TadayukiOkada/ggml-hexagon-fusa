@@ -1123,6 +1123,36 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         if (owner->opcode == HTP_OP_MUL_MAT_LORA || owner->opcode == HTP_OP_LORA_ADD) {
             return false;
         }
+        // fork: written in place over an F32 input that can never be lowered (a graph input or an unsafe class),
+        // the root fails htp_lower_inplace_types_ok whatever else is lowered. Left as a candidate, it is pulled
+        // into the transactions of its neighbours and rolls them back (Gemma 4 inp_scaled since llama.cpp v1.1.1).
+        for (const ggml_tensor * inp : owner->inputs) {
+            if (!inp || inp->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const ggml_tensor * in_root = htp_tensor_root(inp);
+            if (in_root == r || ggml_hexagon_tensor_is_lowered_f16(in_root)) {
+                continue;
+            }
+            auto in_safe = root_safe_class.find(in_root);
+            const bool in_lowerable = in_safe != root_safe_class.end() && in_safe->second && find_owner(in_root);
+            if (in_lowerable) {
+                continue;
+            }
+            // compare with the range the output would have once lowered (htp_tensor_data_ptr / htp_tensor_nbytes)
+            const uintptr_t i0 = (uintptr_t) inp->data;
+            const uintptr_t i1 = i0 + ggml_nbytes(inp);
+            for (const ggml_tensor * out : owner->outputs) {
+                if (!out || htp_tensor_root(out) != r) {
+                    continue;
+                }
+                const uintptr_t o0 = (uintptr_t) r->data + ((uintptr_t) out->data - (uintptr_t) r->data) / 2;
+                const uintptr_t o1 = o0 + ggml_nbytes(out) / 2;
+                if (i0 < o1 && o0 < i1) {
+                    return false;
+                }
+            }
+        }
         return true;
     };
 
