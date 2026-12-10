@@ -51,7 +51,10 @@ int main(void) {
     do {                                                                                      \
         call;                                                                                 \
         t0 = qurt_get_core_pcycles();                                                         \
-        for (int k = 0; k < REPS; ++k) { call; }                                              \
+        for (int k = 0; k < REPS; ++k) {                                                      \
+            call;                                                                             \
+            asm volatile("" : : "r"(dst), "r"(d32) : "memory"); /* keep every rep */          \
+        }                                                                                     \
         t1 = qurt_get_core_pcycles();                                                         \
         printf("BENCH %-28s %8llu pcycles/row  %.3f /elem\n", label, (t1 - t0) / REPS,      \
                (double) (t1 - t0) / REPS / N);                                                \

@@ -208,6 +208,8 @@ static inline uint16_t hvx_scale_f32_to_f16_rne(float f) {
 // x = +-0 gives +0, x = +-inf gives inf with the product's sign, a NaN x gives x made quiet.
 // The scale exponent is limited to 25..237, so the F32 product of any finite nonzero F16 x is a
 // normal number (biased exponent 1..254 after rounding); other scales take the scalar loop.
+// As upstream, dst and src of the row functions must not overlap (restrict); scale_f16 stages them
+// in separate VTCM buffers.
 struct hvx_scale_f16_k {
     HVX_Vector a, c, es_m128, sign_s;
 };
@@ -244,7 +246,8 @@ static inline HVX_Vector hvx_scale_f16_exact_w(HVX_Vector w, const struct hvx_sc
     // where lsb is bit d of T (the kept lsb) and sticky covers P & 0xff below the dropped bits
     const HVX_Vector d   = Q6_Vw_vadd_VwVw(top, Q6_V_vsplat_R(2));
     const HVX_Vector lsb = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vw_vlsr_VwVw(t, d), one), stk);
-    const HVX_Vector rnd = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(top, top), lsb);   // half - 1 = 2*top + 1, plus lsb - 1 + 1
+    // half - 1 = 2*top + 1: rnd = 2*top + (lsb | sticky), and the + 1 is added with T below
+    const HVX_Vector rnd = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(top, top), lsb);
     const HVX_Vector mm  = Q6_Vw_vlsr_VwVw(Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(t, rnd), one), d);
 
     // F32 value M * 2^(e-150), M in [2^23, 2^24] (2^24 after a carry); eb = e - 113. F16 RNE in one

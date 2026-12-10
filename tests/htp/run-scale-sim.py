@@ -25,10 +25,11 @@ def scales(n_random):
     s += [f32max, -f32max, -2.0 ** -126, -2.0 ** -100]
     # scales the exact path does not take (biased exponent 0 or 255): zero, subnormal, inf, NaN
     s += [0.0, -0.0, 2.0 ** -149, -(2.0 ** -140), float("inf"), float("-inf"), float("nan")]
-    # the edges of the exact path (scale exponent 25..237) and one past them (scalar loop)
+    # the edges of the exact path (scale exponent 25..237) and one past them (scalar loop), both signs
     for es in (24, 25, 237, 238):
         for mant in (0x800000, 0xffffff):
             s.append(mant * 2.0 ** (es - 150))
+            s.append(-mant * 2.0 ** (es - 150))
     # mantissa 0xfec18e: x = 0x3c05 (mx 1029) gives P = 2^34 - 58 and rounds M up to 2^24 (a carry
     # into the exponent); at these exponents e hits the F16 boundaries (2^-25 tie, 2^-14, 65520)
     for es in (25, 50, 86, 97, 101, 112, 113, 127, 142, 200, 237):
@@ -61,7 +62,7 @@ def main():
     ap.add_argument("--compile-commands", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--random", type=int, default=40, help="random scales per group")
-    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--timeout", type=int, default=10800, help="seconds per simulator run (the full test takes over an hour)")
     ap.add_argument("--bench", action="store_true", help="also run bench-scale-f16 (cycle counts)")
     ap.add_argument("--bench-only", action="store_true")
     args = ap.parse_args()
@@ -71,7 +72,8 @@ def main():
     db = json.loads(args.compile_commands.read_text())
     entry = next(x for x in db if x["file"].endswith("/unary-ops.c"))
     flags = entry.get("arguments") or shlex.split(entry["command"])
-    flags = [x for x in flags if x != "-flto"]
+    flags = [x for x in flags if not x.startswith("-flto")]
+    cwd = entry.get("directory")
     if not args.bench_only:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
@@ -83,9 +85,10 @@ def main():
         obj, so = out / (name + ".o"), out / (name + ".so")
         cmd = list(flags)
         cmd[cmd.index("-o") + 1] = str(obj)
-        cmd[cmd.index("-c") + 1] = str(Path(__file__).with_name(name + ".c"))
+        src_idx = cmd.index(entry["file"]) if entry["file"] in cmd else cmd.index("-c") + 1
+        cmd[src_idx] = str(Path(__file__).resolve().with_name(name + ".c"))
         cmd += ["-Wno-unused-function", "-Wno-unused-variable", "-Wno-format"]
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, cwd=cwd, check=True)
         subprocess.run([str(tools / "bin/hexagon-clang"), "-mv73", "-shared", "-G0", "-fpic",
                         "-Wl,-Bsymbolic", "-Wl,--no-threads", str(obj), "-o", str(so), "-lc"], check=True)
         cmd = [str(tools / "bin/hexagon-sim"), "-mv73na_1", "--simulated_returnval", "--usefs", str(out),
