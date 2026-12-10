@@ -4032,7 +4032,8 @@ static int execute_op_unary(struct htp_ops_context * octx) {
     // Each round stages its own rows; nothing in VTCM outlives a round.
     size_t round_bytes = 32u << 20;
 #if __HVX_ARCH__ < 79
-    // F16 SCALE is a scalar loop below v79 (exact rounding, hvx-scale.h), several times slower per byte
+    // F16 SCALE is exact below v79 (hvx-scale.h): integer HVX for offset +0 (about 2 cycles per
+    // element on one thread) or a scalar loop otherwise (about 57), many times slower per byte
     // than the HVX ops the 32 MiB rounds were sized for.
     if (octx->op == HTP_OP_SCALE && is_f16) {
         round_bytes = 4u << 20;
