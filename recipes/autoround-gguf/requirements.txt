@@ -1,0 +1,12 @@
+# Versions this recipe was tested with (Python 3.12; auto-round 0.16.1 needs Python >= 3.11).
+# torch: install the CUDA build for your driver, e.g.
+#   pip install --extra-index-url https://download.pytorch.org/whl/cu132 -r requirements.txt
+auto-round==0.16.1
+transformers==5.26.0
+torch==2.15.0
+datasets==5.2.0
+accelerate==1.16.0
+tokenizers==0.23.3
+safetensors==0.8.0
+sentencepiece==0.2.3
+huggingface-hub==2.6.0

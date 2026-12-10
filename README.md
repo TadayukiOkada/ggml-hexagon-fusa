@@ -390,6 +390,10 @@ blocking, spins for up to 100 microseconds per batch response and then sleeps
 50 microseconds after each empty read. The sleep can add latency (about 2 ms
 per wait on the FuSa board's guest).
 
+## Quantization recipe (AutoRound GGUF)
+
+[`recipes/autoround-gguf/`](recipes/autoround-gguf/README.md) builds `Q4_0` and `Q4_K_M` GGUFs with Intel AutoRound from calibration data that the target model generates itself (`gen_self_calib.py`, `make_calib.py`, `quantize.sh`), and shows how to check them on HTP v73. On five 1B–3B models, AutoRound `Q4_0` has a 35.8–62.7% lower WikiText-2 KLD than `imatrix` `Q4_0` from the same calibration text and 35.2–57.8% lower than four public `Q4_0` releases, at `Q4_0` speed; `Q4_K_M` remains more accurate. Measurements are in [`recipes/autoround-gguf/BENCHMARKS.md`](recipes/autoround-gguf/BENCHMARKS.md).
+
 ## Relation to upstream
 
 The backend sources start from upstream `ggml/src/ggml-hexagon/`. The
