@@ -6,6 +6,9 @@ This script packs shorter conversations until each packed sample reaches
 ``--min-conv-tokens`` (default 600), filters general text samples to
 ``--min-wiki-tokens`` (default 512), shuffles deterministically, and writes
 JSONL (``{"text": ...}``) plus an optional plain-text file for ``llama-imatrix``.
+
+General text given as plain text (for example WikiText-2 ``wiki.train.raw``) is cut into consecutive
+``--wiki-chunk-chars`` (default 4096) character pieces; a shorter last piece is dropped.
 """
 
 from __future__ import annotations
@@ -63,8 +66,8 @@ def load_conversations(
     return items
 
 
-def load_wikitext(path: Path, fmt: str = "auto") -> list[str]:
-    """Load general-domain calibration text from JSONL or blank-line-separated plain text."""
+def load_wikitext(path: Path, fmt: str = "auto", chunk_chars: int = 4096) -> list[str]:
+    """Load general-domain calibration text from JSONL, or from plain text cut into chunk_chars pieces."""
     resolved = fmt
     if resolved == "auto":
         resolved = "jsonl" if path.suffix.lower() == ".jsonl" else "txt"
@@ -83,8 +86,12 @@ def load_wikitext(path: Path, fmt: str = "auto") -> list[str]:
         return texts
 
     if resolved == "txt":
+        if chunk_chars <= 0:
+            raise ValueError("chunk_chars must be positive")
         raw_text = path.read_text(encoding="utf-8")
-        return [block.strip() for block in raw_text.split("\n\n") if block.strip()]
+        # consecutive fixed-size pieces (WikiText paragraphs are separated by " \n" lines and are mostly
+        # shorter than --min-wiki-tokens, so splitting on blank lines does not work)
+        return [raw_text[i:i + chunk_chars] for i in range(0, len(raw_text) - chunk_chars + 1, chunk_chars)]
 
     raise ValueError(f"Unsupported wikitext format: {fmt}")
 
@@ -188,6 +195,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="Format of --wikitext (default: auto)",
     )
+    parser.add_argument(
+        "--wiki-chunk-chars",
+        type=int,
+        default=4096,
+        help="Characters per general-text sample when --wikitext is plain text (default: 4096)",
+    )
     parser.add_argument("--n-conv", type=int, default=128, help="Number of packed conversation samples (default: 128)")
     parser.add_argument("--n-wiki", type=int, default=128, help="Number of general-text samples (default: 128)")
     parser.add_argument(
@@ -236,7 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.n_conv > 0
         else []
     )
-    wiki_texts = load_wikitext(args.wikitext, args.wikitext_format) if args.n_wiki > 0 else []
+    wiki_texts = load_wikitext(args.wikitext, args.wikitext_format, args.wiki_chunk_chars) if args.n_wiki > 0 else []
 
     samples = build_calibration_samples(
         conv_texts=conv_texts,

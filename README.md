@@ -392,7 +392,7 @@ per wait on the FuSa board's guest).
 
 ## Quantization recipe (AutoRound GGUF)
 
-[`recipes/autoround-gguf/`](recipes/autoround-gguf/README.md) provides an end-to-end calibration, quantization, and validation workflow (`make_calib.py` + `quantize.sh`) for building `Q4_0` and `Q4_K_M` GGUFs tuned with Intel AutoRound for Hexagon HTP v73. Across 5 tested 1B–3B models, AutoRound `Q4_0` reduces 128-chunk WikiText-2 KLD by 32.7–65.9% versus same-calibration `imatrix` and public Hugging Face `Q4_0` releases while decoding 10.5–15.5% faster than `Q4_K_M` on HTP0; see [`recipes/autoround-gguf/BENCHMARKS.md`](recipes/autoround-gguf/BENCHMARKS.md) for the full measurements.
+[`recipes/autoround-gguf/`](recipes/autoround-gguf/README.md) builds `Q4_0` and `Q4_K_M` GGUFs with Intel AutoRound from calibration data that the target model generates itself (`gen_self_calib.py`, `make_calib.py`, `quantize.sh`), and shows how to check them on HTP v73. On five 1B–3B models, AutoRound `Q4_0` has a 35.8–62.7% lower WikiText-2 KLD than `imatrix` `Q4_0` from the same calibration text and 35.2–57.8% lower than four public `Q4_0` releases, at `Q4_0` speed; `Q4_K_M` remains more accurate. Measurements are in [`recipes/autoround-gguf/BENCHMARKS.md`](recipes/autoround-gguf/BENCHMARKS.md).
 
 ## Relation to upstream
 

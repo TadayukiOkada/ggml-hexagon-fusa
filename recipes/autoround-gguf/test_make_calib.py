@@ -41,9 +41,27 @@ class MakeCalibTests(unittest.TestCase):
         )
         self.assertEqual(a, b)
         self.assertEqual(len(a), 8)
-        for sample in a:
+        conv_samples = [s for s in a if s.startswith("user turn")]
+        wiki_samples = [s for s in a if s.startswith("wiki")]
+        self.assertEqual(len(conv_samples), 4)
+        self.assertEqual(len(wiki_samples), 4)
+        for sample in conv_samples:
+            self.assertGreaterEqual(whitespace_tokens(sample), 60)
+        for sample in wiki_samples:
             self.assertGreaterEqual(whitespace_tokens(sample), 20)
+        for sample in a:
             self.assertNotIn("too short", sample)
+
+    def test_load_wikitext_txt_fixed_chunks(self):
+        # WikiText-style raw text: " \n" separator lines, paragraphs shorter than one sample
+        raw = "".join(f" = Heading {i} = \n \n Paragraph {i} text . \n \n" for i in range(50))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wiki.train.raw"
+            path.write_text(raw, encoding="utf-8")
+            chunks = make_calib.load_wikitext(path, "auto", chunk_chars=100)
+        self.assertEqual(len(chunks), len(raw) // 100)
+        self.assertTrue(all(len(c) == 100 for c in chunks))
+        self.assertEqual("".join(chunks), raw[: len(chunks) * 100])
 
     def test_load_conversations_jsonl_and_bfcl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,7 +140,26 @@ class MakeCalibTests(unittest.TestCase):
         self.assertIn("--iters 200", res.stdout)
         self.assertIn("--nsamples 256", res.stdout)
         self.assertIn("--seqlen 512", res.stdout)
+        self.assertIn("--seed 42", res.stdout)
+        # q4_0 defaults to no alg_ext (and no torch.compile)
+        self.assertIn("--no-enable_alg_ext --disable_torch_compile", res.stdout)
+
+    def test_quantize_sh_alg_ext_defaults_and_missing_value(self):
+        script = Path(__file__).resolve().parent / "quantize.sh"
+        base = ["bash", str(script), "--model", "m", "--dataset", "calib.jsonl", "--out", "o", "--dry-run"]
+        res = subprocess.run(base + ["--format", "q4_k_m"], capture_output=True, text=True, check=True)
         self.assertIn("--enable_alg_ext", res.stdout)
+        self.assertNotIn("--no-enable_alg_ext", res.stdout)
+        res = subprocess.run(base + ["--format", "Q4_0"], capture_output=True, text=True, check=True)
+        self.assertIn("--format gguf:q4_0", res.stdout)
+        self.assertIn("--no-enable_alg_ext", res.stdout)
+        res = subprocess.run(base + ["--format", "q4_0", "--alg-ext"], capture_output=True, text=True, check=True)
+        self.assertIn("--enable_alg_ext", res.stdout)
+        self.assertNotIn("--disable_torch_compile", res.stdout)
+        res = subprocess.run(["bash", str(script), "--model", "m", "--dataset", "calib.jsonl", "--out"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("--out needs a value", res.stderr)
 
 
 if __name__ == "__main__":
