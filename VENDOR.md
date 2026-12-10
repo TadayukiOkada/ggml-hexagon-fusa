@@ -123,4 +123,7 @@ after a change to `htp_lower_graph` or the solvers, run `test-hexagon-lower` and
 `GGML_HEXAGON_LOWER_VERIFY=1`. `htp_fuse_gdn_state_moved` (`htp-fusion.cpp`, fork) fuses the GDN state
 gather of a new sequence, which llama.cpp `7b74cb92d` moves into the cell with a CPY; check it still
 fires (`GATED_DELTA_NET+GET_ROWS+CPY+CPY` in a Qwen3.5 prefill profile) when upstream changes the
-recurrent-state graph.
+recurrent-state graph. Below v79, `hvx_scale_offset_f16` (`hvx-scale.h`, fork) computes offset +0 and scale
+exponents 25..237 exactly in integer HVX and keeps the scalar loop for the rest; upstream's qf32 path is
+inexact there (and turns inf into NaN). Keep the fork's version unless upstream's becomes exact, and run
+`tests/htp/run-scale-sim.py` (v73 simulator, numpy golden) after any change to it.
