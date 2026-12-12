@@ -155,6 +155,7 @@ static u32vec opt_pmu_evt { 0x3, 0x111, 0x100, 0x105, 0x240, 0x256, 0x7D, 0x8C }
 
 int    opt_opbatch   = 2048; // max number of ops in a batch
 static int opt_opbatch_first = 64; // ops after which the first batch of a graph is sent (0 = off)
+static int opt_graph_cache = 4;    // prepared graphs kept per session (1 = only the last one)
 int    opt_opqueue   = 8;    // max number of pending batches
 int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // batch completions: 0 = blocking, 1 = spin, 2 = sleep between polls
@@ -360,8 +361,31 @@ struct ggml_hexagon_session {
     uint32_t n_requeue     = 0;
     uint32_t queue_errors  = 0;  // DSP queue errors reported so far (htp_opbatch_rsp)
 
-    uint64_t                cached_uid = 0;
-    std::vector<htp_opnode> cached_nodes;
+    // Prepared graphs (repack, fusion, kparams, lowering done), most recently used first. Two models
+    // on one device (e.g. an MTP drafter and its target) alternate graphs; with one entry each graph
+    // was prepared again on every call. An entry is used only while every tensor of the graph still
+    // has the host flags and data pointer it had when the graph was prepared: another graph's
+    // preparation can change the flags of a shared tensor (e.g. a KV cache), and then this one is
+    // prepared again. A uid names one graph for its lifetime: ggml gives a new uid whenever the scheduler
+    // splits again, and llama reuses a graph only with the same shapes and parameters, so tensor shapes,
+    // op_params and sources of a cached uid are not checked here.
+    struct graph_cache_tensor {
+        ggml_tensor * tensor;
+        uintptr_t     flags;
+        void *        data;
+    };
+    struct graph_cache_entry {
+        uint64_t                        uid = 0;
+        int                             n_nodes = 0;
+        std::vector<htp_opnode>         nodes;
+        std::vector<graph_cache_tensor> tensors;
+    };
+    std::vector<graph_cache_entry> graph_cache;
+
+    graph_cache_entry * graph_cache_find(const ggml_cgraph * graph);
+    graph_cache_entry & graph_cache_insert(const ggml_cgraph * graph);
+    graph_cache_entry   graph_cache_uncached;  // a graph without uid (prepared on every call, never kept)
+    void                graph_cache_clear() { graph_cache.clear(); }
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -726,8 +750,7 @@ static bool ggml_hexagon_tensor_untile_for_write(ggml_hexagon_session * sess, gg
         return false;
     }
     // the cached nodes of a graph were solved for the tiled layout, and a cache hit skips the repack
-    sess->cached_uid = 0;
-    sess->cached_nodes.clear();
+    sess->graph_cache_clear();
     if (!whole) {
         std::vector<uint8_t> raw(ggml_nbytes(tensor));
         htp_unpack_tensor_tiled(raw.data(), tensor, 0, raw.size());
@@ -2986,6 +3009,82 @@ static void ggml_hexagon_graph_append_opnode(
     }
 }
 
+// Every tensor a prepared graph touches (nodes, their sources and the view roots of both) with its host
+// flags and data pointer after preparation: lowering, fusion tags and repack write these flags.
+static void ggml_hexagon_graph_cache_snapshot(const ggml_cgraph * graph, ggml_hexagon_session::graph_cache_entry & entry) {
+    std::unordered_set<ggml_tensor *> seen;
+    seen.reserve(3 * (size_t) graph->n_nodes);
+    entry.tensors.clear();
+    entry.tensors.reserve(3 * (size_t) graph->n_nodes);
+    auto add = [&](ggml_tensor * t) {
+        for (; t != nullptr; t = t->view_src) {
+            if (!seen.insert(t).second) {
+                return;
+            }
+            entry.tensors.push_back({ t, (uintptr_t) t->extra, t->data });
+        }
+    };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * n = graph->nodes[i];
+        add(n);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            add(n->src[j]);
+        }
+    }
+    entry.n_nodes = graph->n_nodes;
+}
+
+ggml_hexagon_session::graph_cache_entry * ggml_hexagon_session::graph_cache_find(const ggml_cgraph * graph) {
+    if (graph->uid == 0) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < graph_cache.size(); ++i) {
+        auto & e = graph_cache[i];
+        if (e.uid != graph->uid) {
+            continue;
+        }
+        const graph_cache_tensor * changed = nullptr;
+        for (size_t k = 0; changed == nullptr && k < e.tensors.size(); ++k) {
+            const auto & t = e.tensors[k];
+            if ((uintptr_t) t.tensor->extra != t.flags || t.tensor->data != t.data) {
+                changed = &t;
+            }
+        }
+        if (e.n_nodes != graph->n_nodes || changed) {
+            HEX_VERBOSE("ggml-hex: %s graph-cache uid %" PRIu64 " changed since it was prepared: %s flags 0x%x -> 0x%x\n",
+                        c_name(), graph->uid, changed ? changed->tensor->name : "n_nodes",
+                        changed ? (unsigned) changed->flags : 0u,
+                        changed ? (unsigned) (uintptr_t) changed->tensor->extra : 0u);
+            graph_cache.erase(graph_cache.begin() + i);
+            return nullptr;
+        }
+        std::rotate(graph_cache.begin(), graph_cache.begin() + i, graph_cache.begin() + i + 1);
+        return &graph_cache.front();
+    }
+    return nullptr;
+}
+
+// An empty entry at the front. When the cache is full, the least recently used entry is reused (its
+// vectors keep their allocations). A graph without uid gets a scratch entry and evicts nothing.
+ggml_hexagon_session::graph_cache_entry & ggml_hexagon_session::graph_cache_insert(const ggml_cgraph * graph) {
+    graph_cache_entry * e = &graph_cache_uncached;
+    if (graph->uid != 0) {
+        while (graph_cache.size() > (size_t) opt_graph_cache) {
+            graph_cache.pop_back();
+        }
+        if (graph_cache.size() < (size_t) opt_graph_cache) {
+            graph_cache.emplace_back();
+        }
+        std::rotate(graph_cache.begin(), graph_cache.end() - 1, graph_cache.end());
+        e = &graph_cache.front();
+    }
+    e->uid = 0;
+    e->n_nodes = graph->n_nodes;
+    e->nodes.clear();
+    e->tensors.clear();
+    return *e;
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -2995,15 +3094,16 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     HEX_VERBOSE("ggml-hex: %s graph-compute n_nodes %d\n", sess->c_name(), graph->n_nodes);
 
-    const bool cache_hit = graph->uid != 0 && sess->cached_uid == graph->uid;
+    auto *     entry     = sess->graph_cache_find(graph);
+    const bool cache_hit = entry != nullptr;
     if (!cache_hit) {
         ggml_hexagon_graph_repack(graph, sess);
 
         htp_lower_reset_graph(graph);
         htp_fusion_tag_graph(graph);
 
-        auto & nodes = sess->cached_nodes;
-        nodes.clear();
+        entry = &sess->graph_cache_insert(graph);
+        auto & nodes = entry->nodes;
         nodes.reserve(graph->n_nodes);
 
         for (int i = 0; i < graph->n_nodes; ++i) {
@@ -3029,15 +3129,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
         htp_lower_graph(sess, graph, nodes);
 
-        sess->cached_uid = graph->uid;
+        if (graph->uid != 0) {
+            ggml_hexagon_graph_cache_snapshot(graph, *entry);
+            entry->uid = graph->uid;
+        }
     }
 
     // The first ops go out in a small batch, so the DSP works while the host prepares the rest (about
     // 1 us per op on the host, a token of a 2B model is ~800 ops).
-    size_t n_enqueued = 0;
-    for (const auto & node : sess->cached_nodes) {
+    const auto & nodes      = entry->nodes;
+    size_t       n_enqueued = 0;
+    for (const auto & node : nodes) {
         sess->enqueue_op(node);
-        if (++n_enqueued == (size_t) opt_opbatch_first && sess->cached_nodes.size() > 2 * n_enqueued) {
+        if (++n_enqueued == (size_t) opt_opbatch_first && nodes.size() > 2 * n_enqueued) {
             sess->flush_async();
         }
     }
@@ -3047,7 +3151,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     }
 
     hex_io_trace.record("graph_dispatch", sess->c_name(), ",\"logical_nodes\":%d,\"queued_ops\":%zu,\"cache_hit\":%s",
-                        graph->n_nodes, sess->cached_nodes.size(), cache_hit ? "true" : "false");
+                        graph->n_nodes, nodes.size(), cache_hit ? "true" : "false");
     return GGML_STATUS_SUCCESS;
 }
 
@@ -3325,7 +3429,14 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
         return false;
     }
 
-    dst->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(src) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_MM_USES_MASK));
+    // the copy brings src's layout; a destination that stays flat for good (LoRA weight, see
+    // ggml_hexagon_graph_repack) keeps that mark when the bytes are standard-layout, else every copy
+    // would make the cached graph that marked it look changed
+    uintptr_t cpy_flags = ggml_hexagon_tensor_get_flags(src) & ~(HTP_TENSOR_FUSEABLE | HTP_TENSOR_MM_USES_MASK);
+    if (!(cpy_flags & HTP_TENSOR_TILED)) {
+        cpy_flags |= ggml_hexagon_tensor_get_flags(dst) & HTP_TENSOR_FLAT;
+    }
+    dst->extra = (void *) cpy_flags;
 
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
@@ -4041,6 +4152,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_verbose  = getenv("GGML_HEXAGON_VERBOSE");
     const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
     const char * str_opbatch_first = getenv("GGML_HEXAGON_OPBATCH_FIRST");
+    const char * str_graph_cache   = getenv("GGML_HEXAGON_GRAPH_CACHE");
     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
@@ -4118,6 +4230,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_verbose   = str_verbose  ? atoi(str_verbose)                      : 0;
     opt_opbatch   = str_opbatch  ? strtoul(str_opbatch, NULL, 0)          : opt_opbatch;
     opt_opbatch_first = str_opbatch_first ? strtoul(str_opbatch_first, NULL, 0) : opt_opbatch_first;
+    opt_graph_cache = str_graph_cache ? std::max(1, atoi(str_graph_cache)) : opt_graph_cache;
     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * HTP_TRACE_MAX_EVENTS + 131072);
     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : (htpdrv_has_read_noblock() ? 50 : 0);

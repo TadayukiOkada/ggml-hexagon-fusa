@@ -102,6 +102,17 @@ with VTCM/HMX maxima since the session opened (not per batch).
 or peer sees; `hold-max-us` also counts holds nobody asked to end, so it can be
 as long as a whole batch.
 
+Each session keeps the last `GGML_HEXAGON_GRAPH_CACHE` (default 4, at least 1)
+prepared graphs: weight repack, fusion, kernel parameters and lowering are done
+once per llama graph and reused while llama reuses the graph. All backends of
+one device share the session, so two models on one device (e.g. a speculative
+drafter and its target) alternate graphs; with one entry, each of their graphs
+was prepared again on every call (about 4.5 ms for the Gemma 4 E2B target on
+v73). A cached graph is used only while every tensor it touches has the host
+flags and data pointer it had when it was prepared; a write to a tiled weight
+drops all entries. `GGML_HEXAGON_GRAPH_CACHE=1` keeps only the last graph.
+The `graph_dispatch` records of the I/O trace below show `cache_hit`.
+
 `GGML_HEXAGON_IO_TRACE=<new-file.jsonl>` enables startup-only host I/O
 diagnostics. The file is created exclusively, flushed after each record, and
 limited to 128 MiB; a `truncated` record means the capture is incomplete.
