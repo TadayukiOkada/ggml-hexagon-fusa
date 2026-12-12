@@ -2768,7 +2768,7 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
     *y_hi = hvx_vec_mul_f32_f32(u_hi, Q6_V_hi_W(sp));
 }
 
-#define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN)                                            \
+#define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN, F32_LOOP)                                  \
     static VEC_ATTR HVX_Vector unary_vec_##NAME##_scale_bias_f32(                                                      \
         HVX_Vector x,                                                                                                  \
         HVX_Vector v_in_s,                                                                                             \
@@ -2815,7 +2815,7 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
             const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;                                               \
             HVX_Vector * restrict       vdst = (HVX_Vector *) dst;                                                     \
             const uint32_t total_vec = num_rows * nvec;                                                                \
-            _Pragma("clang loop pipeline(disable) unroll(disable)")                                                    \
+            _Pragma(F32_LOOP)                                                                                          \
             for (uint32_t i = 0; i < total_vec; i++) {                                                                 \
                 vdst[i] = unary_vec_##NAME##_scale_bias_f32(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
             }                                                                                                          \
@@ -2825,7 +2825,7 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
             const HVX_Vector * restrict vsrc =                                                                         \
                     (const HVX_Vector *) ((const uint8_t *) src + ir * src0_row_size_aligned);                         \
             HVX_Vector * restrict       vdst = (HVX_Vector *) ((uint8_t *) dst + ir * dst_row_size_aligned);           \
-            _Pragma("clang loop pipeline(disable) unroll(disable)")                                                    \
+            _Pragma(F32_LOOP)                                                                                          \
             for (uint32_t i = 0; i < nvec; i++) {                                                                      \
                 vdst[i] = unary_vec_##NAME##_scale_bias_f32(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
             }                                                                                                          \
@@ -2870,7 +2870,7 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         }                                                                                                              \
     }
 
-#define DEFINE_UNARY_SCALE_BIAS_FNS(NAME, F32_ATTR, F16_HELPER_ATTR, VEC_FN)                                           \
+#define DEFINE_UNARY_SCALE_BIAS_FNS(NAME, F32_ATTR, F16_HELPER_ATTR, VEC_FN, F32_LOOP)                                 \
     static F16_HELPER_ATTR HVX_Vector hvx_vec_##NAME##_f32_helper(HVX_Vector u) {                                      \
         return VEC_FN(u);                                                                                              \
     }                                                                                                                  \
@@ -2881,16 +2881,23 @@ static inline void hvx_vec_gelu_quick_pair_f16_f32(HVX_Vector u_lo,
         *y_lo = hvx_vec_##NAME##_f32_helper(u_lo);                                                                     \
         *y_hi = hvx_vec_##NAME##_f32_helper(u_hi);                                                                     \
     }                                                                                                                  \
-    DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, F32_ATTR, VEC_FN, hvx_vec_##NAME##_pair_f32)
+    DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, F32_ATTR, VEC_FN, hvx_vec_##NAME##_pair_f32, F32_LOOP)
 
-DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), __attribute__((noinline)), hvx_vec_exp_clamped_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,          hvx_vec_sigmoid_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS_EX(silu,          inline,                    hvx_vec_silu_f32,             hvx_vec_silu_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(gelu,             inline,                    __attribute__((noinline)), hvx_vec_gelu_f32_inline)
-DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu_quick,    inline,                    hvx_vec_gelu_quick_f32_inline, hvx_vec_gelu_quick_pair_f16_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_gelu_erf_f32)
-DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_softplus_f32_inline)
-DEFINE_UNARY_SCALE_BIAS_FNS(tanh,             inline,                    __attribute__((noinline)), hvx_vec_tanh_f32)
+// Loop of the f32 scale+unary+scale kernels over a block of vectors. PLAIN keeps the inherited
+// one-vector-at-a-time loop. UNROLL4 lets the compiler interleave 4 independent vectors: for
+// tanh (the Gemma logit softcap, 262144 values per row) hexagon-sim v73 counts 192 -> 77 cycles
+// per vector with bit-identical results. The others are unmeasured and keep PLAIN.
+#define UNARY_SB_LOOP_PLAIN   "clang loop pipeline(disable) unroll(disable)"
+#define UNARY_SB_LOOP_UNROLL4 "clang loop unroll_count(4)"
+
+DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), __attribute__((noinline)), hvx_vec_exp_clamped_f32, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,          hvx_vec_sigmoid_pair_f16_f32, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(silu,          inline,                    hvx_vec_silu_f32,             hvx_vec_silu_pair_f16_f32, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS(gelu,             inline,                    __attribute__((noinline)), hvx_vec_gelu_f32_inline, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS_EX(gelu_quick,    inline,                    hvx_vec_gelu_quick_f32_inline, hvx_vec_gelu_quick_pair_f16_f32, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS(gelu_erf,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_gelu_erf_f32, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS(softplus,         __attribute__((noinline)), __attribute__((noinline)), hvx_vec_softplus_f32_inline, UNARY_SB_LOOP_PLAIN)
+DEFINE_UNARY_SCALE_BIAS_FNS(tanh,             inline,                    __attribute__((noinline)), hvx_vec_tanh_f32, UNARY_SB_LOOP_UNROLL4)
 
 static void abs_f32(const void * restrict src,
                     void * restrict dst,
