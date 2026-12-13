@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,63 @@ static int fail(const char * what) {
 
 static bool close_to(float a, float b) {
     return std::fabs(a - b) <= 1e-2f * (1.0f + std::fabs(b));
+}
+
+// Reuse one scheduled graph across writes through a view. Its first matmul tiles the weight.
+// The view straddles two tiles and overwriting the entire view must preserve neighboring rows.
+static int test_weight_view(ggml_backend_t htp, ggml_backend_sched_t sched) {
+    constexpr int k = 256, n = 256;
+    ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, n);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, htp);
+    if (!buf) return fail("cannot allocate quantized weight");
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const size_t row = w->nb[1], start = 31 * row;
+    std::vector<float> ones(k * n, 1.0f);
+    std::vector<uint8_t> ref(ggml_nbytes(w)), got(ref.size());
+    ggml_quantize_chunk(w->type, ones.data(), ref.data(), 0, n, k, nullptr);
+    ggml_backend_tensor_set(w, ref.data(), 0, ref.size());
+    ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_tensor * view = ggml_view_2d(ctx, w, k, 3, row, start);
+    int rc = 0;
+    if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS || !ggml_backend_sched_alloc_graph(sched, gf)) {
+        rc = fail("cannot set up weight view");
+    }
+    for (int step = 0; step < 4 && !rc; ++step) {
+        ggml_backend_tensor_set(x, ones.data(), 0, ggml_nbytes(x));
+        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+            rc = fail("weight view matmul failed");
+            break;
+        }
+        ggml_backend_tensor_get(w, got.data(), 0, got.size());
+        if (got != ref) rc = fail("weight changed outside the write");
+        float output[n];
+        ggml_backend_tensor_get(y, output, 0, sizeof(output));
+        if ((step == 1) != (output[31] == 0) || output[30] == 0) rc = fail("stale matmul after view write");
+        uint8_t part[12] = {};
+        ggml_backend_tensor_get_2d(view, part + 1, 3, 5, 2, row, 5);
+        if (part[0] || part[11] || memcmp(part + 1, ref.data() + start + 3, 5) ||
+            memcmp(part + 6, ref.data() + start + row + 3, 5)) rc = fail("partial read through weight view");
+        if (step == 0) {
+            memset(ref.data() + start, 0, 3 * row);
+            ggml_backend_tensor_set(view, ref.data() + start, 0, 3 * row);
+        } else if (step == 1) {
+            memcpy(ref.data() + start, ref.data(), row);
+            memcpy(ref.data() + start + 2 * row, ref.data(), row);
+            ggml_backend_tensor_set_2d(view, ref.data(), 0, row, 2, 2 * row, row);
+        } else if (step == 2) {
+            memcpy(ref.data() + start + row, ref.data(), row);
+            const size_t zero = 0;
+            ggml_backend_tensor_set_n(&view, ref.data(), &row, &row, &zero, 1);
+        }
+    }
+    ggml_backend_sched_reset(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return rc;
 }
 
 int main(int argc, char ** argv) {
@@ -80,7 +138,7 @@ int main(int argc, char ** argv) {
     if (!sched) return fail("cannot create the scheduler");
 
     size_t count_w = 0, count_c = 0, count_compute = 0;
-    int rc = 0;
+    int rc = test_weight_view(htp, sched);
     for (int it = 0; it < iterations && rc == 0; it++) {
         const int n = 1 + it % 3;  // the shape changes, so the scheduler allocates again
 

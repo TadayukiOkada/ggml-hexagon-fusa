@@ -748,10 +748,20 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
     return GGML_STATUS_SUCCESS;
 }
 
+// ggml flattens nested views. A view's offset is in the original layout, while only its root
+// carries the tiled flag. A view of a tiled weight cannot be copied as a range of tiled bytes.
+static bool ggml_hexagon_view_of_tiled(const ggml_tensor * t) {
+    return t->view_src && ggml_hexagon_tensor_is_tiled(t->view_src);
+}
+
 // A weight is tiled in place when a graph first uses it (ggml_hexagon_graph_repack). A later write
 // brings standard blocks: put the tensor back into the standard layout first (a partial write keeps
 // the rows it does not touch), and the next graph tiles it again. Returns whether it was tiled.
 static bool ggml_hexagon_tensor_untile_for_write(ggml_hexagon_session * sess, ggml_tensor * tensor, bool whole) {
+    if (ggml_hexagon_view_of_tiled(tensor)) {
+        tensor = tensor->view_src;
+        whole = false; // even a full view write may leave other rows of the root untouched
+    }
     if (!ggml_hexagon_tensor_is_tiled(tensor)) {
         return false;
     }
@@ -794,6 +804,32 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
     hex_io_trace.tensor("set_tensor", sess->c_name(), tensor, buffer, size, 1, was_tiled);
 }
 
+// The tile unpackers emit complete rows. Cover the requested span in root coordinates, then
+// copy only the requested bytes, including for views that start in the middle of a row.
+static void ggml_hexagon_get_tiled(const ggml_tensor * t, void * data, size_t offset, size_t size,
+                                   size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    if (!size || !n_copies) {
+        return;
+    }
+    if (ggml_hexagon_view_of_tiled(t)) {
+        offset += t->view_offs;
+        t = t->view_src;
+    }
+    const size_t row = ggml_row_size(t->type, t->ne[0]);
+    const size_t end = offset + (n_copies - 1) * stride_tensor + size;
+    GGML_ASSERT(end <= ggml_nbytes(t));
+    if (n_copies == 1 && offset % row == 0 && size % row == 0) {
+        htp_unpack_tensor_tiled(data, t, offset, size);
+        return;
+    }
+    const size_t begin = offset - offset % row;
+    std::vector<uint8_t> raw(((end - begin + row - 1) / row) * row);
+    htp_unpack_tensor_tiled(raw.data(), t, begin, raw.size());
+    for (size_t i = 0; i < n_copies; ++i) {
+        memcpy((uint8_t *) data + i * stride_data, raw.data() + (offset - begin) + i * stride_tensor, size);
+    }
+}
+
 static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                    const ggml_tensor *   tensor,
                                                    void *                data,
@@ -806,8 +842,8 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
     HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
             sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, flags);
 
-    if (flags & HTP_TENSOR_TILED) {
-        htp_unpack_tensor_tiled(data, tensor, offset, size);
+    if ((flags & HTP_TENSOR_TILED) || ggml_hexagon_view_of_tiled(tensor)) {
+        ggml_hexagon_get_tiled(tensor, data, offset, size, 1, 0, 0);
         hex_io_trace.tensor("get_tensor", sess->c_name(), tensor, buffer, size, 1, true);
         return;
     }
@@ -882,7 +918,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
     HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, (int) buffer->usage);
 
-    if ((flags & HTP_TENSOR_TILED) == 0) {
+    if ((flags & HTP_TENSOR_TILED) == 0 && !ggml_hexagon_view_of_tiled(tensor)) {
         if (htp_tensor_is_stored_f16(tensor)) {
             for (size_t i = 0; i < n_copies; i++) {
                 htp_unpack_tensor_lowered_f16((uint8_t *) data + i * stride_data, tensor, offset + i * stride_tensor, size);
@@ -896,21 +932,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
         return;
     }
 
-    size_t temp_size      = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
-    size_t slice_size     = tensor->ne[1] * ggml_row_size(tensor->type, tensor->ne[0]);
-    size_t slice_offset   = offset % slice_size;
-    size_t row_size_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
-
-    GGML_ASSERT((slice_offset % row_size_bytes) == 0 && "offset must be aligned to row boundary");
-    GGML_ASSERT((temp_size % row_size_bytes)    == 0 && "temp_size must be a multiple of row size");
-    GGML_ASSERT((offset + temp_size) <= ggml_nbytes(tensor));
-
-    std::vector<uint8_t> temp_buf(temp_size);
-    htp_unpack_tensor_tiled(temp_buf.data(), tensor, offset, temp_size);
-
-    for (size_t i = 0; i < n_copies; i++) {
-        memcpy((uint8_t *) data + i * stride_data, temp_buf.data() + i * stride_tensor, size);
-    }
+    ggml_hexagon_get_tiled(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
     hex_io_trace.tensor("get_tensor_2d", sess->c_name(), tensor, buffer, size, n_copies, true, true);
 }
 
@@ -3465,6 +3487,13 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
 
 static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     if (!ggml_backend_is_hexagon(backend_src) || !ggml_backend_is_hexagon(backend_dst)) {
+        return false;
+    }
+
+    // Let ggml synchronize and use get/set for tiled views. A view cannot take on its own
+    // tiled layout independently of the other bytes of its root.
+    if (ggml_hexagon_view_of_tiled(src) || ggml_hexagon_view_of_tiled(dst) ||
+        (dst->view_src && ggml_hexagon_tensor_is_tiled(src))) {
         return false;
     }
 
