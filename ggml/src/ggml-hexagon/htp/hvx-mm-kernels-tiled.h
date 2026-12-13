@@ -1419,6 +1419,7 @@ static inline void accum_q4_0_32x3_vecs(
     *out2 = v_sum2;
 }
 
+#if __HVX_ARCH__ == 73  // 3-row kernels: wired up only for v73 (hvx_mm_init_tiled_vec_dot)
 static void tiled_vec_dot_q4_0_32x3(
     const uint32_t n, void * restrict s0, void * restrict s1, void * restrict s2,
     const void * restrict vx,
@@ -1496,6 +1497,7 @@ static void tiled_vec_dot_q4_0_32x3(
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
     store_row(s2, valid_rows, v_sum_float_c2, sz2);
 }
+#endif  // __HVX_ARCH__ == 73
 
 static void tiled_vec_dot_q4_1_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
     const uint8_t * restrict tile_ptr = vx;
@@ -1838,6 +1840,7 @@ static void tiled_vec_dot_q6_k_32x2(const uint32_t n, void * restrict s0, void *
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
+#if __HVX_ARCH__ == 73  // 3-row kernels: wired up only for v73 (hvx_mm_init_tiled_vec_dot)
 static void tiled_vec_dot_q6_k_32x3(
     const uint32_t n, void * restrict s0, void * restrict s1, void * restrict s2,
     const void * restrict vx,
@@ -1876,6 +1879,7 @@ static void tiled_vec_dot_q6_k_32x3(
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
     store_row(s2, valid_rows, v_sum_float_c2, sz2);
 }
+#endif  // __HVX_ARCH__ == 73
 
 static void tiled_vec_dot_q3_k_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
     const uint8_t * restrict tile_ptr = vx;
