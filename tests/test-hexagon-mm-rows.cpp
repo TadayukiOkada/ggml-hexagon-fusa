@@ -85,7 +85,11 @@ struct runner {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    const std::string dev_name = argc > 1 ? argv[1] : "HTP0";
+    const std::string dev_name = (argc > 1 && std::string(argv[1]) != "--vocab") ? argv[1] : "HTP0";
+    bool vocab_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--vocab") vocab_only = true;
+    }
 
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
@@ -96,7 +100,7 @@ int main(int argc, char ** argv) {
     ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
 
     constexpr int MAX_ROWS = 4;
-    const mm_case cases[] = {
+    const mm_case std_cases[] = {
         { GGML_TYPE_Q4_0, 1536, 8192, false, false },
         { GGML_TYPE_Q4_0, 1536, 4100, true,  false },
         { GGML_TYPE_Q4_0,  256, 8192, false, false },
@@ -112,17 +116,37 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_Q6_K,  256, 8192, false, false },
         { GGML_TYPE_Q8_0, 1536, 8200, false, true  },
         { GGML_TYPE_Q4_K, 1536, 8200, false, true  },
+        // Gemma 4 E2B shapes & boundaries
+        { GGML_TYPE_Q4_0, 1536, 6144, false, false },
+        { GGML_TYPE_Q4_0, 1536, 6144, true,  false },
+        { GGML_TYPE_Q4_0, 6144, 1536, false, false },
+        { GGML_TYPE_Q4_0, 1536, 12288, false, false },
+        { GGML_TYPE_Q4_0, 1536, 12288, true,  false },
+        { GGML_TYPE_Q4_0, 12288, 1536, false, false },
+        { GGML_TYPE_Q4_0, 1536, 4096, false, false },
+        { GGML_TYPE_Q4_0, 4096, 1536, false, false },
+        { GGML_TYPE_Q4_0, 1568, 4100, false, false },
+        { GGML_TYPE_Q4_0, 1568, 8200, false, false },
+        { GGML_TYPE_Q6_K, 1536, 4100, false, false },
     };
+    const mm_case vocab_cases[] = {
+        { GGML_TYPE_Q6_K, 1536, 262144, false, false },
+        { GGML_TYPE_Q6_K, 1536, 262144, false, true  },
+    };
+    const mm_case * cases_ptr = vocab_only ? vocab_cases : std_cases;
+    const size_t n_cases = vocab_only ? (sizeof(vocab_cases) / sizeof(vocab_cases[0])) : (sizeof(std_cases) / sizeof(std_cases[0]));
 
     std::mt19937                    rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     int n_fail = 0;
-    for (const mm_case & c : cases) {
-        // activation rows from 1 down to 1e-6 in magnitude: the smallest have fp16-subnormal scales
+    for (size_t ci = 0; ci < n_cases; ++ci) {
+        const mm_case & c = cases_ptr[ci];
+        // activation rows from 1 down to 1e-6 in magnitude, plus an exact zero row at the end
         std::vector<float> x((size_t) MAX_ROWS * 2 * c.k);
         for (size_t i = 0; i < x.size(); ++i) {
-            x[i] = nd(rng) * std::pow(1e-6f, (float) (i / c.k) / (2 * MAX_ROWS - 1));
+            const int row_idx = (int) (i / c.k);
+            x[i] = (row_idx == 2 * MAX_ROWS - 1) ? 0.0f : nd(rng) * std::pow(1e-6f, (float) row_idx / (2 * MAX_ROWS - 2));
         }
         runner rn = { be, c, {}, {}, x.data() };
         std::vector<float> wf((size_t) c.k * c.n);
@@ -148,6 +172,18 @@ int main(int argc, char ** argv) {
                 for (int r = 0; r < rows; ++r) {
                     const bool ok = !out.empty() && !one[r0 + r].empty() &&
                                     memcmp(&out[(size_t) r * c.n], one[r0 + r].data(), sizeof(float) * c.n) == 0;
+                    if (!ok && !out.empty() && !one[r0 + r].empty()) {
+                        for (int col = 0; col < c.n; ++col) {
+                            uint32_t b_ref = 0, b_act = 0;
+                            memcpy(&b_ref, &one[r0 + r][col], 4);
+                            memcpy(&b_act, &out[(size_t) r * c.n + col], 4);
+                            if (b_ref != b_act) {
+                                fprintf(stderr, "MISMATCH %s k=%d n=%d rows=%d r0=%d r=%d col=%d ref=0x%08x act=0x%08x\n",
+                                        ggml_type_name(c.type), c.k, c.n, rows, r0, r, col, b_ref, b_act);
+                                break;
+                            }
+                        }
+                    }
                     bad += !ok;
                 }
                 if (bad) {
