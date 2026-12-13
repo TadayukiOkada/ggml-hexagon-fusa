@@ -108,7 +108,10 @@ once per llama graph and reused while llama reuses the graph. All backends of
 one device share the session, so two models on one device (e.g. a speculative
 drafter and its target) alternate graphs; with one entry, each of their graphs
 was prepared again on every call (about 4.5 ms for the Gemma 4 E2B target on
-v73). A cached graph is used only while every tensor it touches has the host
+v73). A graph that llama never reuses (a new shape on every request, as in the
+speech models) holds no more memory than before: one entry is on probation, and
+a new graph replaces the previous unproven one. A graph stays once it is used
+again (a hit, or it comes back after it was replaced). A cached graph is used only while every tensor it touches has the host
 flags and data pointer it had when it was prepared; a write to a tiled weight
 drops all entries. `GGML_HEXAGON_GRAPH_CACHE=1` keeps only the last graph.
 The `graph_dispatch` records of the I/O trace below show `cache_hit`.

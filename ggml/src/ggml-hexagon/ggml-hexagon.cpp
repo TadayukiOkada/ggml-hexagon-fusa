@@ -363,7 +363,10 @@ struct ggml_hexagon_session {
 
     // Prepared graphs (repack, fusion, kparams, lowering done), most recently used first. Two models
     // on one device (e.g. an MTP drafter and its target) alternate graphs; with one entry each graph
-    // was prepared again on every call. An entry is used only while every tensor of the graph still
+    // was prepared again on every call. A graph llama never reuses (a new shape on every request, as
+    // in speech models) must not hold more memory than before, so only one entry is on probation: a
+    // new graph replaces the previous unproven one. An entry is kept once it proves to be reused: a
+    // hit, or a graph that comes back after it was replaced (its uid is remembered in graph_ghosts). An entry is used only while every tensor of the graph still
     // has the host flags and data pointer it had when the graph was prepared: another graph's
     // preparation can change the flags of a shared tensor (e.g. a KV cache), and then this one is
     // prepared again. A uid names one graph for its lifetime: ggml gives a new uid whenever the scheduler
@@ -379,13 +382,16 @@ struct ggml_hexagon_session {
         int                             n_nodes = 0;
         std::vector<htp_opnode>         nodes;
         std::vector<graph_cache_tensor> tensors;
+        bool                            kept = false;  // proven to be reused (else on probation)
     };
     std::vector<graph_cache_entry> graph_cache;
+    std::vector<uint64_t>          graph_ghosts;  // uids of graphs dropped from the cache, newest last
 
     graph_cache_entry * graph_cache_find(const ggml_cgraph * graph);
     graph_cache_entry & graph_cache_insert(const ggml_cgraph * graph);
     graph_cache_entry   graph_cache_uncached;  // a graph without uid (prepared on every call, never kept)
-    void                graph_cache_clear() { graph_cache.clear(); }
+    void                graph_cache_clear() { graph_cache.clear(); graph_ghosts.clear(); }
+    void                graph_cache_ghost(uint64_t uid);
 
     ggml_hexagon_mdev_group                mdev;
     ggml_backend_dev_t                     dev       = nullptr;
@@ -3055,28 +3061,61 @@ ggml_hexagon_session::graph_cache_entry * ggml_hexagon_session::graph_cache_find
                         c_name(), graph->uid, changed ? changed->tensor->name : "n_nodes",
                         changed ? (unsigned) changed->flags : 0u,
                         changed ? (unsigned) (uintptr_t) changed->tensor->extra : 0u);
+            graph_cache_ghost(e.uid);
             graph_cache.erase(graph_cache.begin() + i);
             return nullptr;
         }
+        e.kept = true;
         std::rotate(graph_cache.begin(), graph_cache.begin() + i, graph_cache.begin() + i + 1);
         return &graph_cache.front();
     }
     return nullptr;
 }
 
-// An empty entry at the front. When the cache is full, the least recently used entry is reused (its
-// vectors keep their allocations). A graph without uid gets a scratch entry and evicts nothing.
+void ggml_hexagon_session::graph_cache_ghost(uint64_t uid) {
+    if (uid == 0) {
+        return;
+    }
+    graph_ghosts.push_back(uid);
+    const size_t max_ghosts = 2 * (size_t) opt_graph_cache + 2;
+    if (graph_ghosts.size() > max_ghosts) {
+        graph_ghosts.erase(graph_ghosts.begin(), graph_ghosts.end() - max_ghosts);
+    }
+}
+
+// An empty entry at the front (its vectors keep the allocations of the entry it replaces). A graph seen
+// before (a ghost) is kept; a new one goes on probation and replaces the entry on probation, if any.
+// Otherwise the least recently used entry makes room when the cache is full. A graph without uid gets a
+// scratch entry and evicts nothing.
 ggml_hexagon_session::graph_cache_entry & ggml_hexagon_session::graph_cache_insert(const ggml_cgraph * graph) {
     graph_cache_entry * e = &graph_cache_uncached;
     if (graph->uid != 0) {
-        while (graph_cache.size() > (size_t) opt_graph_cache) {
-            graph_cache.pop_back();
+        auto       ghost = std::find(graph_ghosts.begin(), graph_ghosts.end(), graph->uid);
+        const bool kept  = ghost != graph_ghosts.end();
+        if (kept) {
+            graph_ghosts.erase(ghost);
         }
-        if (graph_cache.size() < (size_t) opt_graph_cache) {
-            graph_cache.emplace_back();
+        auto victim = graph_cache.end();
+        if (!kept) {
+            victim = std::find_if(graph_cache.begin(), graph_cache.end(), [](const graph_cache_entry & c) { return !c.kept; });
         }
-        std::rotate(graph_cache.begin(), graph_cache.end() - 1, graph_cache.end());
+        if (victim == graph_cache.end()) {
+            while (graph_cache.size() > (size_t) opt_graph_cache) {
+                graph_cache_ghost(graph_cache.back().uid);
+                graph_cache.pop_back();
+            }
+            if (graph_cache.size() < (size_t) opt_graph_cache) {
+                graph_cache.emplace_back();
+            } else {
+                graph_cache_ghost(graph_cache.back().uid);
+            }
+            victim = graph_cache.end() - 1;
+        } else {
+            graph_cache_ghost(victim->uid);
+        }
+        std::rotate(graph_cache.begin(), victim, victim + 1);
         e = &graph_cache.front();
+        e->kept = kept;
     }
     e->uid = 0;
     e->n_nodes = graph->n_nodes;
