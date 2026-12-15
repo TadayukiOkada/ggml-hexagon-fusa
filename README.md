@@ -28,6 +28,70 @@ libraries always have to come from the same build.
 
 ## Building
 
+### Preparing the tools
+
+All on an x86-64 Linux host.
+
+| Tool | Version | How to get it |
+|---|---|---|
+| Cross toolchain for aarch64 (`OE_TOOLCHAIN_ROOT`) | GCC 11 with a sysroot of glibc 2.35 or older | A or B below |
+| Hexagon SDK 6.x (`HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT`) | 6.6.0.0 with its tools 19.0.07 | Qualcomm Package Manager: `qpm-cli --install hexagonsdk6.x -v 6.6.0.0` |
+| Hexagon SDK 5.5.x (`HEXAGON_HTP_SDK_ROOT`, `HEXAGON_HTP_TOOLS_ROOT`) | 5.5.7.0 with its tools 8.7.06 | `qpm-cli --install hexagonsdk5.x -v 5.5.7.0` |
+| SWIV build utility (`SWIV_BUILD_UTILITY`) | the one of the board's BSP | the BSP build tree of the board's software; the FuSa presets stop without it |
+| FuSa cDSP shell (`GGML_HEXAGON_FUSA_SHELL`, optional) | the one of the board's BSP | the same BSP build tree; used only to check the skel's imports |
+| cmake 3.21 or later, ninja, git, python3 | | the host's packages |
+
+`qpm-cli` needs a Qualcomm account (`qpm-cli --login`); `qpm-cli --info hexagonsdk6.x` shows where each
+version was installed.
+
+The `arm64-oe-linux-*` presets find the cross compiler and the target sysroot in the layout of Qualcomm's
+OE SDK:
+
+```
+$OE_TOOLCHAIN_ROOT/sysroots/x86_64-qtisdk-linux/usr/bin/aarch64-oe-linux/aarch64-oe-linux-{gcc,g++,ar,...}
+$OE_TOOLCHAIN_ROOT/sysroots/armv8a-oe-linux/       # target sysroot (glibc, libstdc++)
+```
+
+Any GCC 11 toolchain can be made into this layout with symbolic links. The two below both build the FuSa
+presets and gave the same output on an SA8255P board. Do not use GCC 12 or later: it needs
+`GLIBCXX_3.4.30`, which a glibc 2.35 / libstdc++ 6.0.29 image does not have.
+
+**A. Arm GNU Toolchain 11.3.rel1** (public; GCC 11.3.1 with its own glibc 2.35 sysroot). Download
+`arm-gnu-toolchain-11.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz` and its `.sha256asc` from the README of
+branch `releases/11.3.rel1` of https://gitlab.arm.com/tooling/gnu-toolchains-for-arm, then:
+
+```sh
+sha256sum -c arm-gnu-toolchain-11.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz.sha256asc
+tar -xf arm-gnu-toolchain-11.3.rel1-x86_64-aarch64-none-linux-gnu.tar.xz -C <dir>
+T=<dir>/arm-gnu-toolchain-11.3.rel1-x86_64-aarch64-none-linux-gnu
+R=<toolchain root>; B=$R/sysroots/x86_64-qtisdk-linux/usr/bin/aarch64-oe-linux; mkdir -p $B
+for t in $T/bin/aarch64-none-linux-gnu-*; do n=$(basename $t); ln -s $t $B/${n/aarch64-none-linux-gnu-/aarch64-oe-linux-}; done
+ln -s $T/aarch64-none-linux-gnu/libc $R/sysroots/armv8a-oe-linux
+export OE_TOOLCHAIN_ROOT=$R
+```
+
+**B. SDK of the board's image** (`bitbake meta-toolchain` in the image's Yocto tree; the same compiler and
+glibc as the image). A Yocto SDK installs with other directory names; add two links. Install with
+`LD_LIBRARY_PATH` unset: the installer's set-up script stops when it is set.
+
+```sh
+env -u LD_LIBRARY_PATH ./oecore-x86_64-<machine>-toolchain-<version>.sh -y -d <toolchain root>
+ln -s x86_64-oesdk-linux    <toolchain root>/sysroots/x86_64-qtisdk-linux
+ln -s <machine>-oe-linux    <toolchain root>/sysroots/armv8a-oe-linux
+export OE_TOOLCHAIN_ROOT=<toolchain root>
+```
+
+The build steps below are the same for A and B. Afterwards, check that no binary needs more than the image
+has (here on the `--split` package of the next section):
+
+```sh
+X=$OE_TOOLCHAIN_ROOT/sysroots/x86_64-qtisdk-linux/usr/bin/aarch64-oe-linux/aarch64-oe-linux
+for f in pkg/bin/* pkg/lib/*.so*; do $X-readelf -V "$f" 2>/dev/null; done | grep -oE '(GLIBC|GLIBCXX|CXXABI)_[0-9.]+' | sort -uV | awk -F_ '{m[$1]=$0} END {for (k in m) print m[k]}'
+# a glibc 2.35 / libstdc++ 6.0.29 image has up to GLIBC_2.35 and GLIBCXX_3.4.29
+```
+
+### Configure and build
+
 Clone with the submodules (`git submodule update --init`). `git clone --recursive`
 also works but fetches the submodules of NeMo-Speech.cpp, which this build does not use.
 The presets read the SDK locations from the environment:
