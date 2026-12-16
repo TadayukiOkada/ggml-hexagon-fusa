@@ -127,14 +127,14 @@ fires (`GATED_DELTA_NET+GET_ROWS+CPY+CPY` in a Qwen3.5 prefill profile) when ups
 recurrent-state graph. Below v79, `hvx_scale_offset_f16` (`hvx-scale.h`, fork) computes offset +0 and scale
 exponents 25..237 exactly in integer HVX and keeps the scalar loop for the rest; upstream's qf32 path is
 inexact there (and turns inf into NaN). Keep the fork's version unless upstream's becomes exact, and run
-In `tests/htp/run-scale-sim.py` (v73 simulator, numpy golden) after any change to it.
+`tests/htp/run-scale-sim.py` (v73 simulator, numpy golden) after any change to it.
 
 ## v1.2.0 import: what was kept, replaced and added
 
 | Local change | Upstream v1.2.0 | Decision |
 |---|---|---|
 | `GGML_HEXAGON_MM_FWHT=0` default | `GGML_HEXAGON_MM_FWHT=1` auto-default (`#33581`) | Adopted upstream's `FWHT=1` default |
-| Fork `pad_k` / `hmx-lower-fast.inc` (`#34516` alternative) | Upstream flat K-padding (`weight_k_pad_bytes`, `#34144`), `htp_lower_graph` `rid` optimization (`#34516`) | Adopted `#34144` flat K-padding and `#34516` `rid` lowering (kept LoRA and Gemma 4 F32 in-place exclusions inside `can_lower_rid`; `htp-lower-fast.inc` disabled pending SenseVoice 70-layer T2 check) |
+| Fork `pad_k` / `htp-lower-fast.inc` (`#34516` alternative) | Upstream flat K-padding (`weight_k_pad_bytes`, `#34144`), `htp_lower_graph` `rid` optimization (`#34516`) | Adopted `#34144` flat K-padding and `#34516` `rid` lowering (kept LoRA and Gemma 4 F32 in-place exclusions inside `can_lower_rid`; `htp-lower-fast.inc` disabled pending SenseVoice 70-layer T2 check) |
 | Fork `hmx-q8-prep.h` / `hmx-kv-prep.h` | Upstream FP16 HMX Q8_0 KV `fa_{k,v}_dequant_interleave_q8_0` (`#33741`) & HVX Q8_0 GQA prep (`#34650`) | Adopted `#33741` for aligned `(D % 128 == 0)` Q8_0 K/V and `#34650` `k_prep_fn`/`v_prep_fn`; kept `hmx-kv-prep.h` fallback for low-bit KV (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`IQ4_NL`/`F8_E4M3`), `FA_SELECT=2` on v73, `fa_mh_run` (adapted to HVX O-norm), and `hmx-fa-w8a8-kernels.h` 64 KiB split |
 | All 76 `htp_vtcm_yield` points + `HTP_YIELD_IN_OPS` | Upstream `_pipe`/`_seq` matmul refactor, `htp_mm_act_preop_load`, `fa_scan_active_blocks` `tile_cmask` + `fa_softmax_*` | Preserved all 76 `htp_vtcm_yield` points; guarded `*_vtcm_load` with `#ifdef HTP_YIELD_IN_OPS`; restored initial LUT/bias loads in `mm_2d`; propagated `s_deal` and `exp(0)==1.0` exact rescale into `fa_softmax_*` |
 | PR #57 (`K3both` `tiled_vec_dot_q4_0_32x3`, `entry->nodes` graph cache, `tanh` unroll, `gdn_build_decay_rows`) | Upstream `#34650` packed HVX kernels, GDN `decay_a`-only | Kept all PR #57 items (`gdn_build_decay_rows(head->decay_a, head->g_f32)` re-applied); packed `htp_mm_kernel_params` (`vtcm_wtype`, `norm_glu_op`) into `reserved[3]` (`<= 128` B) |
