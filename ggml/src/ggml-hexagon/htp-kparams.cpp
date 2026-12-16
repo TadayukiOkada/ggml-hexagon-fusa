@@ -2019,7 +2019,7 @@ bool htp_kparams_solve_matmul_lora(
                 kparams->n_prefetch        = (uint8_t) d;
                 kparams->b_chunk_tiles     = (uint16_t) b_chunk;
                 kparams->tile_size         = (int32_t) htp_tensor_get_tile_size(wtype);
-                kparams->aligned_tile_size = (int32_t) htp_mm_hvx_vtcm_tile_stride(wtype);
+                kparams->aligned_tile_size = (int32_t) htp_mm_hvx_aligned_tile_size(wtype, (uint32_t) k);
                 kparams->act_row_size      = (int32_t) act_row_size;
                 kparams->vtcm_size         = (int32_t) L_lora.total_bytes;
                 return true;

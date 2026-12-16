@@ -33,10 +33,6 @@ extern "C" {
 // instead of 576-byte rows; the HVX Q4_0 kernels load them unaligned.
 #define HTP_MM_VTCM_TILE_STRIDE_Q4_0          HTP_TENSOR_TILE_SIZE_Q4_0
 
-static inline uint32_t htp_mm_hvx_vtcm_tile_stride(int type) {
-    return htp_tensor_get_tile_padded_size(type);
-}
-
 // --- Activation Tiled Block Sizes (including padding) ---
 #define HTP_MM_ACT_BLOCK_K             128
 #define HTP_MM_ACT_TILE_SIZE_Q8_0      1152

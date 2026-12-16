@@ -67,12 +67,19 @@ static inline void lora_dcache_invalidate_tensor(const struct htp_tensor * t) {
     }
 }
 
-static int lora_init_tiled_vec_dot(enum htp_data_type type, lora_vec_dot_32x1_t * out1, lora_vec_dot_32x2_t * out2) {
+static int lora_init_tiled_vec_dot(enum htp_data_type type, uint32_t ne00, lora_vec_dot_32x1_t * out1, lora_vec_dot_32x2_t * out2) {
+    const bool packed = htp_mm_hvx_use_packed_tiles(type, ne00);
     switch (type) {
-        case HTP_TYPE_Q4_0:    *out1 = tiled_vec_dot_q4_0_32x1;    *out2 = tiled_vec_dot_q4_0_32x2;    return 0;
+        case HTP_TYPE_Q4_0:
+            *out1 = packed ? tiled_vec_dot_q4_0_32x1_packed : tiled_vec_dot_q4_0_32x1;
+            *out2 = packed ? tiled_vec_dot_q4_0_32x2_packed : tiled_vec_dot_q4_0_32x2;
+            return 0;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:    *out1 = tiled_vec_dot_q4_1_32x1;    *out2 = tiled_vec_dot_q4_1_32x2;    return 0;
-        case HTP_TYPE_Q8_0:    *out1 = tiled_vec_dot_q8_0_32x1;    *out2 = tiled_vec_dot_q8_0_32x2;    return 0;
+        case HTP_TYPE_Q8_0:
+            *out1 = packed ? tiled_vec_dot_q8_0_32x1_packed : tiled_vec_dot_q8_0_32x1;
+            *out2 = packed ? tiled_vec_dot_q8_0_32x2_packed : tiled_vec_dot_q8_0_32x2;
+            return 0;
         case HTP_TYPE_Q5_0:    *out1 = tiled_vec_dot_q5_0_32x1;    *out2 = tiled_vec_dot_q5_0_32x2;    return 0;
         case HTP_TYPE_Q5_1:
         case HTP_TYPE_Q5_K:    *out1 = tiled_vec_dot_q5_k_32x1;    *out2 = tiled_vec_dot_q5_k_32x2;    return 0;
@@ -80,7 +87,10 @@ static int lora_init_tiled_vec_dot(enum htp_data_type type, lora_vec_dot_32x1_t 
         case HTP_TYPE_Q3_K:    *out1 = tiled_vec_dot_q3_k_32x1;    *out2 = tiled_vec_dot_q3_k_32x2;    return 0;
         case HTP_TYPE_Q2_K:    *out1 = tiled_vec_dot_q2_k_32x1;    *out2 = tiled_vec_dot_q2_k_32x2;    return 0;
         case HTP_TYPE_Q2_0:    *out1 = tiled_vec_dot_q2_0_32x1;    *out2 = tiled_vec_dot_q2_0_32x2;    return 0;
-        case HTP_TYPE_IQ4_NL:  *out1 = tiled_vec_dot_iq4nl_32x1;   *out2 = tiled_vec_dot_iq4nl_32x2;   return 0;
+        case HTP_TYPE_IQ4_NL:
+            *out1 = packed ? tiled_vec_dot_iq4nl_32x1_packed : tiled_vec_dot_iq4nl_32x1;
+            *out2 = packed ? tiled_vec_dot_iq4nl_32x2_packed : tiled_vec_dot_iq4nl_32x2;
+            return 0;
         case HTP_TYPE_IQ2_XXS: *out1 = tiled_vec_dot_iq2xxs_32x1;  *out2 = tiled_vec_dot_iq2xxs_32x2;  return 0;
         case HTP_TYPE_MXFP4:   *out1 = tiled_vec_dot_mxfp4_32x1;   *out2 = tiled_vec_dot_mxfp4_32x2;   return 0;
         case HTP_TYPE_NVFP4:   *out1 = tiled_vec_dot_nvfp4_32x1;   *out2 = tiled_vec_dot_nvfp4_32x2;   return 0;
@@ -1502,7 +1512,7 @@ static void hvx_mm_lora_2d_tiled(const htp_thread_t * th, unsigned int nth, unsi
 
         const uint32_t ne01            = src_w->ne[1];
         const uint32_t tile_size       = htp_tensor_get_tile_size(src_w->type);
-        const uint32_t aligned_tile    = htp_mm_hvx_vtcm_tile_stride(src_w->type);
+        const uint32_t aligned_tile    = htp_mm_hvx_aligned_tile_size(src_w->type, src_w->ne[0]);
         const uint32_t n_k_tiles_w     = src_w->ne[0] / htp_tensor_get_tile_k(src_w->type);
         const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
         const uint32_t tile_row_vtcm   = hex_align_up(n_k_tiles_w * aligned_tile, 128);
@@ -1702,7 +1712,7 @@ static int hvx_mm_lora_op(struct htp_ops_context * octx, const struct htp_lora_k
     lctx->k          = k;
     lctx->base_wtype = w0->type;
 
-    if (lora_init_tiled_vec_dot((enum htp_data_type) w0->type, &lctx->vec_dot_32x1, &lctx->vec_dot_32x2) != 0) {
+    if (lora_init_tiled_vec_dot((enum htp_data_type) w0->type, k, &lctx->vec_dot_32x1, &lctx->vec_dot_32x2) != 0) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
