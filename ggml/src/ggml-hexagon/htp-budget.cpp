@@ -68,6 +68,7 @@ static double htp_mm_flop_per_ms(int kernel_type) {
         case HTP_MM_KERNEL_HVX_F16_F16_VTCM:
         case HTP_MM_KERNEL_HVX_F32_F32_VTCM:
         case HTP_MM_KERNEL_HVX_BF16_F32_VTCM:
+        case HTP_MM_KERNEL_HVX_SMALLK:
             return 20.0e6;
         case HTP_MM_KERNEL_HVX_QUANT_ROW:
         case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
@@ -293,6 +294,7 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
             return htp_budget_check(sess, op, htp_estimate_bytes_ms(op, 20.0e6));
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_DSV4_HC_COMB:
             return htp_budget_check(sess, op, htp_estimate_bytes_ms(op, 5.0e6));
 #ifndef GGML_HEXAGON_HTP_YIELD_IN_OPS
         case GGML_OP_CONV_2D_DW:
