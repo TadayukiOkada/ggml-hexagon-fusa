@@ -118,6 +118,21 @@ def unsupported_only(d, op, row):
             and "Failing tests:" not in log)
 
 
+def _match_known_failures(listed, errs, known, out, prefix, op=None):
+    matched = 0
+    for case in listed:
+        err = errs.get(case, math.inf)
+        case_op = op or case.split("(", 1)[0]
+        k = next((k for k in known if k["op"] == case_op and k["re"].search(case)
+                  and (k["limit"] is None or err <= k["limit"])), None)
+        if k:
+            k["hits"] += 1
+            matched += 1
+        else:
+            out.fail(f"{prefix}: {case} ERR {err:g} not in the known failures")
+    return matched
+
+
 def check_ops(d, known, out, known_budget=()):
     summary = os.path.join(d, "summary.txt")
     if not os.path.isfile(summary):
@@ -155,14 +170,7 @@ def check_ops(d, known, out, known_budget=()):
         if not listed:
             out.fail(f"ops: {op} rc={rc} without a list of failing cases (crash or timeout)")
             continue
-        for case in listed:
-            err = errs.get(case, math.inf)
-            k = next((k for k in known if k["op"] == op and k["re"].search(case)
-                      and (k["limit"] is None or err <= k["limit"])), None)
-            if k:
-                k["hits"] += 1
-            else:
-                out.fail(f"ops: {case} ERR {err:g} not in the known failures")
+        _match_known_failures(listed, errs, known, out, "ops", op=op)
     for op, n in sorted(seen.items()):
         if n > 1:
             out.fail(f"ops: {op} has {n} result rows (mixed runs in one directory?)")
@@ -223,7 +231,7 @@ def long_unsupported_only(text):
             and "profile-op" not in text)
 
 
-def check_long(d, out):
+def check_long(d, out, known=()):
     summary = os.path.join(d, "summary.txt")
     steps = [l for l in open(summary, errors="replace") if l.startswith("long ")] if os.path.isfile(summary) else []
     if not steps:
@@ -235,8 +243,16 @@ def check_long(d, out):
         if rc == 1 and long_unsupported_only(text):
             out.note(f"long: {name}: no op ran on the HTP (left to the CPU by the op budget)")
             continue
-        if rc != 0:
+        if rc is None or rc < 0 or rc > 128 or rc in (124, 126, 127):
             out.fail(f"long: {line.strip()}")
+        elif rc != 0:
+            listed, errs = failing_cases(log)
+            if not listed:
+                out.fail(f"long: {line.strip()}")
+            else:
+                matched = _match_known_failures(listed, errs, known, out, f"long {name}")
+                if matched == len(listed):
+                    out.note(f"long: {name}: {matched} known failure(s)")
         if "backends passed" not in text:
             out.fail(f"long: {name}: {log} has no test result")
         elif "profile-op" not in text:
@@ -442,7 +458,7 @@ def main(argv=None):
     if a.ops:
         check_ops(a.ops, load_known(a.known), out, read_known_budget(a.known_budget))
     if a.long:
-        check_long(a.long, out)
+        check_long(a.long, out, load_known(a.known))
     for f in a.compare:
         check_compare(f, a.speed_drop, out)
     for d in a.probe_dir:
