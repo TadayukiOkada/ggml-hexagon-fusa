@@ -34,7 +34,7 @@ extern "C" {
 #define HTP_MM_VTCM_TILE_STRIDE_Q4_0          HTP_TENSOR_TILE_SIZE_Q4_0
 
 static inline uint32_t htp_mm_hvx_vtcm_tile_stride(int type) {
-    return (type == HTP_TYPE_Q4_0) ? HTP_MM_VTCM_TILE_STRIDE_Q4_0 : htp_tensor_get_tile_padded_size(type);
+    return htp_tensor_get_tile_padded_size(type);
 }
 
 // --- Activation Tiled Block Sizes (including padding) ---

@@ -1414,20 +1414,22 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
 
     const HVX_Vector     v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
     const HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(block_size * sizeof(__fp16));
+    HVX_VectorPred       q_valid     = q_tail_keep;
 
     if (m_base) {
         const HVX_Vector     vinf       = Q6_Vh_vsplat_R(0xFC00);
         const HVX_Vector     vmin       = Q6_Vh_vsplat_R(0xFBFF);
         HVX_Vector           m_vals_f16 = *(const HVX_UVector *) m_base;
         const HVX_VectorPred is_inf     = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
+        q_valid                         = Q6_Q_and_QQn(q_tail_keep, is_inf);
         if (has_bias) {
-            // (mask + bias) * slope; apply is_inf after bias so unwritten masked gather lanes cannot unmask the lane
+            // (mask + bias) * slope; apply q_valid after bias/scale so unwritten masked lanes cannot unmask
             m_vals_f16 = Q6_Vhf_vmax_VhfVhf(hvx_vec_add_f16_f16(m_vals_f16, v_bias), vmin);
         }
         m_vals_f16 = Q6_V_vmux_QVV(is_inf, vmin, m_vals_f16);
 
         const HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, Q6_Vh_vsplat_R(slope_bits));
-        scores_f16 = Q6_V_vmux_QVV(q_tail_keep, hvx_vec_add_f16_f16(scores_f16, m_scaled), v_neg_inf);
+        scores_f16 = Q6_V_vmux_QVV(q_valid, hvx_vec_add_f16_f16(scores_f16, m_scaled), v_neg_inf);
     } else {
         scores_f16 = Q6_V_vmux_QVV(q_tail_keep, scores_f16, v_neg_inf);
     }
@@ -1448,7 +1450,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
     const HVX_Vector v_sm    = Q6_Vqf16_vsub_VhfVhf(scores_f16, v_m_f16);
     const HVX_Vector v_sm_b2 = hvx_vec_mul_f16_f16(Q6_Vhf_equals_Vqf16(v_sm), v_log2e);
     HVX_Vector       P       = hvx_vec_exp2_neg_f16(v_sm_b2);
-    P = Q6_V_vmux_QVV(q_tail_keep, P, Q6_V_vzero());
+    P = Q6_V_vmux_QVV(q_valid, P, Q6_V_vzero());
 
     const HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
     const HVX_Vector     p_sum_vec = hvx_vec_reduce_sum_f32(HVX_OP_ADD_F32(Q6_V_lo_W(P_pair), Q6_V_hi_W(P_pair)));
@@ -2430,6 +2432,10 @@ static void fa_k_interleave_thread(const htp_thread_t * th, unsigned int n, unsi
         if ((factx->DK & 127u) == 0u && factx->DK == factx->DK_pad) {
             fa_k_dequant_interleave_q8_0(factx->vtcm_k_tiles[args->buf_idx], (const uint8_t *) args->curr_k,
                                          args->src_stride * sizeof(__fp16), total_rows, factx->DK, start, end_tiled);
+        } else if (factx->fused_q8_prep) {
+            hmx_q8_k_to_tiles(factx->vtcm_k_tiles[args->buf_idx], (const uint8_t *) args->curr_k,
+                              args->src_stride * sizeof(__fp16), factx->DK, factx->DK_pad, start, end_valid);
+            hvx_gather_sync(factx->vtcm_k_tiles[args->buf_idx]);
         } else {
             for (uint32_t r = start; r < end_valid; ++r) {
                 __fp16 * row_k = (__fp16 *)((char *)args->curr_k + r * args->src_stride * sizeof(__fp16));

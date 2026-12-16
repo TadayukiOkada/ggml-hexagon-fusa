@@ -257,6 +257,18 @@ static double htp_estimate_conv_2d_dw_ms(const struct ggml_tensor * op) {
 }
 #endif
 
+// CONCAT has no VTCM yield point. On v73 (QCS9075), transposed concat (src0 or src1 transposed)
+// takes ~0.63 us/plane (4:8:70000:1 transpose_of_b: 44 ms), regular concat ~0.25 us/plane
+// (4:2:1:70000: 17.5 ms). Estimate at 0.8 us/plane transposed, 0.3 us/plane regular, or bytes at 20 GB/s.
+static double htp_estimate_concat_ms(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const bool   transposed   = ggml_is_transposed(src0) || ggml_is_transposed(src1);
+    const double planes       = (double) op->ne[2] * (double) op->ne[3];
+    const double per_plane_ms = transposed ? 0.8e-3 : 0.3e-3;
+    return (std::max)(planes * per_plane_ms, htp_estimate_bytes_ms(op, 20.0e6));
+}
+
 bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
     if (opt_op_budget_ms <= 0) {
         return true;
@@ -296,6 +308,8 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_DSV4_HC_COMB:
             return htp_budget_check(sess, op, htp_estimate_bytes_ms(op, 5.0e6));
+        case GGML_OP_CONCAT:
+            return htp_budget_check(sess, op, htp_estimate_concat_ms(op));
 #ifndef GGML_HEXAGON_HTP_YIELD_IN_OPS
         case GGML_OP_CONV_2D_DW:
             return htp_budget_check(sess, op, htp_estimate_conv_2d_dw_ms(op));
