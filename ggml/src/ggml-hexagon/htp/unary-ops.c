@@ -3420,7 +3420,7 @@ static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
             const HVX_Vector * restrict vsrc = (const HVX_Vector *) src;                                               \
             HVX_Vector * restrict       vdst = (HVX_Vector *) dst;                                                     \
             const uint32_t total_vec = num_rows * nvec;                                                                \
-            _Pragma(F32_LOOP)                                                                                          \
+            F32_LOOP                                                                                                   \
             for (uint32_t i = 0; i < total_vec; i++) {                                                                 \
                 vdst[i] = unary_vec_##NAME##_scale_bias_f32(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
             }                                                                                                          \
@@ -3430,7 +3430,7 @@ static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
             const HVX_Vector * restrict vsrc =                                                                         \
                     (const HVX_Vector *) ((const uint8_t *) src + ir * src0_row_size_aligned);                         \
             HVX_Vector * restrict       vdst = (HVX_Vector *) ((uint8_t *) dst + ir * dst_row_size_aligned);           \
-            _Pragma(F32_LOOP)                                                                                          \
+            F32_LOOP                                                                                                   \
             for (uint32_t i = 0; i < nvec; i++) {                                                                      \
                 vdst[i] = unary_vec_##NAME##_scale_bias_f32(vsrc[i], v_in_s, v_in_b, v_out_s, v_out_b);                \
             }                                                                                                          \
@@ -3487,6 +3487,9 @@ static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
         *y_hi = hvx_vec_##NAME##_f32_helper(u_hi);                                                                     \
     }                                                                                                                  \
     DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, F32_ATTR, VEC_FN, hvx_vec_##NAME##_pair_f32, F32_LOOP)
+
+#define UNARY_SB_LOOP_PLAIN   _Pragma("clang loop pipeline(disable) unroll(disable)")
+#define UNARY_SB_LOOP_UNROLL4 _Pragma("clang loop pipeline(disable) unroll_count(4)")
 
 DEFINE_UNARY_SCALE_BIAS_FNS(exp,              __attribute__((noinline)), __attribute__((noinline)), hvx_vec_exp_clamped_f32, UNARY_SB_LOOP_PLAIN)
 DEFINE_UNARY_SCALE_BIAS_FNS_EX(sigmoid,       inline,                    hvx_vec_sigmoid_f32,          hvx_vec_sigmoid_pair_f16_f32, UNARY_SB_LOOP_PLAIN)

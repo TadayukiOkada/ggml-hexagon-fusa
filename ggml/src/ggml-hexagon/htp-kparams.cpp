@@ -1114,6 +1114,7 @@ static void htp_kparams_solve_hvx_mm(
                 htp_mm_hvx_vtcm_layout_build_ex(
                     &L, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
                     dst_row_size, src0->nb[1], act_elem_size, 0, scale_size, 0, 0, d, true, false, 0
+                );
                 if (L.total_bytes <= vtcm_budget) {
                     best_n_prefetch = d;
                     break;
@@ -1606,7 +1607,7 @@ static bool htp_kparams_solve_mmnx(
             for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                 htp_mm_hvx_vtcm_layout_build_ex(
                     &L, hvx_ktype, wtype, ne10, act_nrows, n_hvx,
-                    dst_row_size, src0_row_size, act_elem_size, 0, hvx_scale_size, d, false, true, few_rows_group
+                    dst_row_size, src0_row_size, act_elem_size, 0, hvx_scale_size, norm_size, gate_elem_size, d, false, true, few_rows_group
                 );
                 if (L.total_bytes <= vtcm_budget) {
                     best_n_prefetch = d;

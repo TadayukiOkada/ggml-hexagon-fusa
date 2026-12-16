@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 4144a4d7c..86f39fdfa 100644
+index 0da4cc33f..48969f97d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6298,6 +6298,36 @@ struct test_gated_delta_net_replay : public test_case {
+@@ -6782,6 +6782,36 @@ struct test_gdn_prologue : public test_case {
      }
  };
  
@@ -39,9 +39,9 @@ index 4144a4d7c..86f39fdfa 100644
  // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
  struct test_gated_delta_net_cache_fusion : public test_case {
      const ggml_type type;
-@@ -16163,6 +16193,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
-     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+@@ -17549,6 +17579,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
+     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
  
 +    for (float g_lo : {-20.0f, -2.0f, -0.05f}) {
 +        for (int64_t d : {64, 128}) {
@@ -52,5 +52,5 @@ index 4144a4d7c..86f39fdfa 100644
 +        test_cases.emplace_back(new test_gdn_decay(64, 127, 2, 2, g_lo));
 +    }
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
-     for (bool keep : { true, false }) {
-         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
+     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));

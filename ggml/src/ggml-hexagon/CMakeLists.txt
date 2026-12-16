@@ -29,6 +29,7 @@ if (GGML_HEXAGON_STUB)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/stub
         ${CMAKE_CURRENT_SOURCE_DIR}/htp)
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="stub")
     return()
 endif()
 

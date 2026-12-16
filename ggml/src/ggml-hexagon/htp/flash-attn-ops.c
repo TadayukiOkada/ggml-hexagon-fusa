@@ -4265,7 +4265,6 @@ static __attribute__((noinline)) void fa_apply_sinks_to_l(struct hmx_fa_context 
         v_d = Q6_Vsf_vmin_VsfVsf(v_d, hvx_vec_splat_f32(64.0f));
         factx->vtcm_l_vec[i] = HVX_OP_ADD_F32(factx->vtcm_l_vec[i], hvx_vec_exp_f32(v_d));
     }
-    hvx_gather_sync(factx->vtcm_d_inv_l);  // scatters done before HMX reads the tiles
 }
 
 static __attribute__((always_inline)) inline void fa_w8a8_mask_and_rowmax_pair(
@@ -6007,7 +6006,7 @@ static void hmx_fa_kq_dot_worker(const htp_thread_t * th, void * data) {
 }
 
 struct fa_mh_layout {
-    size_t q_tiles, q_dma, o_tiles[2], d_tiles, d_inv_l, k_tiles, v_tiles, s_tiles, p_tiles, qt_tiles, st_tiles;
+    size_t q_tiles, q_dma, o_tiles[2], d_tiles, k_tiles, v_tiles, s_tiles, p_tiles, qt_tiles, st_tiles;
     size_t m_vec, l_vec, s_rowmax, p_rowsum, slopes;
     size_t slot;                // bytes per head
     size_t row_bufs, scales_id, scales_qk, sinks, mask[2], k[2], v[2], heads;  // shared, after the slots
@@ -6032,7 +6031,6 @@ static void fa_mh_layout_build(struct fa_mh_layout * L, size_t g_br, size_t DK, 
     L->o_tiles[0] = off; off += L->o_tile_bytes;
     L->o_tiles[1] = off; off += L->o_tile_bytes;
     L->d_tiles    = off; off += d;
-    L->d_inv_l    = off; off += d;            // right after d_tiles: q_load zeroes both in one run
     L->d_tile_bytes = 2 * d;
     L->k_tiles    = off; off += hex_align_up(Bc * DK * sizeof(__fp16), T);
     L->v_tiles    = off; off += hex_align_up(Bc * DV * sizeof(__fp16), T);
@@ -6075,7 +6073,6 @@ typedef struct {
     __fp16 *              qt_tiles;
     __fp16 *              st_tiles;
     hmx_fa_o_update_job_t ou;
-    hmx_fa_o_norm_job_t   on;
 } fa_mh_head_t;
 
 typedef struct {
@@ -6130,13 +6127,6 @@ static void fa_mh_ou_worker(const htp_thread_t * th, void * data) {
     const fa_mh_args_t * a = (const fa_mh_args_t *) data;
     for (uint32_t h = 0; h < a->n_h; h++) {
         hmx_fa_o_update_worker(th, &a->hd[h].ou);
-    }
-}
-
-static void fa_mh_on_worker(const htp_thread_t * th, void * data) {
-    const fa_mh_args_t * a = (const fa_mh_args_t *) data;
-    for (uint32_t h = 0; h < a->n_h; h++) {
-        hmx_fa_o_norm_worker(th, &a->hd[h].on);
     }
 }
 
@@ -6250,7 +6240,6 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
         f->vtcm_p_tiles[1]    = NULL;
         f->vtcm_d_tiles[0]    = (__fp16 *) (s + L.d_tiles);
         f->vtcm_d_tiles[1]    = NULL;
-        f->vtcm_d_inv_l       = (__fp16 *) (s + L.d_inv_l);
         f->vtcm_m_vec         = (HVX_Vector *) (s + L.m_vec);
         f->vtcm_l_vec         = (HVX_Vector *) (s + L.l_vec);
         f->vtcm_s_rowmax      = (HVX_Vector *) (s + L.s_rowmax);
@@ -6389,8 +6378,8 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
 
         // S = Q K^T
         for (uint32_t h = 0; h < n_h; h++) {
-            hd[h].qk = (hmx_fa_qk_job_t) { hd[h].f.vtcm_q_tiles, hd[h].f.vtcm_k_tiles[0], hd[h].f.vtcm_s_tiles[0], n_row_tiles,
-                                           n_col_tiles, DK / 32, n_tiles_per_bc, hd[h].f.vtcm_hmx_scales_qk };
+            hd[h].qk = (hmx_fa_qk_job_t) { hd[h].f.vtcm_q_tiles, hd[h].f.vtcm_k_tiles[0], hd[h].f.vtcm_s_tiles[0], NULL,
+                                            n_row_tiles, n_col_tiles, DK / 32, n_tiles_per_bc, hd[h].f.vtcm_hmx_scales_qk };
             hd[h].kq = (hmx_fa_kq_job_t) { hd[h].f.vtcm_k_tiles[0], hd[h].qt_tiles, hd[h].st_tiles, n_col_tiles, DK / 32,
                                            n_tiles_per_bc, hd[h].f.vtcm_hmx_scales_qk };
         }
@@ -6439,8 +6428,8 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
         for (uint32_t h = 0; h < n_h; h++) {
             const struct hmx_fa_context * f = &hd[h].f;
             hd[h].ou = (hmx_fa_o_update_job_t) { f->vtcm_o_tiles[o_cur], f->vtcm_o_tiles[1 - o_cur], f->vtcm_p_tiles[0], f->vtcm_v_tiles[0],
-                                                 f->vtcm_d_tiles[0], f->vtcm_hmx_scales_id, n_row_tiles, n_col_tiles, n_row_tiles_g_br,
-                                                 n_tiles_per_bc, DV };
+                                                 f->vtcm_d_tiles[0], f->vtcm_hmx_scales_id, NULL, n_row_tiles, n_col_tiles,
+                                                 n_row_tiles_g_br, n_tiles_per_bc, DV };
         }
         hmx_queue_push(hmx_q, hmx_queue_make_desc(fa_mh_ou_worker, &a));
         hmx_queue_pop(hmx_q);
@@ -6450,17 +6439,12 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
     // O / l and the store
     for (uint32_t h = 0; h < n_h; h++) {
         struct hmx_fa_context * f = &hd[h].f;
-        fa_build_d_diag_inv_l(f, n_row_tiles, n_row_tiles_g_br, kvh0 + h, n_rows_g);
-        hd[h].on = (hmx_fa_o_norm_job_t) { f->vtcm_o_tiles[o_cur], f->vtcm_o_tiles[1 - o_cur], f->vtcm_d_inv_l, f->vtcm_hmx_scales_id,
-                                           n_row_tiles, n_row_tiles_g_br, DV };
-    }
-    hmx_queue_push(hmx_q, hmx_queue_make_desc(fa_mh_on_worker, &a));
-    hmx_queue_pop(hmx_q);
-
-    for (uint32_t h = 0; h < n_h; h++) {
-        fa_phase_o_store(&hd[h].f, dq, dst, hd[h].f.vtcm_o_tiles[o_cur],
-                         (uint8_t *) hd[h].f.vtcm_o_tiles[1 - o_cur],
-                         q_start, kvh0 + h, 0, n_rows_g);
+        if (f->sinks) {
+            fa_apply_sinks_to_l(f, n_row_tiles, kvh0 + h, n_rows_g);
+        }
+        fa_phase_o_store(f, dq, dst, f->vtcm_o_tiles[o_cur],
+                         (uint8_t *) f->vtcm_o_tiles[1 - o_cur],
+                         q_start, kvh0 + h, 0, n_rows_g, n_row_tiles_g_br);
         dma_queue_pop(dq);
     }
 

@@ -4,6 +4,7 @@ typedef int AEEResult;
 
 #define AEE_SUCCESS         0
 #define AEE_EFAILED         1
+#define AEE_EBADSTATE       0x0000000A
 #define AEE_EUNSUPPORTEDAPI 0x00000014
 #define AEE_EWOULDBLOCK     0x00000018
 #define AEE_EEXPIRED        0x00000019

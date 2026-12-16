@@ -875,7 +875,7 @@ static void hmx_f16_mm_2d_vtcm_load(hmx_f16_mm_2d_rt_t * rt) {
     if (rt->has_scale) {
         htp_mm_load_scale(weight_dma, rt->vtcm_scale, p->scale_addr, p->scale_bytes, !p->scale_per_channel);
     }
-    htp_mm_act_preop_load(rt->act_params.preop, weight_dma, rt->vtcm_norm, rt->act_params.vtcm_f32_act);
+    htp_mm_act_preop_load((htp_mm_act_preop_t *) rt->act_params.preop, weight_dma, rt->vtcm_norm, rt->act_params.vtcm_f32_act);
 }
 #endif
 
@@ -1389,13 +1389,13 @@ int hmx_f16_mm_2d(
         iq2xxs_lut_copy(base + L.off_lut);
     }
     if (has_bias) {
-        dma_queue_push(weight_dma, dma_make_data(vtcm_bias, bias_addr), hex_align_up(bias_bytes, 128), 0, bias_bytes, 1);
-        dma_queue_pop(weight_dma);
+        dma_queue_push(p->weight_dma, dma_make_data(vtcm_bias, bias_addr), hex_align_up(bias_bytes, 128), 0, bias_bytes, 1);
+        dma_queue_pop(p->weight_dma);
     }
     if (has_scale) {
-        htp_mm_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
+        htp_mm_load_scale(p->weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
     }
-    htp_mm_act_preop_load(&pre, weight_dma, vtcm_norm, vtcm_f32_act);
+    htp_mm_act_preop_load(&pre, p->weight_dma, vtcm_norm, vtcm_f32_act);
     const bool     scale_in_dequant  = has_scale && hmx_f16_scales_in_dequant(weight_type, vtcm_scale, scale_per_channel ? (size_t) n : 1u);
     const bool     scale_in_epilogue = has_scale && !scale_in_dequant;
     const uint32_t scale_ct_stride   = scale_per_channel ? 32u : 0u;
@@ -1750,7 +1750,7 @@ static void hmx_f16_mm_nx_glu_2d_vtcm_load(hmx_f16_mm_nx_glu_2d_rt_t * rt) {
     if (rt->vtcm_scale_up) {
         htp_mm_load_scale(dma, rt->vtcm_scale_up, rt->scale_up_addr, rt->up_scale_bytes, !rt->up_per_ch);
     }
-    htp_mm_act_preop_load(rt->act_params.preop, dma, rt->vtcm_norm, rt->act_params.vtcm_f32_act);
+    htp_mm_act_preop_load((htp_mm_act_preop_t *) rt->act_params.preop, dma, rt->vtcm_norm, rt->act_params.vtcm_f32_act);
     hmx_init_column_scales(rt->vtcm_scales, Q6_V_vsplat_R(0x3c00));
     if (rt->lut_bytes > 0) {
         iq2xxs_lut_copy(rt->vtcm_lut);
@@ -2379,7 +2379,7 @@ typedef struct {
 // Not in upstream: reload the norm/glu weights, column scales and LUT into VTCM after each
 // htp_vtcm_yield, as another session may have used VTCM in between. Weight scales are loaded per weight.
 static void hmx_f16_mm_nx_2d_vtcm_load(hmx_f16_mm_nx_2d_rt_t * rt) {
-    htp_mm_act_preop_load(rt->act_params.preop, rt->octx->ctx->dma[0], rt->vtcm_norm, rt->act_params.vtcm_f32_act);
+    htp_mm_act_preop_load((htp_mm_act_preop_t *) rt->act_params.preop, rt->octx->ctx->dma[0], rt->vtcm_norm, rt->act_params.vtcm_f32_act);
     hmx_init_column_scales(rt->vtcm_scales, Q6_V_vsplat_R(0x3c00));
     if (rt->lut_bytes > 0) {
         iq2xxs_lut_copy(rt->vtcm_lut);

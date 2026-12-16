@@ -182,7 +182,9 @@ struct htp_mm_kernel_params {
 
     uint8_t  few_rows_group;     // 2 to HTP_MM_HMX_MIN_NROWS rows on tiled HVX: output tiles staged per HVX
                                  // (up to this many; 0 = the 4 KB stage), see htp_mm_few_rows_dst_bytes
-    uint8_t  reserved[3];
+    uint8_t  vtcm_wtype;         // Worst-case weight type used for VTCM sizing (enum htp_data_type)
+    uint8_t  norm_glu_op;        // HTP_OP_GLU_* for fused RMS_NORM_MUL_GLU (0 if none; gate at norm_w_idx + 1)
+    uint8_t  reserved;
 
     // Tiling and VTCM layout
     uint32_t m_chunk;            // Row chunk size (M chunk)
@@ -208,8 +210,6 @@ struct htp_mm_kernel_params {
 
     // Fused RMS_NORM_MUL[_GLU] -> activation prep
     float    norm_eps;           // RMSNorm epsilon
-    uint8_t  vtcm_wtype;         // Worst-case weight type used for VTCM sizing (enum htp_data_type)
-    uint8_t  norm_glu_op;        // HTP_OP_GLU_* for fused RMS_NORM_MUL_GLU (0 if none; gate at norm_w_idx + 1)
 };
 
 #if defined(__cplusplus)
