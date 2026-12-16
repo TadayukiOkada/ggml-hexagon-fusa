@@ -1439,7 +1439,6 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
     const HVX_Vector v_max     = Q6_V_lo_W(hvx_vec_f16_to_f32(v_max_f16));
 
     const HVX_Vector m_prev   = hvx_vec_splat_f32(*io_m);
-    const HVX_Vector s_prev   = hvx_vec_splat_f32(*io_s);
     const HVX_Vector m_new    = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
     const HVX_Vector diff_vec = HVX_OP_SUB_F32(m_prev, m_new);
     const HVX_Vector diff_f16 = hvx_vec_f32_to_f16(diff_vec, diff_vec);
@@ -1454,12 +1453,13 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
 
     const HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
     const HVX_Vector     p_sum_vec = hvx_vec_reduce_sum_f32(HVX_OP_ADD_F32(Q6_V_lo_W(P_pair), Q6_V_hi_W(P_pair)));
-    const HVX_Vector     s_new     = HVX_OP_ADD_F32(HVX_OP_MUL_F32(s_prev, ms_vec), p_sum_vec);
+    const float          ms        = hvx_vec_get_f32(ms_vec);
+    const float          p_sum     = hvx_vec_get_f32(p_sum_vec);
 
     *io_m   = hvx_vec_get_f32(m_new);
-    *io_s   = hvx_vec_get_f32(s_new);
+    *io_s   = (*io_s) * ms + p_sum;
     *out_P  = P;
-    *out_ms = hvx_vec_get_f32(ms_vec);
+    *out_ms = ms;
 }
 
 static __attribute__((noinline)) void fa_hvx_scores_sfm(
