@@ -6031,7 +6031,7 @@ static void fa_mh_layout_build(struct fa_mh_layout * L, size_t g_br, size_t DK, 
     L->o_tiles[0] = off; off += L->o_tile_bytes;
     L->o_tiles[1] = off; off += L->o_tile_bytes;
     L->d_tiles    = off; off += d;
-    L->d_tile_bytes = 2 * d;
+    L->d_tile_bytes = d;
     L->k_tiles    = off; off += hex_align_up(Bc * DK * sizeof(__fp16), T);
     L->v_tiles    = off; off += hex_align_up(Bc * DV * sizeof(__fp16), T);
     L->s_tiles    = off; off += hex_align_up(g_br * Bc * sizeof(__fp16), T);
@@ -6047,7 +6047,7 @@ static void fa_mh_layout_build(struct fa_mh_layout * L, size_t g_br, size_t DK, 
     L->slot       = hex_align_up(off, T);
 
     off = n_h * L->slot;
-    L->row_bufs  = off; off += L->row_buf_stride * 128 * 2 * n_hvx;
+    L->row_bufs  = off; off += L->row_buf_stride * 128 * 4 * n_hvx;
     L->scales_id = off; off += 256;
     L->scales_qk = off; off += 256;
     L->sinks     = off; off += has_sinks ? hex_round_up(n_heads * sizeof(float), 128) : 0;
@@ -6442,8 +6442,8 @@ static int fa_mh_run(struct htp_ops_context * octx, const struct hmx_fa_context 
         if (f->sinks) {
             fa_apply_sinks_to_l(f, n_row_tiles, kvh0 + h, n_rows_g);
         }
-        fa_phase_o_store(f, dq, dst, f->vtcm_o_tiles[o_cur],
-                         (uint8_t *) f->vtcm_o_tiles[1 - o_cur],
+        fa_phase_o_store(f, dq, dst, f->vtcm_o_tiles[1 - o_cur],
+                         (uint8_t *) f->vtcm_o_tiles[o_cur],
                          q_start, kvh0 + h, 0, n_rows_g, n_row_tiles_g_br);
         dma_queue_pop(dq);
     }
