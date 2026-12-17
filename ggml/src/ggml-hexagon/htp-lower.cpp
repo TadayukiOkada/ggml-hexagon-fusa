@@ -1156,8 +1156,6 @@ void htp_unpack_tensor_lowered_f16(void * dst, const struct ggml_tensor * t, siz
     }
 }
 
-// #include "htp-lower-fast.inc"  // fork: benchmark upstream #34516 before deciding whether to keep
-
 void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<htp_opnode> & nodes) {
     if (opt_oplower <= 0) {
         for (htp_opnode & node : nodes) {

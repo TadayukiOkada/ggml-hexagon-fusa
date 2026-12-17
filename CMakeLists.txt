@@ -89,6 +89,7 @@ function(ggml_add_backend_library backend)
         if (GGML_HEXAGON_HAVE_CXX_FP16)
             target_compile_definitions(${backend} PRIVATE _Float16=__fp16)
         else()
+            # size-only fallback: __fp16 appears only inside sizeof in host-included DSP headers
             target_compile_definitions(${backend} PRIVATE _Float16=uint16_t __fp16=uint16_t)
         endif()
     endif()

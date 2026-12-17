@@ -118,10 +118,9 @@ tested on the device by `tests/patches/0027` (N/32 odd, K 2048 to 8192). Grep ne
 qf32 magic-bias rounding (`0x4B400000`): it is wrong below v81. The fork's changes to
 `htp-lower.cpp` are the LoRA exclusion in `can_lower`, the exclusion of roots written in place over an
 F32 input that cannot be lowered (in `can_lower`; Gemma 4 `inp_scaled` since v1.1.1 rolled back the
-lowering of the residual stream), and the call into `htp-lower-fast.inc`, which
-relies on how `can_lower`, `is_selected_root` and `htp_kparams_solve` depend on the lowered flags:
-after a change to `htp_lower_graph` or the solvers, run `test-hexagon-lower` and the kit models with
-`GGML_HEXAGON_LOWER_VERIFY=1`. `htp_fuse_gdn_state_moved` (`htp-fusion.cpp`, fork) fuses the GDN state
+lowering of the residual stream), and the fork's LoRA and Gemma 4 F32 in-place
+exclusions inside `can_lower_rid`: after a change to `htp_lower_graph` or the
+solvers, run `test-hexagon-lower` and the kit models. `htp_fuse_gdn_state_moved` (`htp-fusion.cpp`, fork) fuses the GDN state
 gather of a new sequence, which llama.cpp `7b74cb92d` moves into the cell with a CPY; check it still
 fires (`GATED_DELTA_NET+GET_ROWS+CPY+CPY` in a Qwen3.5 prefill profile) when upstream changes the
 recurrent-state graph. Below v79, `hvx_scale_offset_f16` (`hvx-scale.h`, fork) computes offset +0 and scale

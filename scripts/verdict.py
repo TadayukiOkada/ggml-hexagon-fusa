@@ -260,6 +260,9 @@ def check_long(d, out, known=()):
             out.fail(f"long: {name}: {log} has no test result")
         elif "profile-op" not in text:
             out.note(f"long: {name}: no op ran on the HTP (left to the CPU by the op budget)")
+    for k in known:
+        if k["hits"]:
+            out.note(f"long: known {k['op']} {k['re'].pattern}: {k['hits']} case(s) ({k['reason']})")
     logs = sorted(glob.glob(os.path.join(d, "long_*.log")))
     if not logs:
         out.fail(f"long: no long_*.log in {d}")

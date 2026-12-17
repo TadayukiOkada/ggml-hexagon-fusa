@@ -1,19 +1,15 @@
-// Graph lowering (htp_lower_graph) must lower the same F32 roots to F16, with the same kernel params,
-// whether its transactions run as upstream's loops or as the fork's faster version
-// (ggml/src/ggml-hexagon/htp-lower-fast.inc). GGML_HEXAGON_LOWER_VERIFY=1 runs both on every graph and
-// aborts on any difference; this test sets it and computes small random F32 graphs on the HTP: mat-muls
-// with F16 weights, element-wise and broadcast binary ops, scale, RMS norm, unary ops, split GLUs, repeat,
-// sum_rows, softmax and transposes. Four graphs come first: a case where
-// an earlier fast version gave up a transaction that upstream completes (S = REPEAT(x), T = ADD(S, y),
-// U = SCALE(T), F = SWIGLU(S, U), G = SWIGLU(S, T), SUM_ROWS of F and G), a root with 65 users (more
-// touched nodes than one word of the fast version's bitset), two branches on offset views of one root,
-// and a dirty node expanding a lowerable input that is not itself a selected root (llama.cpp v1.1.1).
+// Graph lowering (htp_lower_graph) lowers eligible F32 subgraphs to F16 using upstream's rid
+// solver (#34516) with the fork's can_lower_rid exclusions (LoRA and Gemma 4 F32 in-place ops).
+// This test computes pinned and random F32 graphs on the HTP: mat-muls with F16 weights,
+// element-wise and broadcast binary ops, scale, RMS norm, unary ops, split GLUs, repeat,
+// sum_rows, softmax and transposes. Four pinned graphs come first: S = REPEAT(x) -> ADD -> SCALE
+// -> SWIGLU -> SUM_ROWS, a root with 65 users, two branches on offset views of one root, and a
+// dirty node expanding a lowerable input that is not itself a selected root.
 //
-// usage: test-hexagon-lower [device, default HTP0] [random graphs, default 300] [fast mode, default 2]
-//   fast mode: GGML_HEXAGON_LOWER_FAST (1 without the connectivity check, 2 with it)
+// usage: test-hexagon-lower [device, default HTP0] [random graphs, default 300]
 //   TEST_LOWER_TRACE=1 prints the ops of each graph before it is computed
-// exit: 0 pass, 1 a graph failed to compute or a pinned graph did not reach the HTP, abort on a lowering
-// difference, 77 no such device (skip)
+// exit: 0 pass, 1 a graph failed to compute or a pinned graph did not reach the HTP,
+//       77 no such device (skip)
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -189,10 +185,7 @@ struct graph_case {
 int main(int argc, char ** argv) {
     const std::string dev_name = argc > 1 ? argv[1] : "HTP0";
     const int         n_graphs = argc > 2 ? atoi(argv[2]) : 300;
-    const char *      mode     = argc > 3 ? argv[3] : "2";
 
-    setenv("GGML_HEXAGON_LOWER_VERIFY", "1", 1);
-    setenv("GGML_HEXAGON_LOWER_FAST", mode, 1);
     setenv("GGML_HEXAGON_OPLOWER", "1", 0);  // GGML_HEXAGON_OPLOWER=0 from outside: compute only
 
     ggml_backend_load_all();
@@ -249,7 +242,7 @@ int main(int argc, char ** argv) {
     }
 
     ggml_backend_free(be);
-    printf("test-hexagon-lower: mode %s, %d graphs computed with lowering verified, %d skipped, %d failed\n", mode,
+    printf("test-hexagon-lower: %d graphs computed with lowering enabled, %d skipped, %d failed\n",
            n_computed, n_skipped, n_fail);
     return n_fail ? 1 : 0;
 }

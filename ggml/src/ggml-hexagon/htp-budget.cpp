@@ -285,32 +285,7 @@ static double htp_estimate_dsv4_hc_comb_ms(const struct ggml_hexagon_session * s
     return (std::max)(iter_ms, htp_estimate_bytes_ms(op, 5.0e6));
 }
 
-// SSM_CONV (including fused L2 norm) processes all sequences, channels and token blocks without
-// a yield point. The generic token-major kernel computes 64-channel vector groups per worker.
-// Measured on v73 (QCS9075): d_conv=9, 2048x64x4 took 0.28 ms. Estimate conservatively per worker
-// using vector-rounded channels, 1.25 GFLOP/s per worker, 2 us per token-block, or 5 GB/s.
-static double htp_estimate_ssm_conv_ms(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
-    const struct ggml_tensor * w = op->src[1];
-    const uint32_t d_inner      = (uint32_t) op->ne[0];
-    const uint32_t n_t          = (uint32_t) op->ne[1];
-    const uint64_t n_s          = (uint64_t) op->ne[2] * (uint64_t) op->ne[3];
-    const double   d_conv       = w ? (double) w->ne[0] : 4.0;
-    const uint32_t n_hvx_sess   = htp_session_n_hvx(sess) > 0 ? htp_session_n_hvx(sess) : 4u;
-    const uint32_t total_chunks = (d_inner + 31u) / 32u;
-    const uint32_t eff_hvx      = (std::max)(1u, (std::min)(n_hvx_sess, total_chunks));
-    const uint32_t ch_per_hvx   = ((total_chunks + eff_hvx - 1u) / eff_hvx) * 32u;
-    const uint32_t vec_c        = hex_round_up(ch_per_hvx, 64u);
-    const double   worker_flops = 2.0 * d_conv * (double) vec_c * (double) n_t * (double) n_s;
-    const uint32_t n_t_blocks   = (n_t + 63u) / 64u;
-    const double   block_ms     = 0.002 * (double) n_s * (double) n_t_blocks;
-    return (std::max)({ worker_flops / 1.25e6, block_ms, htp_estimate_bytes_ms(op, 5.0e6) });
-}
-
-bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node) {
-    if (opt_op_budget_ms <= 0) {
-        return true;
-    }
-
+static double htp_estimate_ssm_conv_node_ms(const struct htp_opnode & node) {
     const auto *   kp           = node.kparams<htp_ssm_conv_kernel_params>();
     const uint32_t n_hvx        = (std::max)(1u, kp->n_hvx);
     const uint32_t d_inner_tile = (std::max)(1u, kp->d_inner_tile);
@@ -365,8 +340,36 @@ bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, 
         }
     }
 
-    const double est = (std::max)({ worker_flops / 1.25e6, block_ms, bytes / 5.0e6 });
-    return htp_budget_check(sess, node.dst(), est);
+    return (std::max)({ worker_flops / 1.25e6, block_ms, bytes / 5.0e6 });
+}
+
+// SSM_CONV (including fused L2 norm) processes all sequences, channels and token blocks without
+// a yield point. Route through htp_kparams_solve so both unfused and fused paths use the
+// solver's effective n_hvx, d_inner_tile, and n_t_blocks.
+static double htp_estimate_ssm_conv_ms(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+    htp_opnode node(HTP_OP_SSM_CONV, op);
+    if (!htp_kparams_solve(sess, node)) {
+        return 0.0; // not supported: supports_op refuses it anyway
+    }
+    return htp_estimate_ssm_conv_node_ms(node);
+}
+
+bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node) {
+    if (opt_op_budget_ms <= 0) {
+        return true;
+    }
+
+    const double est = htp_estimate_ssm_conv_node_ms(node);
+    if (est > opt_op_budget_ms) {
+        const auto * kp = node.kparams<htp_ssm_conv_kernel_params>();
+        HEX_VERBOSE("ggml-hex: %s SSM_CONV%s %s estimated %.1f ms > budget %.1f ms, skipping fusion\n",
+                    htp_session_name(sess),
+                    (kp->flags & HTP_SSM_CONV_FLAG_L2_NORM) ? "+L2_NORM" : " (token-major)",
+                    node.outputs.empty() || !node.outputs[0] ? "" : node.outputs[0]->name,
+                    est, opt_op_budget_ms);
+        return false;
+    }
+    return true;
 }
 
 bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {

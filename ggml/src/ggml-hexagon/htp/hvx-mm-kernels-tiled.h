@@ -1264,7 +1264,7 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, void * restrict s, const v
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
 
         HVX_Vector v_sum = accum_4bit_32x1(vptr, v_act, i8);
@@ -1292,7 +1292,7 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, void * restrict s0, void *
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
         const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
 
@@ -1368,6 +1368,7 @@ static void tiled_vec_dot_q4_0_32x3(
     const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector i8      = Q6_Vb_vsplat_R(8);
 
+    assert((n % 64) == 0);
     uint32_t n_k_tiles = n / 32;
     uint32_t kt = 0;
     for (; kt + 1 < n_k_tiles; kt += 2) {
@@ -1405,21 +1406,6 @@ static void tiled_vec_dot_q4_0_32x3(
             Q6_Vsf_equals_Vw(s1_1), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w1, v_act1_1[8])));
         v_sum_float_c2 = hvx_vec_add_f32_f32(v_sum_float_c2, hvx_vec_mul_f32_f32(
             Q6_Vsf_equals_Vw(s2_1), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w1, v_act2_1[8])));
-    }
-    if (kt < n_k_tiles) {
-        const HVX_Vector * restrict vp = (const HVX_Vector *) (tile_ptr + kt * HTP_MM_VTCM_TILE_STRIDE_Q4_0);
-        const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
-        const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
-        const HVX_Vector * restrict v_act2 = (const HVX_Vector *) (y2_q + kt * 1152);
-        HVX_Vector s0_t, s1_t, s2_t;
-        accum_q4_0_32x3_vecs(vp[0], vp[1], vp[2], vp[3], v_act0, v_act1, v_act2, mask_h4, i8, &s0_t, &s1_t, &s2_t);
-        const HVX_Vector v_scale_w = vp[4];
-        v_sum_float_c0 = hvx_vec_add_f32_f32(v_sum_float_c0, hvx_vec_mul_f32_f32(
-            Q6_Vsf_equals_Vw(s0_t), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_act0[8])));
-        v_sum_float_c1 = hvx_vec_add_f32_f32(v_sum_float_c1, hvx_vec_mul_f32_f32(
-            Q6_Vsf_equals_Vw(s1_t), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_act1[8])));
-        v_sum_float_c2 = hvx_vec_add_f32_f32(v_sum_float_c2, hvx_vec_mul_f32_f32(
-            Q6_Vsf_equals_Vw(s2_t), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_act2[8])));
     }
 
     store_row(s0, valid_rows, v_sum_float_c0, sz0);
@@ -2183,7 +2169,7 @@ static void tiled_vec_dot_iq4nl_32x1(const uint32_t n, void * restrict s, const 
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
 
         HVX_Vector v_sum = accum_4bit_32x1_lut(vptr, v_act, mask_h4, lut);
@@ -2212,7 +2198,7 @@ static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void 
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
         const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
 
@@ -2440,7 +2426,7 @@ static void tiled_vec_dot_mxfp4_32x1(const uint32_t n, void * restrict s, const 
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
 
         HVX_Vector v_sum = accum_4bit_32x1_lut(vptr, v_act, mask_h4, lut);
@@ -2480,7 +2466,7 @@ static void tiled_vec_dot_mxfp4_32x2(const uint32_t n, void * restrict s0, void 
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
-        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
+        const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * htp_tensor_get_tile_padded_size(HTP_TYPE_Q4_0));
         const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
         const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
 
