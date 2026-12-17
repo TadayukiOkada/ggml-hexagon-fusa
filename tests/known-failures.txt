@@ -11,8 +11,8 @@ CEIL             type=f16                     any   upstream f16 CEIL differs on
 # Recorded on the llama.cpp v1.2.0 (7b923e60a) import (2026-12-16).
 SWIGLU                type=f16                          1e-6  f16 fast sigmoid + rounding on small tensors: NMSE ~2-5e-7 vs 1e-7 threshold (new v1.2.0 f16 test cases)
 MUL_MAT_ID            type_a=bf16.*wide_range=1         any   BF16 weights are tiled to F16 for HMX, so |w| up to 1e5 overflows F16 (65504); real model weights are inside F16 range
-MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b      1e-2  upstream #33581 GGML_HEXAGON_MM_FWHT=1 auto-default: fixed-shift FWHT-32 clips >2.45 sigma tail on uniform [-1,1] test tensors (NMSE ~0.0025, small-m q6_K up to ~0.0078 vs 5e-4; passes with FWHT=0)
-MUL_MAT_ID            type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b      1e-2  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
-MUL_MAT_ADD_RESIDUAL  type=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b        6e-3  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
-MUL_MAT_GLU           type=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; gate*up doubles NMSE to ~0.0055; passes with FWHT=0)
-NORM_MUL_MAT          type=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; glu=1 NMSE ~0.0053; passes with FWHT=0)
+MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      1e-2  upstream #33581 GGML_HEXAGON_MM_FWHT=1 auto-default: fixed-shift FWHT-32 clips >2.45 sigma tail on uniform [-1,1] test tensors (NMSE ~0.0025, small-m q6_K up to ~0.0078 vs 5e-4; passes with FWHT=0)
+MUL_MAT_ID            type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      1e-2  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
+MUL_MAT_ADD_RESIDUAL  type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        6e-3  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
+MUL_MAT_GLU           type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; gate*up doubles NMSE to ~0.0055; passes with FWHT=0)
+NORM_MUL_MAT          type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; glu=1 NMSE ~0.0053; passes with FWHT=0)
