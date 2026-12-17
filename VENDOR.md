@@ -34,6 +34,7 @@ firmware an op that holds VTCM/HMX past the self-test period stops the DSP.
 | 2026-11-14 | `c6c0ec6d5` | Four upstream changes after v1.0.0: buffer allocation and mapping rework (#32144), SSM_SCAN (#31921), IQ2_XXS and NVFP4 weights (#31954), the unmasked FA tail fix (#32243). Four conflicts: mapping follows upstream's `mmap_buffers` (the foreign-buffer check moved to `enqueue_op`); the IQ2_XXS decode table goes through `hmx_mm_2d_vtcm_setup`, so it is copied again after VTCM is released inside the op; `hmx_mm_nx_2d_f32` takes upstream's `rows_per_chunk` and keeps the single output of the fused GLU; `op_matmul_nx_impl` keeps both sides. SSM_SCAN stays on the CPU under the op budget (no release point, not timed on v73). One break merged without a conflict: upstream's `src2_bytes` truncation shrank the VTCM staging area of a streamed src2 (fixed in `ce00b99`). Fused GLU is not applied to tiled F16 weights (`94da20a`) |
 | 2026-11-26 | `171527522` (v1.1.0) | Upstream ggml-hexagon 2.0 foundation: INT-HMX W8A8 matmul and flash attention, automatic F32-to-F16 graph lowering (`htp-lower.cpp`), generic DMA pipelines (`dma-proxy.[ch]`), 32x4 weight tiling, new `work-queue.c` (`htp-dcache.[ch]` removed), `HTP_FUSE_MUL_MAT_NX_GLU`, `HTP_FUSE_GDN_STATE`, and `TIMESTEP_EMBEDDING`. 30 conflicts; decisions in "v1.1.0 import" below |
 | 2026-12-04 | `1579b0254` (v1.1.1) | Two vendor merges: `58bd04a05` (fused weight/activation scales of `ggml_mul_mat_ext`, FA bias, `matmul-ops.c` split into `matmul-hmx-f16.c` / `matmul-hmx-w8a8.c` / `matmul-hvx.c`, online FWHT for W8A8, F8_E4M3 weights, IQ2 gather) and `1579b0254` (conv2d_dw in `conv2d-dw-ops.c` with a 5x5 kernel, CONV_2D/CONV_3D Cin chunking). 15 conflicts in the first, one in the second; decisions in "v1.1.1 import" below |
+| 2026-12-16 | `7b923e60a` (v1.2.0) | Upstream `v1.2.0` (391 commits): fused `HTP_FUSE_RMS_NORM_MUL_GLU` and `HTP_FUSE_SSM_CONV_L2_NORM`, `DSV4_HC_COMB`, `HTP_MM_KERNEL_HVX_SMALLK`, `htp_lower_graph` `rid` optimization (`#34516`), flat K-padding (`#34144`), FP16 HMX Q8_0 KV dequant+interleave (`#33741`), `GGML_HEXAGON_MM_FWHT=1` default (`#33581`), FA indexed bias + `tile_cmask` + HVX O-norm, and `GGML_HEXAGON_STUB` host support. 17 conflicts; decisions in "v1.2.0 import" below |
 
 Upstream fixes taken into `main` ahead of an import. When an import brings
 the commit, its test patch no longer applies (configure stops): delete it.
@@ -117,13 +118,26 @@ tested on the device by `tests/patches/0027` (N/32 odd, K 2048 to 8192). Grep ne
 qf32 magic-bias rounding (`0x4B400000`): it is wrong below v81. The fork's changes to
 `htp-lower.cpp` are the LoRA exclusion in `can_lower`, the exclusion of roots written in place over an
 F32 input that cannot be lowered (in `can_lower`; Gemma 4 `inp_scaled` since v1.1.1 rolled back the
-lowering of the residual stream), and the call into `htp-lower-fast.inc`, which
-relies on how `can_lower`, `is_selected_root` and `htp_kparams_solve` depend on the lowered flags:
-after a change to `htp_lower_graph` or the solvers, run `test-hexagon-lower` and the kit models with
-`GGML_HEXAGON_LOWER_VERIFY=1`. `htp_fuse_gdn_state_moved` (`htp-fusion.cpp`, fork) fuses the GDN state
+lowering of the residual stream), and the fork's LoRA and Gemma 4 F32 in-place
+exclusions inside `can_lower_rid`: after a change to `htp_lower_graph` or the
+solvers, run `test-hexagon-lower` and the kit models. `htp_fuse_gdn_state_moved` (`htp-fusion.cpp`, fork) fuses the GDN state
 gather of a new sequence, which llama.cpp `7b74cb92d` moves into the cell with a CPY; check it still
 fires (`GATED_DELTA_NET+GET_ROWS+CPY+CPY` in a Qwen3.5 prefill profile) when upstream changes the
 recurrent-state graph. Below v79, `hvx_scale_offset_f16` (`hvx-scale.h`, fork) computes offset +0 and scale
 exponents 25..237 exactly in integer HVX and keeps the scalar loop for the rest; upstream's qf32 path is
 inexact there (and turns inf into NaN). Keep the fork's version unless upstream's becomes exact, and run
 `tests/htp/run-scale-sim.py` (v73 simulator, numpy golden) after any change to it.
+
+## v1.2.0 import: what was kept, replaced and added
+
+| Local change | Upstream v1.2.0 | Decision |
+|---|---|---|
+| `GGML_HEXAGON_MM_FWHT=0` default | `GGML_HEXAGON_MM_FWHT=1` auto-default (`#33581`) | Adopted upstream's `FWHT=1` default; updated `tests/known-failures.txt` (`1e-2` for `MUL_MAT`/`MUL_MAT_ID` FWHT-1, `n>=5`) and `scripts/verdict.py --long` (`f88b130`) |
+| Fork `pad_k` / `htp-lower-fast.inc` (`#34516` alternative) | Upstream flat K-padding (`weight_k_pad_bytes`, `#34144`), `htp_lower_graph` `rid` optimization (`#34516`) | Adopted `#34144` flat K-padding and `#34516` `rid` lowering (kept LoRA and Gemma 4 F32 in-place exclusions inside `can_lower_rid`; `htp-lower-fast.inc` retired; SenseVoice 70-layer T2 passed on EVK and SA8255P) |
+| Fork `hmx-q8-prep.h` / `hmx-kv-prep.h` | Upstream FP16 HMX Q8_0 KV `fa_{k,v}_dequant_interleave_q8_0` (`#33741`) & HVX Q8_0 GQA prep (`#34650`) | Adopted `#33741` for aligned `(D % 128 == 0)` Q8_0 K/V and `#34650` `k_prep_fn`/`v_prep_fn`; kept `hmx-kv-prep.h` fallback for low-bit KV (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`IQ4_NL`/`F8_E4M3`), `FA_SELECT=2` on v73, `fa_mh_run` (adapted to HVX O-norm, guarded by `bias_mode == HTP_FA_BIAS_NONE`), and `hmx-fa-w8a8-kernels.h` 64 KiB split |
+| All 66 `htp_vtcm_yield` call sites + `HTP_YIELD_IN_OPS` | Upstream `_pipe`/`_seq` matmul refactor, `htp_mm_act_preop_load`, `fa_scan_active_blocks` `tile_cmask` + `fa_softmax_*` | Preserved all 66 `htp_vtcm_yield` call sites; guarded `*_vtcm_load` with `#ifdef HTP_YIELD_IN_OPS`; restored initial LUT/bias loads in `mm_2d`; propagated `s_deal` and `exp(0)==1.0` exact rescale into `fa_softmax_*` |
+| PR #57 (`K3both` `tiled_vec_dot_q4_0_32x3`, `entry->nodes` graph cache, `tanh` unroll, `gdn_build_decay_rows`) | Upstream `#34650` packed HVX kernels, GDN `decay_a`-only | Kept all PR #57 items (`gdn_build_decay_rows(head->decay_a, head->g_f32)` re-applied); packed `htp_mm_kernel_params` (`vtcm_wtype`, `norm_glu_op`) into `reserved[3]` (`<= 128` B) |
+| Op budget (`htp-budget.cpp`) | `DSV4_HC_COMB`, `HTP_MM_KERNEL_HVX_SMALLK`, `SSM_CONV` | Added `GGML_OP_DSV4_HC_COMB` (Sinkhorn `n_iter` x worker-blocks bound + `5.0e6` bytes/ms), `HTP_MM_KERNEL_HVX_SMALLK` (`20.0e6`, excluded from weight override), `GGML_OP_CONCAT` (`20.0e6` bytes/ms + per-plane estimate), and `GGML_OP_SSM_CONV` (`5.0e6` FLOP/ms & bytes/ms) to `htp-budget.cpp` |
+| Stub build (`GGML_HEXAGON_STUB=ON`) | Upstream `GGML_HEXAGON_STUB` | Added `htp_iface_{build_id,requeue,diag}` stubs, `AEE_EBADSTATE`, `GGML_HEXAGON_BUILD_ID="stub"`, and x86_64 `_Float16` fallback |
+| FA HVX/Q8_0 & unpacked Q4_0 (`1eaf7db`, `fe19e2b`) | Upstream FA Q8_0 K prep / `mask_row`, indexed bias & `q4_0` HVX tiled | Fixed FA Q8_0 K prep / `mask_row`, unpacked `q4_0` HVX tiled path, scalar IEEE FP32 `*io_s` update in `fa_hvx_scores_sfm_impl` to avoid v73 `qf32` subnormal (`0x00000001`), and disabled `FA_BLK_ZERO` zero-mask elision when `bias_mode != HTP_FA_BIAS_NONE` |
+| LoRA HVX/HMX dispatch (`651e3c9`) | Upstream packed HVX tile layout (`htp_mm_hvx_use_packed_tiles`) | Updated `lora_init_tiled_vec_dot` to select `_packed` kernels via `htp_mm_hvx_use_packed_tiles` and use `htp_mm_hvx_aligned_tile_size` on host and DSP; added `IQ4_XS` aliases to LoRA HVX/HMX dispatch, guarded unknown HMX dequant types, and excluded `F8_E4M3` from LoRA fusion |

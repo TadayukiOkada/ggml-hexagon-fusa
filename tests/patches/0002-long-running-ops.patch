@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 76c429f30..76ecb6a97 100644
+index 35e3441c5..1e4035b25 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -1573,15 +1573,15 @@ struct test_case {
+@@ -1543,15 +1543,15 @@ struct test_case {
              const char * bn1 = ggml_backend_name(ud->backend1);
              const char * bn2 = ggml_backend_name(ud->backend2);
  
@@ -21,7 +21,7 @@ index 76c429f30..76ecb6a97 100644
                      ud->ok = false;
                      return true;
                  }
-@@ -12256,6 +12256,69 @@ static const ggml_type other_types[] = {
+@@ -13148,6 +13148,69 @@ static const ggml_type other_types[] = {
  #pragma optimize("", off)
  #endif
  
@@ -91,10 +91,10 @@ index 76c429f30..76ecb6a97 100644
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
-@@ -15962,6 +16025,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-         }
+@@ -17402,6 +17465,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
      }
- 
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
 +    // Long single ops run for tens of ms each, which can exceed a functional-safety
 +    // self-test period on the DSP. Only include them when asked to.
 +    if (getenv("GGML_TEST_LONG_OPS")) {
@@ -102,11 +102,10 @@ index 76c429f30..76ecb6a97 100644
 +            test_cases.emplace_back(std::move(tc));
 +        }
 +    }
-+
+ 
      return test_cases;
  }
- #ifdef _MSC_VER
-@@ -16741,6 +16812,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18274,6 +18344,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
      }
  

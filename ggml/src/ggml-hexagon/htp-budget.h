@@ -12,7 +12,10 @@
 // GGML_HEXAGON_OP_BUDGET_MS overrides the default at run time.
 extern double opt_op_budget_ms;
 
+struct htp_opnode;
+
 // False when the op is estimated to run past opt_op_budget_ms; call for ops the backend supports.
 bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op);
+bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node);
 
 #endif // HTP_BUDGET_H

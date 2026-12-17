@@ -68,6 +68,7 @@ static double htp_mm_flop_per_ms(int kernel_type) {
         case HTP_MM_KERNEL_HVX_F16_F16_VTCM:
         case HTP_MM_KERNEL_HVX_F32_F32_VTCM:
         case HTP_MM_KERNEL_HVX_BF16_F32_VTCM:
+        case HTP_MM_KERNEL_HVX_SMALLK:
             return 20.0e6;
         case HTP_MM_KERNEL_HVX_QUANT_ROW:
         case HTP_MM_KERNEL_HVX_QUANT_BLOCK:
@@ -123,10 +124,11 @@ static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, 
     // broadcast over more batches) run at their HVX rate as well.
     const bool hvx_float = (kernel_type == HTP_MM_KERNEL_HVX_F16_F16_VTCM || kernel_type == HTP_MM_KERNEL_HVX_F32_F32_VTCM ||
                             kernel_type == HTP_MM_KERNEL_HVX_BF16_F32_VTCM) && ggml_nrows(src1) > 32;
+    const bool hvx_smallk = kernel_type == HTP_MM_KERNEL_HVX_SMALLK;
     const bool hvx_tiled = (kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) &&
                            ggml_nrows(src1) > 32;
     const double flops = 2.0 * src0->ne[0] * src0->ne[1] * ggml_nrows(src1);
-    const double rate  = src0_weight && !hvx_float && !hvx_tiled ? 5.0e9 : htp_mm_flop_per_ms(kernel_type);
+    const double rate  = src0_weight && !hvx_float && !hvx_smallk && !hvx_tiled ? 5.0e9 : htp_mm_flop_per_ms(kernel_type);
     double       est   = (std::max)(flops / rate, (double) ggml_nbytes(src0) / 45.0e6);
     // With a short K the HVX float kernels are bound by the number of dot products, not by FLOP:
     // the depthwise 3x3 convolution of NeMo's offline pre-encoder (K = 9, one weight row x 49533 x
@@ -256,6 +258,120 @@ static double htp_estimate_conv_2d_dw_ms(const struct ggml_tensor * op) {
 }
 #endif
 
+// CONCAT has no VTCM yield point. On v73 (QCS9075), transposed concat (src0 or src1 transposed)
+// takes ~0.63 us/plane (4:8:70000:1 transpose_of_b: 44 ms), regular concat ~0.25 us/plane
+// (4:2:1:70000: 17.5 ms). Estimate at 0.8 us/plane transposed, 0.3 us/plane regular, or bytes at 20 GB/s.
+static double htp_estimate_concat_ms(const struct ggml_tensor * op) {
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const bool   transposed   = ggml_is_transposed(src0) || ggml_is_transposed(src1);
+    const double planes       = (double) op->ne[2] * (double) op->ne[3];
+    const double per_plane_ms = transposed ? 0.8e-3 : 0.3e-3;
+    return (std::max)(planes * per_plane_ms, htp_estimate_bytes_ms(op, 20.0e6));
+}
+
+// DSV4_HC_COMB runs n_iter Sinkhorn row/col normalization iterations per 32-token block across
+// the solver's effective n_hvx workers (clamped by VTCM) without a yield point. Measured on v73
+// (QCS9075): ~0.26 us/iter/block; estimate conservatively at 5 us (0.005 ms) per iter per worker
+// block, or bytes at 5 GB/s.
+static double htp_estimate_dsv4_hc_comb_ms(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+    htp_opnode node(HTP_OP_DSV4_HC_COMB, op);
+    if (!htp_kparams_solve(sess, node)) {
+        return 0.0; // not supported: supports_op refuses it anyway
+    }
+    const auto *  kp      = node.kparams<htp_dsv4_hc_comb_kernel_params>();
+    const int32_t n_iter  = (std::max)(1, ggml_get_op_params_i32(op, 1));
+    const double  iter_ms = 0.005 * (double) kp->blocks_per_hvx * (double) n_iter;
+    return (std::max)(iter_ms, htp_estimate_bytes_ms(op, 5.0e6));
+}
+
+static double htp_estimate_ssm_conv_node_ms(const struct htp_opnode & node) {
+    const auto *   kp           = node.kparams<htp_ssm_conv_kernel_params>();
+    const uint32_t n_hvx        = (std::max)(1u, kp->n_hvx);
+    const uint32_t d_inner_tile = (std::max)(1u, kp->d_inner_tile);
+    const uint32_t n_t_blocks   = (std::max)(1u, kp->n_t_blocks);
+
+    double worker_flops = 0.0;
+    double block_ms     = 0.0;
+
+    auto add_seg = [&](uint32_t n_ch, uint32_t ch_align, bool seg_l2) {
+        if (n_ch == 0) {
+            return;
+        }
+        const uint32_t total_chunks = (n_ch + ch_align - 1u) / ch_align;
+        const uint32_t max_chunks   = (total_chunks + n_hvx - 1u) / n_hvx;
+        const uint32_t seg_c        = (std::min)(max_chunks * ch_align, n_ch);
+        uint32_t vec_c = 0;
+        uint32_t tiles = 0;
+        for (uint32_t off = 0; off < seg_c; off += d_inner_tile) {
+            const uint32_t cur_c = (std::min)(d_inner_tile, seg_c - off);
+            vec_c += hex_round_up(cur_c, 64u);
+            tiles++;
+        }
+        worker_flops += (2.0 * (double) kp->d_conv + (seg_l2 ? 4.0 : 0.0)) *
+                        (double) vec_c * (double) kp->n_t * (double) kp->n_s;
+        block_ms += 0.002 * (double) kp->n_s * (double) tiles * (double) n_t_blocks;
+    };
+
+    if ((kp->flags & HTP_SSM_CONV_FLAG_L2_NORM) && node.outputs.size() >= 3) {
+        const struct ggml_tensor * dst_q = node.outputs[node.outputs.size() - 2];
+        const struct ggml_tensor * dst_k = node.outputs[node.outputs.size() - 1];
+        const uint32_t head_dim = (uint32_t) dst_q->ne[0];
+        const uint32_t q_ch     = head_dim * (uint32_t) dst_q->ne[1];
+        const uint32_t k_ch     = head_dim * (uint32_t) dst_k->ne[1];
+        add_seg(q_ch, head_dim, true);
+        add_seg(k_ch, head_dim, true);
+        if (q_ch + k_ch < kp->d_inner) {
+            add_seg(kp->d_inner - (q_ch + k_ch), 32u, false);
+        }
+    } else {
+        add_seg(kp->d_inner, 32u, false);
+    }
+
+    double bytes = 0.0;
+    for (const struct ggml_tensor * t : node.inputs) {
+        if (t) {
+            bytes += (double) ggml_nbytes(t);
+        }
+    }
+    for (const struct ggml_tensor * t : node.outputs) {
+        if (t) {
+            bytes += (double) ggml_nbytes(t);
+        }
+    }
+
+    return (std::max)({ worker_flops / 1.25e6, block_ms, bytes / 5.0e6 });
+}
+
+// SSM_CONV (including fused L2 norm) processes all sequences, channels and token blocks without
+// a yield point. Route through htp_kparams_solve so both unfused and fused paths use the
+// solver's effective n_hvx, d_inner_tile, and n_t_blocks.
+static double htp_estimate_ssm_conv_ms(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+    htp_opnode node(HTP_OP_SSM_CONV, op);
+    if (!htp_kparams_solve(sess, node)) {
+        return 0.0; // not supported: supports_op refuses it anyway
+    }
+    return htp_estimate_ssm_conv_node_ms(node);
+}
+
+bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node) {
+    if (opt_op_budget_ms <= 0) {
+        return true;
+    }
+
+    const double est = htp_estimate_ssm_conv_node_ms(node);
+    if (est > opt_op_budget_ms) {
+        const auto * kp = node.kparams<htp_ssm_conv_kernel_params>();
+        HEX_VERBOSE("ggml-hex: %s SSM_CONV%s %s estimated %.1f ms > budget %.1f ms, skipping fusion\n",
+                    htp_session_name(sess),
+                    (kp->flags & HTP_SSM_CONV_FLAG_L2_NORM) ? "+L2_NORM" : " (token-major)",
+                    node.outputs.empty() || !node.outputs[0] ? "" : node.outputs[0]->name,
+                    est, opt_op_budget_ms);
+        return false;
+    }
+    return true;
+}
+
 bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
     if (opt_op_budget_ms <= 0) {
         return true;
@@ -294,6 +410,12 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             return htp_budget_check(sess, op, htp_estimate_bytes_ms(op, 5.0e6));
+        case GGML_OP_DSV4_HC_COMB:
+            return htp_budget_check(sess, op, htp_estimate_dsv4_hc_comb_ms(sess, op));
+        case GGML_OP_SSM_CONV:
+            return htp_budget_check(sess, op, htp_estimate_ssm_conv_ms(sess, op));
+        case GGML_OP_CONCAT:
+            return htp_budget_check(sess, op, htp_estimate_concat_ms(op));
 #ifndef GGML_HEXAGON_HTP_YIELD_IN_OPS
         case GGML_OP_CONV_2D_DW:
             return htp_budget_check(sess, op, htp_estimate_conv_2d_dw_ms(op));

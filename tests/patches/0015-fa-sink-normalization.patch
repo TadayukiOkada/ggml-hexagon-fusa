@@ -1,8 +1,8 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 86f39fdfa..f23739c61 100644
+index 48969f97d..625d040af 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11138,6 +11138,38 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
+@@ -11940,6 +11940,38 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
      }
  };
  
@@ -41,7 +41,7 @@ index 86f39fdfa..f23739c61 100644
  // GGML_OP_CROSS_ENTROPY_LOSS
  struct test_cross_entropy_loss : public test_case {
      const ggml_type type;
-@@ -16201,6 +16233,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17587,6 +17619,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
          test_cases.emplace_back(new test_gdn_decay(64, 127, 2, 2, g_lo));
      }
@@ -55,5 +55,5 @@ index 86f39fdfa..f23739c61 100644
 +        }
 +    }
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
-     for (bool keep : { true, false }) {
-         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
+     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
