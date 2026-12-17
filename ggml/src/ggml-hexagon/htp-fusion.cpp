@@ -1,4 +1,5 @@
 #include "htp-fusion.h"
+#include "htp-budget.h"
 #include "htp-kparams.h"
 #include "htp-repack.h"
 #include "ggml-impl.h"
@@ -2474,6 +2475,9 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
         if (!htp_kparams_solve(sess, cand)) {
             continue;
         }
+        if (!htp_ssm_conv_fused_within_budget(sess, cand)) {
+            continue;
+        }
 
         htp_apply_concat_ssm_conv(nodes, std::move(cand), p, c, has_cpy, q, hoist_ins);
     }
@@ -3241,6 +3245,9 @@ static void htp_fuse_ssm_conv_l2_norm(
         ckp->l2_k_scale = k_scale;
 
         if (!htp_kparams_solve(sess, cand)) {
+            continue;
+        }
+        if (!htp_ssm_conv_fused_within_budget(sess, cand)) {
             continue;
         }
 

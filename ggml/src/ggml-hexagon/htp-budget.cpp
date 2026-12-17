@@ -306,6 +306,69 @@ static double htp_estimate_ssm_conv_ms(const struct ggml_hexagon_session * sess,
     return (std::max)({ worker_flops / 1.25e6, block_ms, htp_estimate_bytes_ms(op, 5.0e6) });
 }
 
+bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node) {
+    if (opt_op_budget_ms <= 0) {
+        return true;
+    }
+
+    const auto *   kp           = node.kparams<htp_ssm_conv_kernel_params>();
+    const uint32_t n_hvx        = (std::max)(1u, kp->n_hvx);
+    const uint32_t d_inner_tile = (std::max)(1u, kp->d_inner_tile);
+    const uint32_t n_t_blocks   = (std::max)(1u, kp->n_t_blocks);
+
+    double worker_flops = 0.0;
+    double block_ms     = 0.0;
+
+    auto add_seg = [&](uint32_t n_ch, uint32_t ch_align, bool seg_l2) {
+        if (n_ch == 0) {
+            return;
+        }
+        const uint32_t total_chunks = (n_ch + ch_align - 1u) / ch_align;
+        const uint32_t max_chunks   = (total_chunks + n_hvx - 1u) / n_hvx;
+        const uint32_t seg_c        = (std::min)(max_chunks * ch_align, n_ch);
+        uint32_t vec_c = 0;
+        uint32_t tiles = 0;
+        for (uint32_t off = 0; off < seg_c; off += d_inner_tile) {
+            const uint32_t cur_c = (std::min)(d_inner_tile, seg_c - off);
+            vec_c += hex_round_up(cur_c, 64u);
+            tiles++;
+        }
+        worker_flops += (2.0 * (double) kp->d_conv + (seg_l2 ? 4.0 : 0.0)) *
+                        (double) vec_c * (double) kp->n_t * (double) kp->n_s;
+        block_ms += 0.002 * (double) kp->n_s * (double) tiles * (double) n_t_blocks;
+    };
+
+    if ((kp->flags & HTP_SSM_CONV_FLAG_L2_NORM) && node.outputs.size() >= 3) {
+        const struct ggml_tensor * dst_q = node.outputs[node.outputs.size() - 2];
+        const struct ggml_tensor * dst_k = node.outputs[node.outputs.size() - 1];
+        const uint32_t head_dim = (uint32_t) dst_q->ne[0];
+        const uint32_t q_ch     = head_dim * (uint32_t) dst_q->ne[1];
+        const uint32_t k_ch     = head_dim * (uint32_t) dst_k->ne[1];
+        add_seg(q_ch, head_dim, true);
+        add_seg(k_ch, head_dim, true);
+        if (q_ch + k_ch < kp->d_inner) {
+            add_seg(kp->d_inner - (q_ch + k_ch), 32u, false);
+        }
+    } else {
+        add_seg(kp->d_inner, 32u, false);
+    }
+
+    double bytes = 0.0;
+    for (const struct ggml_tensor * t : node.inputs) {
+        if (t) {
+            bytes += (double) ggml_nbytes(t);
+        }
+    }
+    for (const struct ggml_tensor * t : node.outputs) {
+        if (t) {
+            bytes += (double) ggml_nbytes(t);
+        }
+    }
+
+    const double est = (std::max)({ worker_flops / 1.25e6, block_ms, bytes / 5.0e6 });
+    return htp_budget_check(sess, node.dst(), est);
+}
+
 bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
     if (opt_op_budget_ms <= 0) {
         return true;
