@@ -88,6 +88,7 @@ static int lora_init_tiled_vec_dot(enum htp_data_type type, uint32_t ne00, lora_
         case HTP_TYPE_Q2_K:    *out1 = tiled_vec_dot_q2_k_32x1;    *out2 = tiled_vec_dot_q2_k_32x2;    return 0;
         case HTP_TYPE_Q2_0:    *out1 = tiled_vec_dot_q2_0_32x1;    *out2 = tiled_vec_dot_q2_0_32x2;    return 0;
         case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:
             *out1 = packed ? tiled_vec_dot_iq4nl_32x1_packed : tiled_vec_dot_iq4nl_32x1;
             *out2 = packed ? tiled_vec_dot_iq4nl_32x2_packed : tiled_vec_dot_iq4nl_32x2;
             return 0;
@@ -103,7 +104,8 @@ static int lora_init_tiled_vec_dot(enum htp_data_type type, uint32_t ne00, lora_
 static inline tiled_dequant_task_fn_t lora_hmx_get_dequant_worker_fn(int weight_type, bool is_tiled) {
     switch (weight_type) {
         case HTP_TYPE_Q4_0:    return dequantize_tiled_weight_to_fp16_task_q4_0;
-        case HTP_TYPE_IQ4_NL:  return dequantize_tiled_weight_to_fp16_task_iq4_nl;
+        case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:  return dequantize_tiled_weight_to_fp16_task_iq4_nl;
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:    return dequantize_tiled_weight_to_fp16_task_q4_1;
         case HTP_TYPE_MXFP4:   return dequantize_tiled_weight_to_fp16_task_mxfp4;
@@ -2503,7 +2505,11 @@ static int hmx_mm_lora_op(struct htp_ops_context * octx, const struct htp_lora_k
     const uint32_t dma_dst_str  = is_tiled ? (uint32_t) aligned_ts : (uint32_t) row_stride;
     const uint32_t dma_w_bytes  = is_tiled ? (uint32_t) tile_size  : (uint32_t) row_stride;
 
+    const bool is_preconv_f16 = (weight_type == HTP_TYPE_F16 && is_tiled);
     tiled_dequant_task_fn_t dequant_fn = lora_hmx_get_dequant_worker_fn(weight_type, is_tiled);
+    if (!dequant_fn && !is_preconv_f16) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
     if (kp->glu && (!pipeline || !dequant_fn || n_weights != 2)) {
         return HTP_STATUS_NO_SUPPORT;
     }

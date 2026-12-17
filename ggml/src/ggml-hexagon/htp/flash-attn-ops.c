@@ -6610,7 +6610,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     const bool mh_k_ok  = k->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
     const bool mh_v_ok  = v->type != HTP_TYPE_Q8_0 || factx.fused_q8_prep;
     const bool mh_kv_ok = (k->type == HTP_TYPE_F16 && v->type == HTP_TYPE_F16) || DK < 128;
-    if (!factx.is_w8a8 && !(kparams->flags & HTP_FA_FLAG_NO_MH) && n_q_blocks == 1 && neq3 == 1 && kparams->max_bias == 0.0f && DK == DK_pad &&
+    if (!factx.is_w8a8 && !(kparams->flags & HTP_FA_FLAG_NO_MH) && n_q_blocks == 1 && neq3 == 1 && kparams->max_bias == 0.0f && factx.bias_mode == HTP_FA_BIAS_NONE && DK == DK_pad &&
         DV == DV_pad && mh_k_ok && mh_v_ok && mh_kv_ok && k->ne[3] == 1 && v->ne[3] == 1 &&
         (!mask || (factx.mask_broadcast && mask->ne[3] == 1)) && kv_head_max - kv_head_min >= 2 &&
         kv_head_max - kv_head_min <= FA_MH_MAX_HEADS &&
@@ -6794,7 +6794,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                 n_active_blocks = 0;
                 for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
                     if (f[b] & FA_BLK_VALID) {
-                        zero_blocks[n_active_blocks]     = (f[b] & FA_BLK_ZERO) != 0;
+                        zero_blocks[n_active_blocks]     = (factx.bias_mode == HTP_FA_BIAS_NONE) && ((f[b] & FA_BLK_ZERO) != 0);
                         active_blocks[n_active_blocks++] = (uint16_t) b;
                     }
                 }

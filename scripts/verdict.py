@@ -246,6 +246,9 @@ def check_long(d, out, known=()):
         if rc is None or rc < 0 or rc > 128 or rc in (124, 126, 127):
             out.fail(f"long: {line.strip()}")
         elif rc != 0:
+            if not os.path.isfile(log):
+                out.fail(f"long: {line.strip()} (missing {log})")
+                continue
             listed, errs = failing_cases(log)
             if not listed:
                 out.fail(f"long: {line.strip()}")

@@ -1811,7 +1811,7 @@ bool htp_kparams_solve_matmul_lora(
     }
 
     const struct ggml_tensor * w0 = weights[0];
-    if (!w0 || !htp_is_tiled_weight_type(w0->type)) {
+    if (!w0 || !htp_is_tiled_weight_type(w0->type) || w0->type == GGML_TYPE_F8_E4M3) {
         return false;
     }
     const bool is_tiled = ggml_hexagon_tensor_will_tile(w0);
