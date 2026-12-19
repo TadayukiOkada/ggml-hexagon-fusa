@@ -61,6 +61,109 @@ static inline size_t htp_v73_fa_decode_bc_fixed(
     return bc;
 }
 
+// fork: v73 prefill flash-attention (Br, Bc) policy.
+// Balances Q-blocks to avoid shrinking Br to 32 / blowing Bc past 1024 (which disables tile_cmask
+// and multiplies K/V DDR+interleave traffic on long contexts and SWA). Returns -1 on non-v73 or
+// ineligible shapes so callers fall through to upstream hmx_fa_find_chunk_size unchanged.
+static inline int htp_v73_fa_prefill_find_chunk_size(
+    int arch,
+    struct hmx_fa_layout_params * lp,
+    size_t qo_len,
+    size_t kv_len,
+    size_t vtcm_budget,
+    size_t q_split) {
+    if (arch != 73 || qo_len <= HTP_FA_FEW_ROWS || lp->kernel_type != HTP_FA_KERNEL_HMX_F16 ||
+        !lp->has_mask || !lp->mask_broadcast) {
+        return -1;
+    }
+
+    const size_t gqa_factor   = lp->gqa_factor;
+    const size_t n_hvx        = lp->n_hvx;
+    const size_t T            = HMX_FP16_TILE_N_ROWS;  // 32
+    const size_t br_unit      = hmx_ceil_div(T, gqa_factor);
+    const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
+    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
+
+    const size_t br_cmask_max = hex_align_down((FA_MAX_ROW_TILES * T) / gqa_factor, br_unit);
+    size_t Br_max = qo_len >= br_unit ? hex_round_up(qo_len, br_unit) : br_unit;
+    if (br_cmask_max >= br_unit && Br_max > br_cmask_max) {
+        Br_max = br_cmask_max;
+    }
+
+    const size_t min_bc = hex_round_up((kv_len + FA_MAX_KV_BLOCKS - 1) / FA_MAX_KV_BLOCKS, bc_unit);
+    const size_t bc_cap = (std::max)((size_t) 512, min_bc);
+    size_t Bc_limit = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
+                                     (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
+    if (Bc_limit > bc_cap) {
+        Bc_limit = bc_cap;
+    }
+    if (Bc_limit < bc_unit) {
+        Bc_limit = bc_unit;
+    }
+
+    uint64_t best_cost = UINT64_MAX;
+    size_t   best_Br   = 0;
+    size_t   best_Bc   = 0;
+
+    struct hmx_fa_layout_params cand = *lp;
+    cand.pipeline = can_pipeline;
+
+    const size_t max_qb = (qo_len + br_unit - 1) / br_unit;
+    const size_t qs     = q_split ? q_split : 1;
+    size_t prev_Br      = 0;
+    for (size_t qb = 1; qb <= max_qb; ++qb) {
+        const size_t Br = hex_round_up((qo_len + qb - 1) / qb, br_unit);
+        if (Br > Br_max || Br == prev_Br) {
+            continue;
+        }
+        prev_Br = Br;
+        cand.Br = Br;
+        for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
+            cand.Bc = Bc;
+            const size_t kv_blocks = (kv_len + Bc - 1) / Bc;
+            if (kv_blocks > FA_MAX_KV_BLOCKS) {
+                break;
+            }
+            if (hmx_fa_compute_vtcm_usage(&cand) <= vtcm_budget) {
+                const size_t q_blocks = (qo_len + Br - 1) / Br;
+                size_t kv_iters = q_blocks * kv_blocks;
+                size_t kv_rows  = kv_iters * Bc;
+                if (kv_len >= qo_len) {
+                    kv_iters = 0;
+                    kv_rows  = 0;
+                    for (size_t b = 0; b < q_blocks; ++b) {
+                        const size_t last = kv_len - qo_len + (std::min)(qo_len, (b + 1) * Br);
+                        const size_t need = (std::min)(kv_blocks, (last + Bc - 1) / Bc);
+                        kv_iters += need;
+                        kv_rows  += need * Bc;
+                    }
+                }
+                const uint64_t qb_nsp   = (q_blocks + qs - 1) / qs;
+                const uint64_t iter_nsp = (kv_iters + qs - 1) / qs;
+                const uint64_t rows_nsp = (kv_rows  + qs - 1) / qs;
+                const uint64_t cost     = qb_nsp * 15000ull + iter_nsp * 6000ull +
+                                          (rows_nsp * (uint64_t) (lp->DK + lp->DV) * 18ull) / 100ull;
+                if (cost < best_cost || (cost == best_cost && Bc > best_Bc)) {
+                    best_cost = cost;
+                    best_Br   = Br;
+                    best_Bc   = Bc;
+                }
+                break;
+            }
+            if (Bc == bc_unit) {
+                break;
+            }
+        }
+    }
+
+    if (best_Br == 0 || best_Bc == 0) {
+        return -1;
+    }
+    lp->Br = best_Br;
+    lp->Bc = best_Bc;
+    return 0;
+}
+
 // fork: v73 HMX 2D matmul small-M pipeline policy.
 // Returns true when v73 overrides upstream's m > 32 gate to enable HMX 2D pipelining
 // for 5 <= m <= 32 (HTP_MM_HMX_MIN_NROWS < m <= 32). Non-v73 generations return false.

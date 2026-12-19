@@ -34,6 +34,9 @@
 #include "hmx-fa-w8a8-kernels.h"
 #include "hmx-kv-prep.h"
 #include "hvx-fa-bias.h"
+#if __HVX_ARCH__ == 73
+#include "htp-v73-fa.h"  // fork: cached cmask scan across layers sharing mask->data
+#endif
 
 // Must be multiple of 32
 #define FLASH_ATTN_BLOCK_SIZE (32 * 2)
@@ -5528,7 +5531,8 @@ static void fa_kv_range_thread(const htp_thread_t * th, unsigned int n, unsigned
 static const uint8_t * fa_mask_flags_get(struct htp_context * ctx, const fa_kv_range_args_t * a0) {
     const size_t n = (size_t) a0->n_q_blocks * a0->n_kv_blocks;
     for (uint32_t e = 0; e < ctx->fa_mask_n; e++) {
-        if (ctx->fa_mask[e].mask == (uint32_t) (uintptr_t) a0->mask && ctx->fa_mask[e].nb1 == a0->mask_nb1 &&
+        if (ctx->fa_mask[e].G == 0 &&
+            ctx->fa_mask[e].mask == (uint32_t) (uintptr_t) a0->mask && ctx->fa_mask[e].nb1 == a0->mask_nb1 &&
             ctx->fa_mask[e].neq1 == a0->neq1 && ctx->fa_mask[e].nek1 == a0->nek1 &&
             ctx->fa_mask[e].Br == a0->Br && ctx->fa_mask[e].Bc == a0->Bc) {
             return ctx->fa_mask_flags + ctx->fa_mask[e].off;
@@ -5538,9 +5542,7 @@ static const uint8_t * fa_mask_flags_get(struct htp_context * ctx, const fa_kv_r
     uint32_t next = 0;
     if (ctx->fa_mask_n) {
         const uint32_t e = ctx->fa_mask_n - 1;
-        const uint32_t qb = (ctx->fa_mask[e].neq1 + ctx->fa_mask[e].Br - 1) / ctx->fa_mask[e].Br;
-        const uint32_t kb = (ctx->fa_mask[e].nek1 + ctx->fa_mask[e].Bc - 1) / ctx->fa_mask[e].Bc;
-        next = ctx->fa_mask[e].off + (uint32_t) hex_align_up((size_t) qb * kb, 128);
+        next = ctx->fa_mask[e].off + ctx->fa_mask[e].bytes;
     }
     if (!ctx->fa_mask_flags || ctx->fa_mask_n >= HTP_FA_MASK_CACHE || next + n > ctx->fa_mask_flags_size) {
         if (!ctx->fa_mask_flags || n > ctx->fa_mask_flags_size) {
@@ -5554,13 +5556,15 @@ static const uint8_t * fa_mask_flags_get(struct htp_context * ctx, const fa_kv_r
     work_queue_run(ctx->hvx_queue, fa_kv_range_thread, &a, hex_smin(ctx->n_hvx, n));
 
     const uint32_t e = ctx->fa_mask_n++;
-    ctx->fa_mask[e].mask = (uint32_t) (uintptr_t) a0->mask;
-    ctx->fa_mask[e].nb1  = (uint32_t) a0->mask_nb1;
-    ctx->fa_mask[e].neq1 = a0->neq1;
-    ctx->fa_mask[e].nek1 = a0->nek1;
-    ctx->fa_mask[e].Br   = a0->Br;
-    ctx->fa_mask[e].Bc   = a0->Bc;
-    ctx->fa_mask[e].off  = next;
+    ctx->fa_mask[e].mask  = (uint32_t) (uintptr_t) a0->mask;
+    ctx->fa_mask[e].nb1   = (uint32_t) a0->mask_nb1;
+    ctx->fa_mask[e].neq1  = a0->neq1;
+    ctx->fa_mask[e].nek1  = a0->nek1;
+    ctx->fa_mask[e].Br    = a0->Br;
+    ctx->fa_mask[e].Bc    = a0->Bc;
+    ctx->fa_mask[e].off   = next;
+    ctx->fa_mask[e].bytes = (uint32_t) hex_align_up(n, 128);
+    ctx->fa_mask[e].G     = 0;
     return a.flags;
 }
 
@@ -6754,16 +6758,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // the first step and the step after VTCM was given away.
     bool push_step_dma = false;
 
-    // mask flags of the batch for a mask shared by heads and sequences
+    // mask flags of the batch for a mask shared by heads and sequences (computed lazily when needed)
     const uint8_t * blk_flags = NULL;
-    if (mask && factx.mask_broadcast && mask->ne[3] == 1 && factx.n_kv_blocks > 1 && factx.n_kv_blocks <= FA_MAX_KV_BLOCKS) {
-        const fa_kv_range_args_t ra = {
-            .mask = (const uint8_t *) (uintptr_t) mask->data, .mask_nb1 = mask->nb[1],
-            .Br = Br, .Bc = Bc, .neq1 = neq1, .nek1 = nek1,
-            .n_q_blocks = (neq1 + Br - 1) / Br, .n_kv_blocks = factx.n_kv_blocks, .flags = NULL,
-        };
-        blk_flags = fa_mask_flags_get(ctx, &ra);
-    }
+    bool blk_flags_tried = false;
 
     // ======== Main loop ========
     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
@@ -6784,34 +6781,70 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                          n_rows_q > 1u && Bc <= 1024u && n_row_tiles <= FA_MAX_ROW_TILES &&
                                          factx.n_kv_blocks <= FA_MAX_KV_BLOCKS_CMASK);
             if (use_tile_cmask) {
+#if __HVX_ARCH__ == 73
+                // fork: reuse cached cmask across layers sharing mask->data within a batch
+                size_t c_aoff = 0, c_toff = 0;
+                uint32_t c_max_rt = 0;
+                struct htp_v73_fa_cmask_slot * cslot = (mask->ne[3] == 1)
+                    ? htp_v73_fa_cmask_slot_get(ctx, (uint32_t) (uintptr_t) mask->data, (uint32_t) mask->nb[1],
+                                                neq1, nek1, Br, Bc, G, factx.n_kv_blocks, q_start / Br,
+                                                &c_aoff, &c_toff, &c_max_rt)
+                    : NULL;
+                if (cslot && cslot->scanned) {
+                    n_active_blocks = htp_v73_fa_cmask_load(cslot, c_aoff, c_toff, c_max_rt, (uint32_t) n_row_tiles,
+                                                            active_blocks, ddr->tile_mask, &mask_is_binary);
+                } else {
+                    n_active_blocks = fa_scan_active_blocks(
+                        dma_q, octx->ctx->hvx_queue, factx.n_hvx, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
+                        factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
+                        ddr->tile_mask, &mask_is_binary);
+                    if (cslot) {
+                        htp_v73_fa_cmask_save(cslot, c_aoff, c_toff, c_max_rt, (uint32_t) n_row_tiles,
+                                              n_active_blocks, mask_is_binary, active_blocks, ddr->tile_mask);
+                    }
+                }
+#else
                 n_active_blocks = fa_scan_active_blocks(
                     dma_q, octx->ctx->hvx_queue, factx.n_hvx, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
                     factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
                     ddr->tile_mask, &mask_is_binary);
-            } else if (blk_flags) {
-                const uint8_t * f = blk_flags + (size_t) (q_start / Br) * factx.n_kv_blocks;
-                zero_blocks     = ddr->zero_blocks;
-                n_active_blocks = 0;
-                for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
-                    if (f[b] & FA_BLK_VALID) {
-                        zero_blocks[n_active_blocks]     = (factx.bias_mode == HTP_FA_BIAS_NONE) && ((f[b] & FA_BLK_ZERO) != 0);
-                        active_blocks[n_active_blocks++] = (uint16_t) b;
-                    }
-                }
-                if (n_active_blocks == 0) {  // nothing unmasked: run one block, as the scan does
-                    active_blocks[0] = 0;
-                    zero_blocks[0]   = 0;
-                    n_active_blocks  = 1;
-                }
-            } else if (mask && factx.mask_broadcast && factx.n_kv_blocks > 1u) {
-                n_active_blocks = fa_scan_active_blocks(
-                    dma_q, octx->ctx->hvx_queue, factx.n_hvx, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
-                    factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
-                    NULL, NULL);
+#endif
             } else {
-                #pragma clang loop vectorize(disable)
-                for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
-                    active_blocks[b] = (uint16_t) b;
+                if (!blk_flags_tried && mask && factx.mask_broadcast && mask->ne[3] == 1 &&
+                    factx.n_kv_blocks > 1 && factx.n_kv_blocks <= FA_MAX_KV_BLOCKS) {
+                    blk_flags_tried = true;
+                    const fa_kv_range_args_t ra = {
+                        .mask = (const uint8_t *) (uintptr_t) mask->data, .mask_nb1 = mask->nb[1],
+                        .Br = Br, .Bc = Bc, .neq1 = neq1, .nek1 = nek1,
+                        .n_q_blocks = (neq1 + Br - 1) / Br, .n_kv_blocks = factx.n_kv_blocks, .flags = NULL,
+                    };
+                    blk_flags = fa_mask_flags_get(ctx, &ra);
+                }
+                if (blk_flags) {
+                    const uint8_t * f = blk_flags + (size_t) (q_start / Br) * factx.n_kv_blocks;
+                    zero_blocks     = ddr->zero_blocks;
+                    n_active_blocks = 0;
+                    for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
+                        if (f[b] & FA_BLK_VALID) {
+                            zero_blocks[n_active_blocks]     = (factx.bias_mode == HTP_FA_BIAS_NONE) && ((f[b] & FA_BLK_ZERO) != 0);
+                            active_blocks[n_active_blocks++] = (uint16_t) b;
+                        }
+                    }
+                    if (n_active_blocks == 0) {  // nothing unmasked: run one block, as the scan does
+                        active_blocks[0] = 0;
+                        zero_blocks[0]   = 0;
+                        n_active_blocks  = 1;
+                    }
+                } else if (mask && factx.mask_broadcast && factx.n_kv_blocks > 1u) {
+                    n_active_blocks = fa_scan_active_blocks(
+                        dma_q, octx->ctx->hvx_queue, factx.n_hvx, mask, q_start, n_rows_q, G, (uint32_t) n_row_tiles, 0, im3, nek1, Bc,
+                        factx.n_kv_blocks, factx.vtcm_k_tiles[0], factx.group_b_bytes, active_blocks,
+                        NULL, NULL);
+                } else {
+                    #pragma clang loop vectorize(disable)
+                    for (uint32_t b = 0; b < factx.n_kv_blocks; ++b) {
+                        active_blocks[b] = (uint16_t) b;
+                    }
                 }
             }
             const uint32_t b0       = (n_active_blocks > 0) ? active_blocks[0] : 0;

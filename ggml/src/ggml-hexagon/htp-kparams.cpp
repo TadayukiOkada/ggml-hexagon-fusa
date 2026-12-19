@@ -496,7 +496,10 @@ static bool htp_kparams_solve_flash_attn(
         lp.bias_es        = bias_f32 ? 4 : 2;
 
         size_t Bc_fixed = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
-        int ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
+        int ret = (Bc_fixed == 0) ? htp_v73_fa_prefill_find_chunk_size(opt_arch, &lp, neq1, nek1, vtcm_size, fa_team_size) : -1;
+        if (ret != 0) {
+            ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
+        }
         if (ret != 0 && Bc_fixed) {
             ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, 0);
         }

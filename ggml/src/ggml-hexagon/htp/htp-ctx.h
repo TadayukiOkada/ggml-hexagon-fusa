@@ -148,7 +148,8 @@ struct htp_context {
     size_t                 fa_mask_flags_size;
     uint32_t               fa_mask_n;
     struct {
-        uint32_t mask, nb1, neq1, nek1, Br, Bc, off;
+        uint32_t mask, nb1, neq1, nek1, Br, Bc, off, bytes;
+        uint16_t G;
     } fa_mask[HTP_FA_MASK_CACHE];
 
     struct htp_mdev_group  mdev;
