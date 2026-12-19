@@ -904,23 +904,7 @@ static bool htp_kparams_solve_hmx_mm(
     const int      n_hvx             = (int) htp_session_n_hvx(sess);
     const uint32_t mdev_count        = htp_session_mdev_count(sess);
 
-    int m_for_solver        = ne11;
-    int m_for_solver_padded = ne11_padded;
-    if (!is_matmul_id && mdev_count > 1 && ((uint32_t) ne11 >= mdev_count)) {
-        const uint32_t m_dev0 = ((uint32_t) ne11 + mdev_count - 1) / mdev_count;
-        const uint32_t m_last = (uint32_t) ne11 > (mdev_count - 1) * m_dev0 ? (uint32_t) ne11 - (mdev_count - 1) * m_dev0 : 0;
-        m_for_solver          = (int) std::max(m_dev0, m_last);
-        m_for_solver_padded   = hex_round_up(std::max(m_for_solver, 32), 32);
-    }
-    const bool pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
-    const bool is_batched_val = is_matmul_id ? false : is_batched;
-    const int  group_size     = (ne02 > 0 ? ne12 / ne02 : 1);
-
-    size_t m_chunk = 0;
-    size_t n_chunk = 0;
-    size_t vtcm_size = 0;
-    bool use_grouped = false;
-    int act_hvx_selected = 0;
+    const int group_size = (ne02 > 0 ? ne12 / ne02 : 1);
 
     const uint8_t  f16_kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_F16_BATCHED : HTP_MM_KERNEL_HMX_F16_2D;
     uint8_t        kernel_type     = f16_kernel_type;
@@ -952,56 +936,62 @@ static bool htp_kparams_solve_hmx_mm(
 
     const uint32_t norm_vtcm = (norm_len < (uint32_t) act->ne[0]) ? norm_len : (uint32_t) ne00_padded;
     const size_t   norm_size = has_norm ? htp_mm_fused_norm_vtcm_bytes(norm_vtcm) : 0;
-    size_t bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
-    const size_t res_out_elem_size = dst ? ggml_type_size(dst->type) : sizeof(float);
-    if (!is_glu && !has_norm && is_batched_val && wtype == GGML_TYPE_F16 && !is_tiled && group_size > 1 && !bias_batched) {
-        if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, m_for_solver, group_size, n_hvx, pipeline, bias_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            use_grouped = true;
+    size_t         bias_size = bias ? hex_round_up(ggml_nbytes(bias), 128) : 0;
+    const size_t   res_out_elem_size = dst ? ggml_type_size(dst->type) : sizeof(float);
+
+    int m_id_rows = 0;
+    if (dst && is_matmul_id) {
+        const int    n_experts         = ne02 > 0 ? ne02 : 1;
+        const size_t total_expert_rows = (size_t) dst->ne[1] * dst->ne[2];
+        int          m_per_expert      = (int) ((total_expert_rows + n_experts - 1) / n_experts);
+        if (mdev_count > 1) {
+            m_per_expert = (m_per_expert + (int) mdev_count - 1) / (int) mdev_count;
         }
+        m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
     }
 
-    if (!use_grouped) {
-        // HMX 2D DMA-writes output slices per (mc, nc) chunk and streams 2D residual slices when pipelined.
-        const size_t res_in_elem_size  = (pipeline && !is_matmul_id && bias_is_2d) ? ggml_type_size(bias->type) : 0;
-        if (res_in_elem_size > 0) {
-            bias_size = 0;
-        }
+    struct htp_v73_mm_hmx_solve_in solve_in = {};
+    solve_in.arch               = opt_arch;
+    solve_in.is_matmul_id       = is_matmul_id;
+    solve_in.is_glu             = is_glu;
+    solve_in.is_batched         = is_batched;
+    solve_in.is_tiled           = is_tiled;
+    solve_in.has_norm           = has_norm;
+    solve_in.bias_is_2d         = bias_is_2d;
+    solve_in.bias_batched       = bias_batched;
+    solve_in.allow_f16_fallback = !(needs_scale && !has_fused_scale);
+    solve_in.init_kernel_type   = kernel_type;
+    solve_in.f16_kernel_type    = f16_kernel_type;
+    solve_in.wtype              = wtype;
+    solve_in.ne00_padded        = ne00_padded;
+    solve_in.ne01_padded        = ne01_padded;
+    solve_in.ne11               = ne11;
+    solve_in.ne11_padded        = ne11_padded;
+    solve_in.group_size         = group_size;
+    solve_in.mdev_count         = mdev_count;
+    solve_in.n_hvx              = n_hvx;
+    solve_in.m_id_rows          = m_id_rows;
+    solve_in.aligned_tile_size  = aligned_tile_size;
+    solve_in.bias_size          = bias_size;
+    solve_in.bias_elem_size     = bias ? ggml_type_size(bias->type) : 0;
+    solve_in.scale_size         = scale_size;
+    solve_in.norm_size          = norm_size;
+    solve_in.res_out_elem_size  = res_out_elem_size;
+    solve_in.vtcm_budget        = vtcm_budget;
 
-        int m_id_rows = 0;
-        if (dst && is_matmul_id) {
-            const int n_experts = ne02 > 0 ? ne02 : 1;
-            const size_t total_expert_rows = (size_t) dst->ne[1] * dst->ne[2];
-            int m_per_expert = (int) ((total_expert_rows + n_experts - 1) / n_experts);
-            if (mdev_count > 1) {
-                m_per_expert = (m_per_expert + (int) mdev_count - 1) / (int) mdev_count;
-            }
-            m_id_rows = hex_round_up(std::max(m_per_expert, 32), 32);
-        }
-        const uint32_t cost_m = is_matmul_id ? (uint32_t) m_id_rows : (uint32_t) m_for_solver;
-        // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
-        const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
-        if (is_glu) {
-            if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
-                    kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
-                    if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
-                kernel_type = f16_kernel_type;
-                if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
+    struct htp_v73_mm_hmx_solve_out solve_out = {};
+    if (!htp_v73_mm_hmx_solve(&solve_in, &solve_out)) {
+        return false;
     }
+
+    kernel_type          = solve_out.kernel_type;
+    const bool pipeline  = solve_out.pipeline;
+    const bool use_grouped = solve_out.use_grouped;
+    const size_t m_chunk = solve_out.m_chunk;
+    const size_t n_chunk = solve_out.n_chunk;
+    const int act_hvx_selected = solve_out.act_hvx_selected;
+    const size_t vtcm_size = solve_out.vtcm_size;
+    bias_size            = solve_out.vtcm_bias_size;
 
     const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_w8a8(kernel_type)
                                 ? (((uint32_t) ne00_padded + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP)
