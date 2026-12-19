@@ -2,6 +2,7 @@
 
 #include "htp-kparams.h"
 #include "htp-budget.h"
+#include "htp-v73-policy.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
 
@@ -494,13 +495,7 @@ static bool htp_kparams_solve_flash_attn(
         lp.n_bins         = n_bins;
         lp.bias_es        = bias_f32 ? 4 : 2;
 
-        size_t Bc_fixed = 0;
-        if (neq1 <= HTP_FA_FEW_ROWS) {
-            struct hmx_fa_layout_params lp_cap = lp;
-            if (hmx_fa_find_chunk_size(&lp_cap, HTP_FA_FEW_ROWS, kv_cap, vtcm_size, fa_team_size, 0) == 0) {
-                Bc_fixed = lp_cap.Bc;
-            }
-        }
+        size_t Bc_fixed = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
         int ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
         if (ret != 0 && Bc_fixed) {
             ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, 0);
@@ -508,13 +503,7 @@ static bool htp_kparams_solve_flash_attn(
         if (ret != 0 && use_w8a8) {
             // W8A8 requires more VTCM for wide/long KV (e.g. DK=256, kv>=16384); retry HMX FP16 before HVX.
             lp.kernel_type = HTP_FA_KERNEL_HMX_F16;
-            Bc_fixed       = 0;
-            if (neq1 <= HTP_FA_FEW_ROWS) {
-                struct hmx_fa_layout_params lp_cap = lp;
-                if (hmx_fa_find_chunk_size(&lp_cap, HTP_FA_FEW_ROWS, kv_cap, vtcm_size, fa_team_size, 0) == 0) {
-                    Bc_fixed = lp_cap.Bc;
-                }
-            }
+            Bc_fixed       = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
             ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
             if (ret != 0 && Bc_fixed) {
                 ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, 0);

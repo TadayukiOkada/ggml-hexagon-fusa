@@ -4,6 +4,7 @@ set(HEXAGON_HOST_SOURCES
     ggml-hexagon.cpp
     htp-budget.cpp
     htp-budget.h
+    htp-v73-policy.h
     htp-common.h
     htp-kparams.cpp
     htp-kparams.h
