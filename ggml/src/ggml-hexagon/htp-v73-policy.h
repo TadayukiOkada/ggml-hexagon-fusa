@@ -1,6 +1,7 @@
 #pragma once
 
 #include "htp/flash-attn-ops.h"
+#include "htp/matmul-ops.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -9,10 +10,11 @@
 // fork: v73 decode/verify flash-attention Bc policy.
 // Keep Bc constant across neq1 <= HTP_FA_FEW_ROWS (for decode and speculative verify
 // rounding consistency across KV cache growth), while on v73 capping Bc at 256 (up to
-// 256 * FA_MAX_KV_BLOCKS, rising above 256 for larger contexts) so that padded KV lengths
-// >= 768 (actual > 512) form >= FA_MIN_KV_BLOCKS (3) blocks, keeping multi-HVX prep,
-// HMX pipelining (when n_hvx >= 2 and mask is broadcast-compatible), and the pipelined
-// k_rows path (subject to its own kernel constraints in flash-attn-ops.c) active.
+// 256 * FA_MAX_KV_BLOCKS, rising above 256 for larger contexts) so that when Bc <= 256,
+// padded KV lengths >= 768 (actual > 512) form >= FA_MIN_KV_BLOCKS (3) blocks (for larger
+// kv_cap where Bc > 256, e.g. Bc = 512 at kv_cap = 524288, 768 rows form fewer than 3 blocks),
+// keeping multi-HVX prep, HMX pipelining (when n_hvx >= 2 and mask is broadcast-compatible),
+// and the pipelined k_rows path (subject to its own kernel constraints in flash-attn-ops.c) active.
 // Note: fa_mh_run (neq1 <= FA_MH_MAX_ROWS = 4) independently chooses its own Bc; non-v73
 // generations preserve the uncapped kv_cap solve.
 static constexpr uint32_t HTP_V73_FA_DECODE_BC_CAP = 256;
@@ -57,4 +59,139 @@ static inline size_t htp_v73_fa_decode_bc_fixed(
         }
     }
     return bc;
+}
+
+// fork: v73 HMX 2D matmul small-M pipeline policy.
+// Returns true when v73 overrides upstream's m > 32 gate to enable HMX 2D pipelining
+// for 5 <= m <= 32 (HTP_MM_HMX_MIN_NROWS < m <= 32). Non-v73 generations return false.
+static inline bool htp_v73_mm_hmx_small_m_pipeline(int arch, uint32_t m) {
+    return arch == 73 && m > HTP_MM_HMX_MIN_NROWS && !htp_mm_hmx_pipeline(m);
+}
+
+struct htp_v73_mm_hmx_solve_in {
+    int      arch;
+    bool     is_matmul_id;
+    bool     is_glu;
+    bool     is_batched;
+    bool     is_tiled;
+    bool     has_norm;
+    bool     bias_is_2d;
+    bool     bias_batched;
+    bool     allow_f16_fallback;
+    uint8_t  init_kernel_type;
+    uint8_t  f16_kernel_type;
+    int      wtype;
+    int      ne00_padded;
+    int      ne01_padded;
+    int      ne11;
+    int      ne11_padded;
+    int      group_size;
+    uint32_t mdev_count;
+    int      n_hvx;
+    int      m_id_rows;
+    int      aligned_tile_size;
+    size_t   bias_size;
+    size_t   bias_elem_size;
+    size_t   scale_size;
+    size_t   norm_size;
+    size_t   res_out_elem_size;
+    size_t   vtcm_budget;
+};
+
+struct htp_v73_mm_hmx_solve_out {
+    uint8_t kernel_type;
+    bool    pipeline;
+    bool    use_grouped;
+    size_t  m_chunk;
+    size_t  n_chunk;
+    int     act_hvx_selected;
+    size_t  vtcm_size;
+    size_t  vtcm_bias_size;
+};
+
+// fork: shared production HMX solve selector used by htp-kparams.cpp and host tests.
+// Preserves upstream_pipeline for grouped F16 batched solves, and on v73 small-M
+// (5 <= m_for_solver <= 32) tries pipelined solve before unpipelined within the same
+// kernel family before falling back from W8A8 to FP16.
+static inline bool htp_v73_mm_hmx_solve(
+    const struct htp_v73_mm_hmx_solve_in * in,
+    struct htp_v73_mm_hmx_solve_out * out) {
+    out->kernel_type      = in->init_kernel_type;
+    out->pipeline         = false;
+    out->use_grouped      = false;
+    out->m_chunk          = 0;
+    out->n_chunk          = 0;
+    out->act_hvx_selected = 0;
+    out->vtcm_size        = 0;
+    out->vtcm_bias_size   = in->bias_size;
+
+    int m_for_solver        = in->ne11;
+    int m_for_solver_padded = in->ne11_padded;
+    if (!in->is_matmul_id && in->mdev_count > 1 && (uint32_t) in->ne11 >= in->mdev_count) {
+        const uint32_t m_dev0 = ((uint32_t) in->ne11 + in->mdev_count - 1) / in->mdev_count;
+        const uint32_t m_last = (uint32_t) in->ne11 > (in->mdev_count - 1) * m_dev0
+                                ? (uint32_t) in->ne11 - (in->mdev_count - 1) * m_dev0 : 0;
+        m_for_solver          = (int) (std::max)(m_dev0, m_last);
+        m_for_solver_padded   = hex_round_up((std::max)(m_for_solver, 32), 32);
+    }
+
+    const bool upstream_pipeline = in->is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
+    const bool v73_small_m_pipe  = !in->is_matmul_id && htp_v73_mm_hmx_small_m_pipeline(in->arch, (uint32_t) m_for_solver);
+    const bool is_batched_val    = in->is_matmul_id ? false : in->is_batched;
+
+    if (!in->is_glu && !in->has_norm && is_batched_val && in->wtype == HTP_TYPE_F16 &&
+        !in->is_tiled && in->group_size > 1 && !in->bias_batched) {
+        if (htp_mm_hmx_solve_batched_params(
+                in->wtype, in->ne00_padded, in->ne01_padded, m_for_solver, in->group_size,
+                in->n_hvx, upstream_pipeline, in->bias_size, in->res_out_elem_size,
+                in->vtcm_budget, &out->m_chunk, &out->n_chunk, &out->act_hvx_selected,
+                &out->vtcm_size)) {
+            out->use_grouped    = true;
+            out->pipeline       = upstream_pipeline;
+            out->kernel_type    = in->init_kernel_type;
+            out->vtcm_bias_size = in->bias_size;
+            return true;
+        }
+    }
+
+    const uint32_t cost_m = in->is_matmul_id ? (uint32_t) in->m_id_rows : (uint32_t) m_for_solver;
+    auto solve_2d = [&](uint8_t ktype, bool try_pipe) -> bool {
+        const size_t eff_res_in    = (try_pipe && !in->is_matmul_id && in->bias_is_2d) ? in->bias_elem_size : 0;
+        const size_t eff_bias_size = (eff_res_in > 0) ? 0 : in->bias_size;
+        // Non-grouped HMX_F16_BATCHED dispatches to hmx_f16_mm_2d (full 2D layout, not grouped-batched layout).
+        const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(ktype) ? ktype : HTP_MM_KERNEL_HMX_F16_2D;
+        const bool ok = in->is_glu
+            ? htp_mm_hmx_solve_2d_params_glu(
+                solve_ktype, in->wtype, in->ne00_padded, in->ne01_padded,
+                m_for_solver_padded, cost_m, in->n_hvx, try_pipe, in->aligned_tile_size,
+                in->res_out_elem_size, in->scale_size, in->norm_size, in->vtcm_budget,
+                &out->m_chunk, &out->n_chunk, &out->act_hvx_selected, &out->vtcm_size)
+            : htp_mm_hmx_solve_2d_params_ex_scaled(
+                solve_ktype, in->wtype, in->ne00_padded, in->m_id_rows, in->ne01_padded,
+                m_for_solver_padded, cost_m, in->n_hvx, try_pipe, in->is_matmul_id,
+                in->aligned_tile_size, eff_bias_size, in->scale_size, in->norm_size,
+                eff_res_in, in->res_out_elem_size, in->vtcm_budget,
+                &out->m_chunk, &out->n_chunk, &out->act_hvx_selected, &out->vtcm_size);
+        if (ok) {
+            out->kernel_type    = ktype;
+            out->pipeline       = try_pipe;
+            out->vtcm_bias_size = eff_bias_size;
+        }
+        return ok;
+    };
+
+    uint8_t    kernel_type = in->init_kernel_type;
+    const bool want_pipe   = upstream_pipeline || v73_small_m_pipe;
+    bool       solved      = solve_2d(kernel_type, want_pipe);
+    if (!solved && v73_small_m_pipe) {
+        solved = solve_2d(kernel_type, false);
+    }
+    if (!solved && htp_mm_kernel_is_hmx_w8a8(kernel_type) && in->allow_f16_fallback) {
+        kernel_type = in->is_glu ? HTP_MM_KERNEL_HMX_F16_2D : in->f16_kernel_type;
+        solved      = solve_2d(kernel_type, want_pipe);
+        if (!solved && v73_small_m_pipe) {
+            solved = solve_2d(kernel_type, false);
+        }
+    }
+    return solved;
 }
