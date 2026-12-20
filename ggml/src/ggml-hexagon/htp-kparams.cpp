@@ -437,7 +437,6 @@ static bool htp_kparams_solve_flash_attn(
     kparams->max_bias      = max_bias;
     kparams->logit_softcap = logit_softcap;
     kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
-    kparams->flags2        = 0;
     kparams->G             = G;
     kparams->n_bins        = n_bins;
     if (has_bias) {

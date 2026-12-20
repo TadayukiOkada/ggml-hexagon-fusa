@@ -11,7 +11,8 @@
 // fork: fast single-pass HTP v73 FP16 GEGLU store using a 4-segment cubic polynomial
 // for the identity gelu_tanh(g) = max(g, 0) - |g| * sigmoid(-2*sqrt(2/pi)*|g|*(1 + 0.044715*g^2)).
 // Fits -g(a) * 8192 in Q13 over [0, 4.0] with exact endpoints (p(0) == -4096, p(4.0) == 0,
-// p <= 0 everywhere) and max error <= 4.25e-4 across [0, 4.0].
+// p <= 0 everywhere) and max sigmoid-term error <= 4.25e-4 across [0, 4.0] (GELU error
+// |g|*delta_s <= 1.7e-3 near |g|=4, below FP16 ulp 3.9e-3; NaN gate clamps to 0).
 static inline HVX_Vector hvx_vec_gelu_qf16_v73(HVX_Vector g) {
     const HVX_Vector v_abs_mask  = Q6_Vh_vsplat_R(0x7FFF);
     const HVX_Vector v_amax      = Q6_Vh_vsplat_R(0x4400);  // 4.0f

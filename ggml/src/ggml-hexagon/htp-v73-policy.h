@@ -95,9 +95,15 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
         Br_max = br_cmask_max;
     }
 
+    const size_t cmask_row_stride  = hex_round_up(kv_len * 2u, 128);
+    const bool   g_pow2_tile       = (gqa_factor <= T && (gqa_factor & (gqa_factor - 1u)) == 0u);
+    const size_t rows_per_rtile    = g_pow2_tile ? (T / gqa_factor) : 1u;
+    const size_t cmask_scratch_min = rows_per_rtile * cmask_row_stride;
+    const bool   cmask_possible    = (cmask_scratch_min < vtcm_budget);
+
     const size_t min_bc       = hex_round_up((kv_len + FA_MAX_KV_BLOCKS - 1) / FA_MAX_KV_BLOCKS, bc_unit);
     const size_t min_bc_cmask = hex_round_up((kv_len + FA_MAX_KV_BLOCKS_CMASK - 1) / FA_MAX_KV_BLOCKS_CMASK, bc_unit);
-    const size_t bc_cap       = (std::max)((size_t) 512, (min_bc_cmask <= 1024) ? min_bc_cmask : min_bc);
+    const size_t bc_cap       = (std::max)((size_t) 512, (cmask_possible && min_bc_cmask <= 1024) ? min_bc_cmask : min_bc);
     size_t Bc_limit = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                      (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
     if (Bc_limit > bc_cap) {
@@ -107,9 +113,10 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
         Bc_limit = bc_unit;
     }
 
-    uint64_t best_cost = UINT64_MAX;
-    size_t   best_Br   = 0;
-    size_t   best_Bc   = 0;
+    uint64_t best_cost       = UINT64_MAX;
+    size_t   best_Br         = 0;
+    size_t   best_Bc         = 0;
+    bool     best_cmask_fits = false;
 
     struct hmx_fa_layout_params cand = *lp;
     cand.pipeline = can_pipeline;
@@ -131,7 +138,11 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
             if (kv_blocks > FA_MAX_KV_BLOCKS) {
                 break;
             }
-            if (hmx_fa_compute_vtcm_usage(&cand) <= vtcm_budget) {
+            struct hmx_fa_vtcm_layout L;
+            hmx_fa_vtcm_layout_build(&L, &cand);
+            if (L.total_bytes <= vtcm_budget) {
+                const bool cmask_fits = (kv_blocks <= FA_MAX_KV_BLOCKS_CMASK && Bc <= 1024 &&
+                                         cmask_scratch_min <= L.group_b_bytes);
                 size_t kv_iters = 0;
                 size_t kv_rows  = 0;
                 size_t rt_blks  = 0;
@@ -149,15 +160,16 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
                 const uint64_t rows_nsp  = (kv_rows  + qs - 1) / qs;
                 const uint64_t rt_nsp    = (rt_blks  + qs - 1) / qs;
                 const uint64_t sfm_spill = (g4_l1 && Bc > 256) ? (rt_nsp * (uint64_t) Bc) / 2ull : 0ull;
-                const uint64_t no_cmask  = (kv_blocks > FA_MAX_KV_BLOCKS_CMASK || Bc > 1024) ? (rt_nsp * (uint64_t) lp->DV) : 0ull;
+                const uint64_t no_cmask  = !cmask_fits ? (rt_nsp * (uint64_t) lp->DV) : 0ull;
                 const uint64_t cost      = qb_nsp * 15000ull + iter_nsp * 6000ull +
                                            (rows_nsp * (uint64_t) (lp->DK + lp->DV) * 18ull) / 100ull +
                                            (rt_nsp * (uint64_t) lp->DV) / 4ull +
                                            sfm_spill + no_cmask;
                 if (cost < best_cost || (cost == best_cost && Bc > best_Bc)) {
-                    best_cost = cost;
-                    best_Br   = Br;
-                    best_Bc   = Bc;
+                    best_cost       = cost;
+                    best_Br         = Br;
+                    best_Bc         = Bc;
+                    best_cmask_fits = cmask_fits;
                 }
             }
             if (Bc == bc_unit) {
@@ -167,6 +179,9 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     }
 
     if (best_Br == 0 || best_Bc == 0) {
+        return -1;
+    }
+    if (!best_cmask_fits && best_Bc <= 1024 && ((kv_len + best_Bc - 1) / best_Bc) <= FA_MAX_KV_BLOCKS_CMASK) {
         return -1;
     }
     lp->Br = best_Br;

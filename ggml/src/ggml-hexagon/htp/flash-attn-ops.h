@@ -137,8 +137,12 @@ struct htp_fa_kernel_params {
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params is too large for kernel_params blob");
+static_assert(sizeof(struct htp_fa_kernel_params) == 120, "htp_fa_kernel_params size changed");
+static_assert(offsetof(struct htp_fa_kernel_params, flags2) == 3, "htp_fa_kernel_params flags2 offset changed");
 #else
 _Static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params is too large for kernel_params blob");
+_Static_assert(sizeof(struct htp_fa_kernel_params) == 120, "htp_fa_kernel_params size changed");
+_Static_assert(offsetof(struct htp_fa_kernel_params, flags2) == 3, "htp_fa_kernel_params flags2 offset changed");
 #endif
 
 // VTCM region layout for the HMX flash-attention kernel.

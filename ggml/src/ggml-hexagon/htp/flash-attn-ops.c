@@ -6759,10 +6759,6 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // the first step and the step after VTCM was given away.
     bool push_step_dma = false;
 
-    // mask flags of the batch for a mask shared by heads and sequences (computed lazily when needed)
-    const uint8_t * blk_flags = NULL;
-    bool blk_flags_tried = false;
-
     // ======== Main loop ========
     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
         const uint32_t im3 = mask ? fastmodulo(ib3, mask->ne[3], &factx.src3_div3) : 0;
@@ -6811,9 +6807,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                     ddr->tile_mask, &mask_is_binary);
 #endif
             } else {
-                if (!blk_flags_tried && mask && factx.mask_broadcast && mask->ne[3] == 1 &&
+                // Re-lookup per Q block: cmask/flags cache wraparound can evict offset 0 mid-op.
+                const uint8_t * blk_flags = NULL;
+                if (mask && factx.mask_broadcast && mask->ne[3] == 1 &&
                     factx.n_kv_blocks > 1 && factx.n_kv_blocks <= FA_MAX_KV_BLOCKS) {
-                    blk_flags_tried = true;
                     const fa_kv_range_args_t ra = {
                         .mask = (const uint8_t *) (uintptr_t) mask->data, .mask_nb1 = mask->nb[1],
                         .Br = Br, .Bc = Bc, .neq1 = neq1, .nek1 = nek1,
@@ -6988,6 +6985,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // ---- 3. Start HMX O update / PV for step - 1 (reads P[1 - buf_idx], V[1 - buf_idx]) ----
                         // MUST be pushed before the next block's QK-dot: hmx_queue_pop() retires the
                         // oldest descriptor, so push order alone decides which pop waits for which job.
+                        // Under alias_sp, this FIFO ordering also ensures ou(prev) finishes before qk(next) writes S=P.
                         if (step > 0) {
                             const uint32_t prev_blk = active_blocks[step - 1];
                             const size_t   prev_buf = 1 - buf_idx;
