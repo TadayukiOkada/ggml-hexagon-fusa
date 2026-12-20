@@ -60,6 +60,10 @@ enum htp_fa_flags {
     HTP_FA_FLAG_NO_MH         = (1u << 7), // HMX: keep the per-head step loop for one Q block
 };
 
+enum htp_fa_flags2 {
+    HTP_FA_FLAG2_ALIAS_SP = (1u << 0), // fork: alias P=S tiles for v73 FP16 prefill FA
+};
+
 // Indexed-bias table dtype as seen by the kernels
 enum htp_fa_bias_mode {
     HTP_FA_BIAS_NONE = 0,
@@ -89,6 +93,7 @@ struct htp_fa_kernel_params {
     uint8_t  kernel_type;        // enum htp_fa_kernel_type
     uint8_t  flags;              // bitmask of enum htp_fa_flags
     uint8_t  n_hvx;              // Number of threads to run
+    uint8_t  flags2;             // bitmask of enum htp_fa_flags2 (occupies prior padding byte)
 
     // Common parameters
     uint16_t Br;
@@ -132,8 +137,12 @@ struct htp_fa_kernel_params {
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params is too large for kernel_params blob");
+static_assert(sizeof(struct htp_fa_kernel_params) == 120, "htp_fa_kernel_params size changed");
+static_assert(offsetof(struct htp_fa_kernel_params, flags2) == 3, "htp_fa_kernel_params flags2 offset changed");
 #else
 _Static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params is too large for kernel_params blob");
+_Static_assert(sizeof(struct htp_fa_kernel_params) == 120, "htp_fa_kernel_params size changed");
+_Static_assert(offsetof(struct htp_fa_kernel_params, flags2) == 3, "htp_fa_kernel_params flags2 offset changed");
 #endif
 
 // VTCM region layout for the HMX flash-attention kernel.
@@ -233,6 +242,7 @@ struct hmx_fa_layout_params {
     bool   has_bias;             // indexed bias present (implies a broadcast mask)
     size_t n_bins;
     size_t bias_es;              // table element size, 2 (F16) or 4 (F32)
+    bool   alias_sp;             // fork: alias P=S tiles (FP16 only; keeps O double-buffered)
 };
 
 // Build the VTCM layout.
@@ -240,6 +250,7 @@ struct hmx_fa_layout_params {
 static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                             const struct hmx_fa_layout_params * p) {
     const bool   is_w8a8        = (p->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
+    const bool   alias_sp       = !is_w8a8 && p->alias_sp;
     const size_t gqa_factor     = p->gqa_factor;
     const size_t DK             = p->DK;
     const size_t DV             = p->DV;
@@ -343,8 +354,13 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_tiles[1], v_tile_size, pipeline);
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_tiles[0],    s_tile_size);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_s_tiles[1], s_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_p_tiles[0],    p_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_tiles[1], p_tile_size, pipeline);
+    if (alias_sp) {
+        L->off_p_tiles[0] = L->off_s_tiles[0];
+        L->off_p_tiles[1] = pipeline ? L->off_s_tiles[1] : 0;
+    } else {
+        VTCM_LAYOUT_ALLOC(off_group_b, off_p_tiles[0],    p_tile_size);
+        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_tiles[1], p_tile_size, pipeline);
+    }
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_do_tiles,   do_tile_size, is_w8a8);
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
     VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);

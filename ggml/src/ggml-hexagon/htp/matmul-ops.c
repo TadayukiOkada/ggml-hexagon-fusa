@@ -3,6 +3,9 @@
 #include "matmul-hmx-f16.h"
 #include "matmul-hvx.h"
 #include "hvx-glu.h"
+#if __HVX_ARCH__ == 73
+#include "htp-v73-glu.h"  // fork: fast single-pass v73 FP16 GEGLU store
+#endif
 
 // --- Shared LUTs ---
 
@@ -1009,8 +1012,16 @@ bool resolve_hmx_glu_store_fns(
                 *store_strip_fn = hmx_glu_swiglu_store_strip_f16;
                 return true;
             case HTP_OP_GLU_GEGLU:
+#if __HVX_ARCH__ == 73
+                // fork: single-pass v73 piecewise-cubic GEGLU (htp-v73-glu.h)
+                (void) hmx_glu_geglu_store_tail_f16;
+                (void) hmx_glu_geglu_store_strip_f16;
+                *store_tail_fn  = hmx_glu_geglu_store_tail_f16_v73;
+                *store_strip_fn = hmx_glu_geglu_store_strip_f16_v73;
+#else
                 *store_tail_fn  = hmx_glu_geglu_store_tail_f16;
                 *store_strip_fn = hmx_glu_geglu_store_strip_f16;
+#endif
                 return true;
             case HTP_OP_GLU_GEGLU_QUICK:
                 *store_tail_fn  = hmx_glu_geglu_quick_store_tail_f16;
