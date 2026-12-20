@@ -437,6 +437,7 @@ static bool htp_kparams_solve_flash_attn(
     kparams->max_bias      = max_bias;
     kparams->logit_softcap = logit_softcap;
     kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
+    kparams->flags2        = 0;
     kparams->G             = G;
     kparams->n_bins        = n_bins;
     if (has_bias) {
@@ -494,6 +495,7 @@ static bool htp_kparams_solve_flash_attn(
         lp.has_bias       = has_bias;
         lp.n_bins         = n_bins;
         lp.bias_es        = bias_f32 ? 4 : 2;
+        lp.alias_sp       = htp_v73_fa_alias_sp_eligible(opt_arch, lp.kernel_type, neq1, has_mask, mask_broadcast);
 
         size_t Bc_fixed = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
         int ret = (Bc_fixed == 0) ? htp_v73_fa_prefill_find_chunk_size(opt_arch, &lp, neq1, nek1, vtcm_size, fa_team_size) : -1;
@@ -506,6 +508,7 @@ static bool htp_kparams_solve_flash_attn(
         if (ret != 0 && use_w8a8) {
             // W8A8 requires more VTCM for wide/long KV (e.g. DK=256, kv>=16384); retry HMX FP16 before HVX.
             lp.kernel_type = HTP_FA_KERNEL_HMX_F16;
+            lp.alias_sp    = htp_v73_fa_alias_sp_eligible(opt_arch, lp.kernel_type, neq1, has_mask, mask_broadcast);
             Bc_fixed       = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
             ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
             if (ret != 0 && Bc_fixed) {
@@ -519,6 +522,9 @@ static bool htp_kparams_solve_flash_attn(
             const bool     is_w8a8     = (lp.kernel_type == HTP_FA_KERNEL_HMX_W8A8);
             const uint32_t n_kv_blocks = (nek1 + lp.Bc - 1) / lp.Bc;
             kparams->kernel_type = lp.kernel_type;
+            if (lp.alias_sp) {
+                kparams->flags2 |= HTP_FA_FLAG2_ALIAS_SP;
+            }
             if (opt_fa_q8_prep) {
                 kparams->flags |= HTP_FA_FLAG_FUSED_Q8_PREP;
             }

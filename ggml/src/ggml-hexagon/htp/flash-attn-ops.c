@@ -6650,6 +6650,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         .has_bias       = factx.bias_mode != HTP_FA_BIAS_NONE,
         .n_bins         = kparams->n_bins,
         .bias_es        = htp_fa_bias_elem_size(factx.bias_mode),
+        .alias_sp       = !factx.is_w8a8 && ((kparams->flags2 & HTP_FA_FLAG2_ALIAS_SP) != 0),
     };
     struct hmx_fa_vtcm_layout L;
     hmx_fa_vtcm_layout_build(&L, &lp);

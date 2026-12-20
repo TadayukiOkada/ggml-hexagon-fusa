@@ -61,10 +61,14 @@ static inline size_t htp_v73_fa_decode_bc_fixed(
     return bc;
 }
 
+// fork: v73 FP16 HMX prefill S=P tile aliasing eligibility (keeps O double-buffered).
+static inline bool htp_v73_fa_alias_sp_eligible(int arch, int kernel_type, uint32_t neq1, bool has_mask, bool mask_broadcast) {
+    return arch == 73 && kernel_type == HTP_FA_KERNEL_HMX_F16 && neq1 > HTP_FA_FEW_ROWS && has_mask && mask_broadcast;
+}
+
 // fork: v73 prefill flash-attention (Br, Bc) policy.
-// Balances Q-blocks to avoid shrinking Br to 32 / blowing Bc past 1024 (which disables tile_cmask
-// and multiplies K/V DDR+interleave traffic on long contexts and SWA). Returns -1 on non-v73 or
-// ineligible shapes so callers fall through to upstream hmx_fa_find_chunk_size unchanged.
+// Balances Q-blocks and evaluates all feasible Bc values per Br with an active row-tile/block
+// cost model (including the g4 L1 softmax threshold at Bc=256 and tile_cmask eligibility).
 static inline int htp_v73_fa_prefill_find_chunk_size(
     int arch,
     struct hmx_fa_layout_params * lp,
@@ -83,6 +87,7 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     const size_t br_unit      = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
+    const bool   g4_l1        = ((gqa_factor & 3u) == 0u);
 
     const size_t br_cmask_max = hex_align_down((FA_MAX_ROW_TILES * T) / gqa_factor, br_unit);
     size_t Br_max = qo_len >= br_unit ? hex_round_up(qo_len, br_unit) : br_unit;
@@ -90,8 +95,9 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
         Br_max = br_cmask_max;
     }
 
-    const size_t min_bc = hex_round_up((kv_len + FA_MAX_KV_BLOCKS - 1) / FA_MAX_KV_BLOCKS, bc_unit);
-    const size_t bc_cap = (std::max)((size_t) 512, min_bc);
+    const size_t min_bc       = hex_round_up((kv_len + FA_MAX_KV_BLOCKS - 1) / FA_MAX_KV_BLOCKS, bc_unit);
+    const size_t min_bc_cmask = hex_round_up((kv_len + FA_MAX_KV_BLOCKS_CMASK - 1) / FA_MAX_KV_BLOCKS_CMASK, bc_unit);
+    const size_t bc_cap       = (std::max)((size_t) 512, (min_bc_cmask <= 1024) ? min_bc_cmask : min_bc);
     size_t Bc_limit = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
                                      (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
     if (Bc_limit > bc_cap) {
@@ -118,6 +124,7 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
         }
         prev_Br = Br;
         cand.Br = Br;
+        const size_t q_blocks = (qo_len + Br - 1) / Br;
         for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
             cand.Bc = Bc;
             const size_t kv_blocks = (kv_len + Bc - 1) / Bc;
@@ -125,30 +132,33 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
                 break;
             }
             if (hmx_fa_compute_vtcm_usage(&cand) <= vtcm_budget) {
-                const size_t q_blocks = (qo_len + Br - 1) / Br;
-                size_t kv_iters = q_blocks * kv_blocks;
-                size_t kv_rows  = kv_iters * Bc;
-                if (kv_len >= qo_len) {
-                    kv_iters = 0;
-                    kv_rows  = 0;
-                    for (size_t b = 0; b < q_blocks; ++b) {
-                        const size_t last = kv_len - qo_len + (std::min)(qo_len, (b + 1) * Br);
-                        const size_t need = (std::min)(kv_blocks, (last + Bc - 1) / Bc);
-                        kv_iters += need;
-                        kv_rows  += need * Bc;
-                    }
+                size_t kv_iters = 0;
+                size_t kv_rows  = 0;
+                size_t rt_blks  = 0;
+                for (size_t b = 0; b < q_blocks; ++b) {
+                    const size_t q_rows = (std::min)(Br, qo_len - b * Br);
+                    const size_t n_rt   = hex_align_up(q_rows * gqa_factor, T) / T;
+                    const size_t last   = (kv_len >= qo_len) ? (kv_len - qo_len + b * Br + q_rows) : kv_len;
+                    const size_t need   = (std::min)(kv_blocks, (last + Bc - 1) / Bc);
+                    kv_iters += need;
+                    kv_rows  += need * Bc;
+                    rt_blks  += need * n_rt;
                 }
-                const uint64_t qb_nsp   = (q_blocks + qs - 1) / qs;
-                const uint64_t iter_nsp = (kv_iters + qs - 1) / qs;
-                const uint64_t rows_nsp = (kv_rows  + qs - 1) / qs;
-                const uint64_t cost     = qb_nsp * 15000ull + iter_nsp * 6000ull +
-                                          (rows_nsp * (uint64_t) (lp->DK + lp->DV) * 18ull) / 100ull;
+                const uint64_t qb_nsp    = (q_blocks + qs - 1) / qs;
+                const uint64_t iter_nsp  = (kv_iters + qs - 1) / qs;
+                const uint64_t rows_nsp  = (kv_rows  + qs - 1) / qs;
+                const uint64_t rt_nsp    = (rt_blks  + qs - 1) / qs;
+                const uint64_t sfm_spill = (g4_l1 && Bc > 256) ? (rt_nsp * (uint64_t) Bc) / 2ull : 0ull;
+                const uint64_t no_cmask  = (kv_blocks > FA_MAX_KV_BLOCKS_CMASK || Bc > 1024) ? (rt_nsp * (uint64_t) lp->DV) : 0ull;
+                const uint64_t cost      = qb_nsp * 15000ull + iter_nsp * 6000ull +
+                                           (rows_nsp * (uint64_t) (lp->DK + lp->DV) * 18ull) / 100ull +
+                                           (rt_nsp * (uint64_t) lp->DV) / 4ull +
+                                           sfm_spill + no_cmask;
                 if (cost < best_cost || (cost == best_cost && Bc > best_Bc)) {
                     best_cost = cost;
                     best_Br   = Br;
                     best_Bc   = Bc;
                 }
-                break;
             }
             if (Bc == bc_unit) {
                 break;
