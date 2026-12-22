@@ -132,6 +132,9 @@ F32 `SCALE` of up to 512 elements takes an IEEE scalar loop below v79 (`htp-v73-
 slots of the recurrent state then truncates to the slot before. Larger tensors (above 512 elements) and pre-v79
 F32 `ADD`/`SUB`/`MUL` remain on HVX `qf32` for throughput. `SCALE_I32` in `test-backend-ops-hex` and
 `tests/htp/run-scale-sim.py --f32` (v73 simulator IEEE edge-case check) check it.
+`htp_v73_lower_block_int_roots` (`htp-v73-lower.h`, one hook in `htp-lower.cpp`) keeps integer-derived F32 tensors
+(`CPY` from `I32`/`I64`, `ARANGE`, and data-packing ops like `CONCAT`/`PAD`) out of F16 lowering so packed token IDs
+above 2048 are not rounded or clamped (`test-hexagon-lower` checks it).
 
 ## v1.2.0 import: what was kept, replaced and added
 
