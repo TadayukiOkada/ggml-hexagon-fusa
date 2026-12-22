@@ -127,6 +127,9 @@ recurrent-state graph. Below v79, `hvx_scale_offset_f16` (`hvx-scale.h`, fork) c
 exponents 25..237 exactly in integer HVX and keeps the scalar loop for the rest; upstream's qf32 path is
 inexact there (and turns inf into NaN). Keep the fork's version unless upstream's becomes exact, and run
 `tests/htp/run-scale-sim.py` (v73 simulator, numpy golden) after any change to it.
+F32 `SCALE` of up to 512 elements takes an IEEE scalar loop below v79 (`htp-v73-scale.h`, fork, one hook in
+`scale_f32`): qf32 lands just below integers, and the cast to I32 that llama.cpp puts after it for the rollback
+slots of the recurrent state then truncates to the slot before. `SCALE_I32` in `test-backend-ops-hex` checks it.
 
 ## v1.2.0 import: what was kept, replaced and added
 

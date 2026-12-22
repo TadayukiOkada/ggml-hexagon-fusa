@@ -18,6 +18,7 @@
 #include "htp-ctx.h"
 #include "htp-ops.h"
 #include "htp-tensor.h"
+#include "htp-v73-scale.h"
 #include "htp-vtcm.h"
 #include "htp-trace.h"
 
@@ -243,10 +244,18 @@ static void scale_f32(const void * restrict src,
     memcpy(&scale, &op_params[0], sizeof(float));
     memcpy(&bias,  &op_params[1], sizeof(float));
 
+    // fork: qf32 is not exact below v79, and small tensors can be indices
+    const struct htp_tensor * src0 = uctx->octx->src[0];
+    const bool exact = htp_v73_scale_f32_use_exact((uint64_t) src0->ne[0] * src0->ne[1] * src0->ne[2] * src0->ne[3]);
+
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
         uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
 
+        if (exact) {
+            htp_v73_scale_f32_exact((float *) dst_local, (const float *) src_local, ne0, scale, bias);
+            continue;
+        }
         hvx_scale_offset_f32_aa((uint8_t *) dst_local, (const uint8_t *) src_local, ne0, scale, bias);
     }
 }
