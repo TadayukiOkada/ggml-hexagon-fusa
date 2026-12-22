@@ -2,10 +2,10 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index b7c180b..00df480 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -3706,6 +3706,33 @@ struct test_cont : public test_case {
- // GGML_OP_SUB
- // GGML_OP_MUL
- // GGML_OP_DIV
+@@ -3904,6 +3904,33 @@ struct test_bin_bcast : public test_case {
+     }
+ };
+ 
 +// F32 SCALE of integers followed by a cast to I32, as llama.cpp computes the rollback slots of the
 +// recurrent state: a result just below an integer is truncated to the one before.
 +struct test_scale_i32 : public test_case {
@@ -33,9 +33,9 @@ index b7c180b..00df480 100644
 +    }
 +};
 +
- // Exercise half division across vector boundaries, scalar/row broadcasts,
- // and halfword-offset views. IEEE exceptional values are tested by the ISA harness.
- struct test_f16_div_precision : public test_case {
+ // GGML_OP_SCALE
+ struct test_scale : public test_case {
+     const ggml_type type;
 @@ -18022,6 +18049,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
