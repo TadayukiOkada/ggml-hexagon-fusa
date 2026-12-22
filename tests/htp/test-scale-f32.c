@@ -9,6 +9,21 @@
 
 #include "htp-v73-scale.h"
 
+// Prevent -O2 from constant-folding fixed test operands into htp_v73_scale_f32_exact;
+// calling through a volatile function pointer forces every case to run on the simulated ISA.
+static __attribute__((noinline)) void run_scale_f32_exact(
+    float * restrict       dst,
+    const float * restrict src,
+    uint32_t               n,
+    float                  scale,
+    float                  bias
+) {
+    htp_v73_scale_f32_exact(dst, src, n, scale, bias);
+}
+
+static void (*volatile scale_fn)(float * restrict, const float * restrict, uint32_t, float, float) =
+    run_scale_f32_exact;
+
 static uint32_t f2u(float x) {
     uint32_t u;
     memcpy(&u, &x, sizeof(u));
@@ -59,7 +74,7 @@ int main(void) {
         guard_buf[i] = 0xa5a50000u | (uint32_t) i;
     }
     float dummy_src = 42.0f;
-    htp_v73_scale_f32_exact((float *) &guard_buf[8], &dummy_src, 0, -1.0f, 15.0f);
+    scale_fn((float *) &guard_buf[8], &dummy_src, 0, -1.0f, 15.0f);
     for (int i = 0; i < 16; ++i) {
         if (guard_buf[i] != (0xa5a50000u | (uint32_t) i)) {
             printf("FAIL zero_len guard[%d]: got 0x%08x\n", i, guard_buf[i]);
@@ -74,13 +89,13 @@ int main(void) {
 
     const float biases[2] = { 0.0f, -0.0f };
     for (int b = 0; b < 2; ++b) {
-        htp_v73_scale_f32_exact(sz_out, sz_in, 4, 1.0f, biases[b]);
+        scale_fn(sz_out, sz_in, 4, 1.0f, biases[b]);
         fails += check_bits("sz_pos_scale", 0, sz_out[0], 0x00000000u);
         fails += check_bits("sz_pos_scale", 1, sz_out[1], 0x80000000u);
         fails += check_bits("sz_pos_scale", 2, sz_out[2], 0x3f800000u);
         fails += check_bits("sz_pos_scale", 3, sz_out[3], 0xbf800000u);
 
-        htp_v73_scale_f32_exact(sz_out, sz_in, 4, -1.0f, biases[b]);
+        scale_fn(sz_out, sz_in, 4, -1.0f, biases[b]);
         fails += check_bits("sz_neg_scale", 0, sz_out[0], 0x80000000u);
         fails += check_bits("sz_neg_scale", 1, sz_out[1], 0x00000000u);
         fails += check_bits("sz_neg_scale", 2, sz_out[2], 0xbf800000u);
@@ -92,19 +107,19 @@ int main(void) {
     float nf_in[4], nf_out[4];
     for (int i = 0; i < 4; ++i) nf_in[i] = u2f(nf_in_u[i]);
 
-    htp_v73_scale_f32_exact(nf_out, nf_in, 4, 2.0f, 1.0f);
+    scale_fn(nf_out, nf_in, 4, 2.0f, 1.0f);
     fails += check_bits("nf_2x_p1", 0, nf_out[0], 0x7f800000u);
     fails += check_bits("nf_2x_p1", 1, nf_out[1], 0xff800000u);
     fails += check_nan("nf_2x_p1", 2, nf_out[2]);
     fails += check_bits("nf_2x_p1", 3, nf_out[3], 0x3f800000u);
 
-    htp_v73_scale_f32_exact(nf_out, nf_in, 4, 0.0f, 0.0f);
+    scale_fn(nf_out, nf_in, 4, 0.0f, 0.0f);
     fails += check_nan("nf_0x", 0, nf_out[0]);
     fails += check_nan("nf_0x", 1, nf_out[1]);
     fails += check_nan("nf_0x", 2, nf_out[2]);
     fails += check_bits("nf_0x", 3, nf_out[3], 0x00000000u);
 
-    htp_v73_scale_f32_exact(nf_out, nf_in, 4, 1.0f, u2f(0xff800000u));
+    scale_fn(nf_out, nf_in, 4, 1.0f, u2f(0xff800000u));
     fails += check_nan("nf_inf_minus_inf", 0, nf_out[0]);
     fails += check_bits("nf_inf_minus_inf", 1, nf_out[1], 0xff800000u);
     fails += check_nan("nf_inf_minus_inf", 2, nf_out[2]);
@@ -115,19 +130,19 @@ int main(void) {
     float sub_in[4], sub_out[4];
     for (int i = 0; i < 4; ++i) sub_in[i] = u2f(sub_in_u[i]);
 
-    htp_v73_scale_f32_exact(sub_out, sub_in, 4, 2.0f, 0.0f);
+    scale_fn(sub_out, sub_in, 4, 2.0f, 0.0f);
     fails += check_bits("sub_2x", 0, sub_out[0], 0x00000002u);
     fails += check_bits("sub_2x", 1, sub_out[1], 0x80000002u);
     fails += check_bits("sub_2x", 2, sub_out[2], 0x00fffffeu);
     fails += check_bits("sub_2x", 3, sub_out[3], 0x80fffffeu);
 
-    htp_v73_scale_f32_exact(sub_out, sub_in, 4, 0.5f, 0.0f);
+    scale_fn(sub_out, sub_in, 4, 0.5f, 0.0f);
     fails += check_bits("sub_half", 0, sub_out[0], 0x00000000u);
     fails += check_bits("sub_half", 1, sub_out[1], 0x80000000u);
     fails += check_bits("sub_half", 2, sub_out[2], 0x00400000u);
     fails += check_bits("sub_half", 3, sub_out[3], 0x80400000u);
 
-    htp_v73_scale_f32_exact(sub_out, sub_in, 4, 1.0f, u2f(0x00000001u));
+    scale_fn(sub_out, sub_in, 4, 1.0f, u2f(0x00000001u));
     fails += check_bits("sub_add", 0, sub_out[0], 0x00000002u);
     fails += check_bits("sub_add", 1, sub_out[1], 0x00000000u);
     fails += check_bits("sub_add", 2, sub_out[2], 0x00800000u);
@@ -139,7 +154,7 @@ int main(void) {
     // Contracted FMA would return 2^-46 (0x28800000).
     float fma_in[1] = { u2f(0x3f800001u) };
     float fma_out[1] = { -1.0f };
-    htp_v73_scale_f32_exact(fma_out, fma_in, 1, u2f(0x3f800001u), u2f(0xbf800002u));
+    scale_fn(fma_out, fma_in, 1, u2f(0x3f800001u), u2f(0xbf800002u));
     fails += check_bits("no_fma", 0, fma_out[0], 0x00000000u);
 
     // 7. Exact integer rollback ramps up to 512 elements
@@ -149,7 +164,7 @@ int main(void) {
     for (int l = 0; l < 4; ++l) {
         const int n = lens[l];
         for (int i = 0; i < n; ++i) ramp_in[i] = (float) i;
-        htp_v73_scale_f32_exact(ramp_out, ramp_in, n, -1.0f, (float) (n - 1));
+        scale_fn(ramp_out, ramp_in, n, -1.0f, (float) (n - 1));
         for (int i = 0; i < n; ++i) {
             // When n == 1, bias == 0.0f is skipped (matching ggml-cpu), so 0.0f * -1.0f == -0.0f.
             const uint32_t want_u = (n == 1 && i == 0) ? 0x80000000u : f2u((float) (n - 1 - i));
