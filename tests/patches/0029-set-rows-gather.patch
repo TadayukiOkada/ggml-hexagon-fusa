@@ -60,7 +60,7 @@ index b7c180b..1111111 100644
  // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
  struct test_rope_set_rows : public test_case {
      const ggml_type type;
-@@ -13602,6 +13650,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13602,6 +13650,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }
@@ -74,6 +74,12 @@ index b7c180b..1111111 100644
 +        }
 +    }
 +    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32, 6, 16, 2048, 1));
++    // Non-multiple-of-64 element count (3 * 17 = 51) to exercise HVX conversion remainder tails.
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32, 3,  8,   17, 4));
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, 3,  8,   17, 4));
++    // Multi-round gather (8192 slots x 16 channels = 4 rounds at 32768/ne02 = 2048 slots/round).
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, 1, 8192, 16, 8192));
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, 1, 8192, 16, 8192));
  
      for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
          for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

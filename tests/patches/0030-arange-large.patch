@@ -1,0 +1,13 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b7c180b..1111111 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16315,6 +16315,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, -1.0f, -1.0f + n * 0.25f, 0.25f));
+     }
+     test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, 1048576.0f, 1.0f));
++    // Multi-threaded scalar path across multiple HTP_YIELD_IN_OPS 64K-element rounds.
++    test_cases.emplace_back(new test_arange(GGML_TYPE_F32, -1.0f, -1.0f + 200000.0f * 0.25f, 0.25f));
+     test_cases.emplace_back(new test_timestep_embedding());
+     // Exceeds 65535 workgroups even with 1024 invocations per workgroup.
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

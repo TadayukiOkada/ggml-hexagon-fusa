@@ -37,7 +37,7 @@ YIELDS = re.compile(r" yields (\d+)\s*$")
 
 # Ops that release VTCM/HMX on request inside the op in builds with GGML_HEXAGON_HTP_YIELD_IN_CPY
 # (CONT, CPY) and GGML_HEXAGON_HTP_YIELD_IN_OPS (flash attention, IM2COL, CONV_2D_DW, GET_ROWS, PAD, unary ops,
-# SOFT_MAX, SET_ROWS, the binary ops, multi-row sorts, the HMX 2D matmul, UPSCALE), plus fence waits with GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS.
+# SOFT_MAX, SET_ROWS, ARANGE, the binary ops, multi-row sorts, the HMX 2D matmul, UPSCALE), plus fence waits with GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS.
 # "OP:tag" only counts the op with that tag: the kernel
 # path for matmuls and flash attention (e.g. hmx-tiled, hmx-flat for the HMX 2D matmul),
 # otherwise multi-row or single-row.

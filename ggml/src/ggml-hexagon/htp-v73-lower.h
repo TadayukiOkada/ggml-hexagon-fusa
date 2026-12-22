@@ -17,6 +17,7 @@ static inline bool htp_v73_lower_is_int_type(enum ggml_type t) {
 static inline bool htp_v73_lower_propagates_int(uint32_t opcode, size_t inp_idx) {
     switch (opcode) {
         case HTP_OP_CPY:
+        case HTP_OP_DIAG:
         case HTP_OP_PAD:
         case HTP_OP_REPEAT:
         case HTP_OP_ROLL:
@@ -35,6 +36,10 @@ static inline bool htp_v73_lower_propagates_int(uint32_t opcode, size_t inp_idx)
     }
 }
 
+static inline bool htp_v73_lower_propagates_all_int(uint32_t opcode) {
+    return opcode == HTP_OP_ADD || opcode == HTP_OP_SUB || opcode == HTP_OP_MUL;
+}
+
 template <typename RootMap>
 static inline void htp_v73_lower_block_int_roots(
     const std::vector<const ggml_tensor *> & roots,
@@ -45,8 +50,9 @@ static inline void htp_v73_lower_block_int_roots(
     const size_t n_roots = roots.size();
     std::vector<uint8_t> int_root(n_roots, 0);
 
-    // Seed from roots whose ggml op produces integer values in F32 (covers both HTP and
-    // CPU-produced inputs entering this HTP subgraph).
+    // Seed from roots whose ggml op produces integer values in F32 (in-graph ops; note that
+    // CPU-produced tensors copied into a separate split materialize as GGML_OP_NONE leaves
+    // when HOSTBUF=0).
     for (size_t rid = 0; rid < n_roots; ++rid) {
         const ggml_tensor * r = roots[rid];
         if (!r || r->type != GGML_TYPE_F32) {
@@ -59,8 +65,9 @@ static inline void htp_v73_lower_block_int_roots(
     }
 
     // Seed from HTP opnodes in case the root tensor is a view or alias, then propagate
-    // transitively through data-packing and index-preserving ops (stopping at activations like
-    // LOG / MUL_MAT / ADD / MUL so normal float streams stay F16-lowerable).
+    // transitively through data-packing/index-preserving ops and all-integer arithmetic
+    // (stopping at activations like LOG / MUL_MAT or mixed int+float ops so float streams stay
+    // F16-lowerable).
     bool changed = true;
     while (changed) {
         changed = false;
@@ -81,6 +88,31 @@ static inline void htp_v73_lower_block_int_roots(
                         tainted = true;
                         break;
                     }
+                }
+            }
+            if (!tainted && htp_v73_lower_propagates_all_int(node.opcode)) {
+                bool has_input = false;
+                bool all_int   = true;
+                for (const ggml_tensor * inp : node.inputs) {
+                    if (!inp) {
+                        continue;
+                    }
+                    has_input = true;
+                    if (htp_v73_lower_is_int_type(inp->type)) {
+                        continue;
+                    }
+                    if (inp->type != GGML_TYPE_F32) {
+                        all_int = false;
+                        break;
+                    }
+                    const int in_rid = root_map.find(htp_tensor_root(inp));
+                    if (in_rid < 0 || !int_root[(size_t) in_rid]) {
+                        all_int = false;
+                        break;
+                    }
+                }
+                if (has_input && all_int) {
+                    tainted = true;
                 }
             }
             if (!tainted) {

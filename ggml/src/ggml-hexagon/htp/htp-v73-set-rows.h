@@ -174,7 +174,11 @@ static inline bool htp_v73_set_rows_try_gather(
     };
 
 #ifdef HTP_YIELD_IN_OPS
-    const size_t   max_rows = MAX((size_t) 1, (8u << 20) / MAX(block_dst, (size_t) 1));
+    // Cap both total channel rows (matching set-rows-ops.c) and output bytes per round so
+    // tiny-block shapes (e.g. ne00=1, ne02=16, huge tasks) still yield well inside the 50 ms
+    // FuSa self-test period even on 1 HVX thread.
+    const size_t   max_rows = MAX((size_t) 1,
+        MIN((size_t) 32768 / octx->src[0]->ne[2], (8u << 20) / MAX(block_dst, (size_t) 1)));
     const uint32_t round    = MAX(n_hvx, (uint32_t) MIN((size_t) tasks, max_rows) / n_hvx * n_hvx);
     if (round < tasks) {
         for (uint32_t done = 0; done < tasks;) {
