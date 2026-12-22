@@ -168,6 +168,7 @@ class VerdictTest(unittest.TestCase):
     def test_ops_mm_rows(self):
         rows = ["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed"]
         for mm_rows, want in (("mm-rows rc=0 PASS", PASS), ("mm-rows rc=1 FAIL", FAIL), ("mm-rows rc=77 skipped", FAIL),
+                              ("mm-rows rc=0 ", FAIL), ("mm-rows rc=0 PASS\nmm-rows rc=0 PASS", FAIL),
                               (None, FAIL)):
             self.assertEqual(self.run_verdict("--ops", self.ops_dir(rows, mm_rows=mm_rows)), want, self.output)
         self.assertIn("no mm-rows result", self.output)

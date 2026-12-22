@@ -99,7 +99,12 @@ for g in $groups; do
                 echo "STOP ops: verdict failed $(now)" >> "$steps"
                 exit 1
             }
-        fi ;;
+        fi
+        # also on a target without python3, where nothing else reads the result before the next group
+        grep -q '^mm-rows rc=0 PASS' "$out/ops/summary.txt" || {
+            echo "STOP ops: mm-rows failed $(now)" >> "$steps"
+            exit 1
+        } ;;
     long)
         doms=cdsp probe=1 run long long sh "$here/device-tests.sh" "$new" "$out/long" --long --leak ;;
     compare)

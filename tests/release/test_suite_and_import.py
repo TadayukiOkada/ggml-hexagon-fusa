@@ -78,6 +78,7 @@ fi
 exit 0
 """
         write(os.path.join(pkg_dir, "run.sh"), run_sh, executable=True)
+        write(os.path.join(pkg_dir, "run-asr.sh"), "#!/bin/sh\nexit 0\n", executable=True)
 
     def _stage_scripts(self, base):
         sdir = os.path.join(base, "scripts")
@@ -137,12 +138,32 @@ exit 0
             out = os.path.join(self.d, "res_" + mode)
             self._make_fake_pkg(pkg, mode=mode)
             r = subprocess.run(
-                ["sh", os.path.join(sdir, "target-suite.sh"), "--evk", pkg, "-", kit, out, "ops"],
+                ["sh", os.path.join(sdir, "target-suite.sh"), "--evk", pkg, "-", kit, out, "ops", "extra"],
                 env=env, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
             with open(os.path.join(out, "ops", "summary.txt"), encoding="utf-8") as f:
                 self.assertIn(f"mm-rows rc={rc}", f.read())
+            with open(os.path.join(out, "steps.txt"), encoding="utf-8") as f:
+                steps = f.read()
+            self.assertEqual("STOP ops: " in steps, rc != 0, steps)
+            self.assertEqual("extra asr300" in steps, rc == 0, steps)
+
+    def test_target_suite_stops_on_mm_rows_without_verdict(self):
+        sdir = self._stage_scripts(self.d)
+        os.remove(os.path.join(sdir, "verdict.py"))
+        kit = os.path.join(self.d, "kit")
+        os.makedirs(kit, exist_ok=True)
+        pkg = os.path.join(self.d, "pkg")
+        out = os.path.join(self.d, "res")
+        self._make_fake_pkg(pkg, mode="rows_fail")
+        r = subprocess.run(
+            ["sh", os.path.join(sdir, "target-suite.sh"), "--evk", pkg, "-", kit, out, "ops", "extra"],
+            env=dict(os.environ, TEST_PAUSE="0"), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        with open(os.path.join(out, "steps.txt"), encoding="utf-8") as f:
+            self.assertIn("STOP ops: mm-rows failed", f.read())
 
     def test_llama_release_review_ops_exits_3_on_review(self):
         repo = os.path.join(self.d, "repo")

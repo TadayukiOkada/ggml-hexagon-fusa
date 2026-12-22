@@ -145,12 +145,15 @@ def check_ops(d, known, out, known_budget=()):
     expected = [o for o in expected if o]
     if not expected:
         out.fail(f"ops: no supported ops listed in {ops_txt} (support run failed?)")
-    if not any(row.startswith("mm-rows ") for row in rows):
+    mm_rows = [row for row in rows if row.startswith("mm-rows ")]
+    if not mm_rows:
         out.fail("ops: no mm-rows result (device-tests.sh --rows)")
+    elif len(mm_rows) > 1:
+        out.fail(f"ops: {len(mm_rows)} mm-rows results (mixed runs in one directory?)")
     seen = {}
     for row in rows:
         if row.startswith(("metadata ", "mm-rows ")):
-            if rc_of(row) != 0:
+            if rc_of(row) != 0 or (row.startswith("mm-rows ") and not re.search(r"\bPASS\b", row)):
                 out.fail(f"ops: {row.strip()}")
             continue
         op = row.split()[1]
