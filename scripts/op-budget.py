@@ -52,7 +52,7 @@ YIELDING = ["CONT", "CPY", "FENCE_WAIT", "FLASH_ATTN_EXT", "IM2COL", "CONV_2D_DW
             "MUL_MAT_ID:hmx-tiled", "MUL_MAT_ID:hmx-flat", "MUL_MAT_ID:hmx-w8a8",
             "MUL_MAT_ID_NX:hmx-tiled", "MUL_MAT_ID_NX:hmx-flat", "MUL_MAT_ID_NX:hmx-w8a8",
             "MUL_MAT_LORA:hmx-tiled", "MUL_MAT_LORA:hmx-flat", "LORA_ADD:hmx",
-            "SOFT_MAX", "SET_ROWS", "UPSCALE", "ADD", "SUB", "MUL", "DIV", "ADD_ID", "ARGSORT:multi-row", "TOP_K:multi-row",
+            "SOFT_MAX", "SET_ROWS", "UPSCALE", "ARANGE", "ADD", "SUB", "MUL", "DIV", "ADD_ID", "ARGSORT:multi-row", "TOP_K:multi-row",
             "SCALE", "CLAMP", "LEAKY_RELU", "SQR", "SQRT", "NEG", "EXP", "SIGMOID", "SILU", "GELU",
             "GELU_QUICK", "GELU_ERF", "SOFTPLUS", "TANH", "ABS", "LOG", "RELU", "STEP",
             "NORM", "RMS_NORM", "RMS_NORM_MUL", "RMS_NORM_MUL_ADD", "L2_NORM", "TRI"]

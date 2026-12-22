@@ -138,6 +138,9 @@ above 2048 are not rounded or clamped (`test-hexagon-lower` checks it).
 `htp_v73_set_rows_try_gather` (`htp/htp-v73-set-rows.h`, one hook in `set-rows-ops.c`) batches short-row rollback
 snapshots into one 2D gather and one 1D write DMA per slot with `HTP_YIELD_IN_OPS` rounds
 (`0029-set-rows-gather.patch` checks it).
+`HTP_OP_ARANGE` (`htp/htp-v73-arange.h` + `htp/arange-ops.c`) executes `GGML_OP_ARANGE` on HTP (exact HVX
+`Q6_Vsf_equals_Vw` for unit integer ramps, IEEE scalar for general `(start, step)`, with `HTP_YIELD_IN_OPS` rounds)
+so recurrent rollback graphs stay in a single HTP batch instead of splitting to CPU per layer.
 
 ## v1.2.0 import: what was kept, replaced and added
 

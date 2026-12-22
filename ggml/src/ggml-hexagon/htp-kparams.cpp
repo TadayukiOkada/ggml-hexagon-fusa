@@ -55,6 +55,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_CUMSUM:          return HTP_OP_CUMSUM;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
+        case GGML_OP_ARANGE:          return HTP_OP_ARANGE;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
         case GGML_OP_SOLVE_TRI:       return HTP_OP_SOLVE_TRI;
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
@@ -5354,6 +5355,54 @@ static bool htp_kparams_solve_fill(
     return true;
 }
 
+// fork: HTP_OP_ARANGE solver (contiguous F32 sequence dst[i] = start + step * i).
+static bool htp_kparams_solve_arange(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_arange_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const struct ggml_tensor * dst = op;
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const int64_t nelem = ggml_nelements(dst);
+    if (nelem < 0 || nelem > (int64_t) (UINT32_MAX - 64u)) {
+        return false;
+    }
+
+    const uint32_t total_elems = (uint32_t) nelem;
+    uint32_t       n_hvx       = (total_elems <= 4096u) ? 1u : htp_session_n_hvx(sess);
+    if (n_hvx == 0) {
+        n_hvx = 1u;
+    }
+    const size_t vtcm_size  = htp_session_vtcm_size(sess);
+    const size_t need_bytes = (size_t) ((total_elems + n_hvx - 1u) / n_hvx) * sizeof(float);
+    size_t       tile_bytes = (std::min<size_t>)(16384u, hex_round_up((std::max<size_t>)(128u, need_bytes), 128));
+
+    struct htp_arange_vtcm_layout L;
+    htp_arange_vtcm_layout_build(&L, tile_bytes, n_hvx);
+    while (L.total_bytes > vtcm_size && tile_bytes > 128) {
+        tile_bytes = (std::max<size_t>)(128u, (tile_bytes / 2) & ~(size_t) 127);
+        htp_arange_vtcm_layout_build(&L, tile_bytes, n_hvx);
+    }
+    while (L.total_bytes > vtcm_size && n_hvx > 1) {
+        n_hvx--;
+        htp_arange_vtcm_layout_build(&L, tile_bytes, n_hvx);
+    }
+    if (L.total_bytes > vtcm_size) {
+        return false;
+    }
+
+    kparams->n_hvx       = n_hvx;
+    kparams->total_elems = total_elems;
+    kparams->tile_bytes  = (uint32_t) L.tile_bytes;
+    kparams->vtcm_size   = (uint32_t) L.total_bytes;
+    return true;
+}
+
 static bool htp_kparams_solve_timestep_embedding(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -7504,6 +7553,9 @@ bool htp_kparams_solve(
 
         case HTP_OP_FILL:
             return htp_kparams_invoke<htp_kparams_solve_fill>(sess, op, kparams);
+
+        case HTP_OP_ARANGE:
+            return htp_kparams_invoke<htp_kparams_solve_arange>(sess, op, kparams);
 
         case HTP_OP_ROLL:
             return htp_kparams_invoke<htp_kparams_solve_roll>(sess, op, kparams);

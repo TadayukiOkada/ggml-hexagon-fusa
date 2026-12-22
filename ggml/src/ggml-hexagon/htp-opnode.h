@@ -98,7 +98,7 @@ struct htp_opnode {
             this->inputs.push_back(this->node->src[0]);
             this->inputs.push_back(this->node->src[1]);
             this->inputs.push_back(this->node->src[2]);
-        } else if (this->node->op != GGML_OP_FILL) {
+        } else if (this->node->op != GGML_OP_FILL && this->node->op != GGML_OP_ARANGE) {
             int n_inputs = n_active_src(this->node);
             for (int i = 0; i < n_inputs; i++) {
                 this->inputs.push_back(this->node->src[i]);
