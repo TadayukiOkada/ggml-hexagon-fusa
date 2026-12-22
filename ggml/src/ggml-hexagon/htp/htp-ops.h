@@ -137,6 +137,7 @@ enum htp_op_code {
     HTP_OP_LORA_ADD,
     HTP_OP_MUL_MAT_LORA,
     HTP_OP_MUL_ID,
+    HTP_OP_ARANGE,
     HTP_OP_INVALID
 };
 

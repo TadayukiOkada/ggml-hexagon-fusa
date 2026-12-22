@@ -421,6 +421,11 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
             return htp_budget_check(sess, op, htp_estimate_conv_2d_dw_ms(op));
 #endif
 #ifndef GGML_HEXAGON_HTP_YIELD_IN_OPS
+        case GGML_OP_ARANGE:
+            // Without rounds the whole op holds VTCM; scalar path is ~45 cycles/elem (~0.05 us/elem).
+            return htp_budget_check(sess, op, 0.05e-3 * (double) ggml_nelements(op) / (double) n_threads);
+#endif
+#ifndef GGML_HEXAGON_HTP_YIELD_IN_OPS
         case GGML_OP_SOFT_MAX:
             // Without rounds the whole op holds VTCM: about 1.7 G elements/s on v73 (attention scores
             // without flash attention, 12288 keys x 512 rows x 16 heads, take 58 ms).

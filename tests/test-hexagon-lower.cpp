@@ -14,6 +14,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -180,6 +181,173 @@ struct graph_case {
     }
 };
 
+// Verify that integer IDs cast to F32 and packed via CONCAT/PAD alongside F16-lowered
+// activations (as in DFlash2's selector) are NOT lowered to F16, preserving IDs > 2048
+// and > 65504 exactly.
+bool check_int_id_lowering(ggml_backend_t be) {
+    ggml_init_params ip = { 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * cw = ggml_init(ip);
+    ggml_context * cc = ggml_init(ip);
+
+    ggml_tensor * w     = ggml_new_tensor_2d(cw, GGML_TYPE_F16, D, D);
+    ggml_tensor * x     = ggml_new_tensor_2d(cc, GGML_TYPE_F32, D, 4);
+    ggml_tensor * ids   = ggml_new_tensor_2d(cc, GGML_TYPE_I32, 16, 4);
+    ggml_tensor * zeros = ggml_new_tensor_2d(cc, GGML_TYPE_F32, 128, 1);
+
+    ggml_tensor * score = ggml_mul_mat(cc, w, x);                       // [64, 4], lowers to F16
+    ggml_tensor * ids_f = ggml_cast(cc, ids, GGML_TYPE_F32);            // [16, 4], integer-derived
+    ggml_tensor * row   = ggml_concat(cc, ids_f, score, 0);             // [80, 4], must stay F32
+    ggml_tensor * pad   = ggml_pad(cc, row, 48, 0, 0, 0);               // [128, 4], must stay F32
+    ggml_tensor * out   = ggml_concat(cc, zeros, pad, 1);               // [128, 5], OUTPUT
+
+    ggml_cgraph * gf = ggml_new_graph(cc);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    bool ok = true;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        if (!ggml_backend_supports_op(be, ggml_graph_node(gf, i))) {
+            fprintf(stderr, "test-hexagon-lower: int-id graph op %s not supported\n",
+                    ggml_op_desc(ggml_graph_node(gf, i)));
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, be);
+        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_t bc = ggml_backend_alloc_ctx_tensors(cc, be);
+
+        std::vector<ggml_fp16_t> wv(ggml_nelements(w), ggml_fp32_to_fp16(0.01f));
+        std::vector<float>       xv(ggml_nelements(x), 0.5f);
+        std::vector<float>       zv(ggml_nelements(zeros), 0.0f);
+        static const int32_t     sample_ids[16] = {
+            0, 1, 2047, 2048, 2049, 2051, 4097, 8193,
+            16385, 32769, 65504, 65505, 65536, 99999, 127999, 262143,
+        };
+        std::vector<int32_t> iv(ggml_nelements(ids));
+        for (size_t i = 0; i < iv.size(); ++i) {
+            iv[i] = sample_ids[i % 16] + (int32_t) (i / 16);
+        }
+
+        ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(zeros, zv.data(), 0, ggml_nbytes(zeros));
+        ggml_backend_tensor_set(ids, iv.data(), 0, ggml_nbytes(ids));
+
+        if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "test-hexagon-lower: int-id graph failed to compute\n");
+            ok = false;
+        } else {
+            std::vector<float> got(ggml_nelements(out));
+            ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+            for (int r = 0; r < 4 && ok; ++r) {
+                for (int c = 0; c < 16; ++c) {
+                    const float want = (float) iv[r * 16 + c];
+                    const float val  = got[(r + 1) * 128 + c];
+                    if (val != want) {
+                        fprintf(stderr, "test-hexagon-lower: int-id[%d,%d] corrupted: got %.1f want %.1f\n",
+                                r, c, val, want);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(bc);
+        ggml_backend_buffer_free(bw);
+    }
+
+    ggml_free(cc);
+    ggml_free(cw);
+    return ok;
+}
+
+// Verify integer taint propagates through DIAG -> REPEAT and through all-integer ADD
+// before CONCAT alongside an F16-lowerable float branch.
+bool check_int_id_diag_arith_lowering(ggml_backend_t be) {
+    ggml_init_params ip = { 128 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * cw = ggml_init(ip);
+    ggml_context * cc = ggml_init(ip);
+
+    ggml_tensor * w      = ggml_new_tensor_2d(cw, GGML_TYPE_F16, D, D);
+    ggml_tensor * x      = ggml_new_tensor_2d(cc, GGML_TYPE_F32, D, 4);
+    ggml_tensor * ids    = ggml_new_tensor_1d(cc, GGML_TYPE_I32, 4);
+    ggml_tensor * offset = ggml_new_tensor_1d(cc, GGML_TYPE_I32, 4);
+
+    ggml_tensor * score    = ggml_mul_mat(cc, w, x);                            // [64, 4], lowers to F16
+    ggml_tensor * ids_f    = ggml_cast(cc, ids, GGML_TYPE_F32);                 // [4]
+    ggml_tensor * off_f    = ggml_cast(cc, offset, GGML_TYPE_F32);              // [4]
+    ggml_tensor * sum_f    = ggml_add(cc, ids_f, off_f);                        // [4], all-int ADD
+    ggml_tensor * diag_f   = ggml_diag(cc, sum_f);                              // [4, 4]
+    ggml_tensor * rep_like = ggml_new_tensor_2d(cc, GGML_TYPE_F32, 8, 4);       // [8, 4]
+    ggml_tensor * rep_f    = ggml_repeat(cc, diag_f, rep_like);                 // [8, 4], must stay F32
+    ggml_tensor * out      = ggml_concat(cc, rep_f, score, 0);                  // [72, 4], OUTPUT
+
+    ggml_cgraph * gf = ggml_new_graph(cc);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    bool ok = true;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        if (!ggml_backend_supports_op(be, ggml_graph_node(gf, i))) {
+            fprintf(stderr, "test-hexagon-lower: int-id-diag-arith op %s not supported\n",
+                    ggml_op_desc(ggml_graph_node(gf, i)));
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok) {
+        ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, be);
+        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_t bc = ggml_backend_alloc_ctx_tensors(cc, be);
+
+        std::vector<ggml_fp16_t> wv(ggml_nelements(w), ggml_fp32_to_fp16(0.01f));
+        std::vector<float>       xv(ggml_nelements(x), 0.5f);
+        std::vector<float>       rv(ggml_nelements(rep_like), 0.0f);
+        static const int32_t     iv[4] = { 2048, 4096, 65504, 127990 };
+        static const int32_t     ov[4] = {    1,    1,    32,      9 };
+
+        ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(rep_like, rv.data(), 0, ggml_nbytes(rep_like));
+        ggml_backend_tensor_set(ids, iv, 0, ggml_nbytes(ids));
+        ggml_backend_tensor_set(offset, ov, 0, ggml_nbytes(offset));
+
+        if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "test-hexagon-lower: int-id-diag-arith graph failed to compute\n");
+            ok = false;
+        } else {
+            std::vector<float> got(ggml_nelements(out));
+            ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+            for (int r = 0; r < 4 && ok; ++r) {
+                for (int c = 0; c < 8; ++c) {
+                    const float want = ((c % 4) == r) ? (float) (iv[r] + ov[r]) : 0.0f;
+                    const float val  = got[r * 72 + c];
+                    // Allow 1-ULP F32 qf32 tolerance from ADD on pre-v79; any F16 lowering
+                    // rounds 2049/4097 by >= 1.0 and clamps 65536/127999 to 65504.
+                    if (!std::isfinite(val) || std::fabs(val - want) > 1e-2f) {
+                        fprintf(stderr, "test-hexagon-lower: int-id-diag-arith[%d,%d] corrupted: got %.6f want %.6f\n",
+                                r, c, val, want);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(bc);
+        ggml_backend_buffer_free(bw);
+    }
+
+    ggml_free(cc);
+    ggml_free(cw);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -222,6 +390,16 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "test-hexagon-lower: pinned graph %zu has an op the device does not support\n", i);
             ++n_fail;
         }
+    }
+    if (check_int_id_lowering(be)) {
+        ++n_computed;
+    } else {
+        ++n_fail;
+    }
+    if (check_int_id_diag_arith_lowering(be)) {
+        ++n_computed;
+    } else {
+        ++n_fail;
     }
     for (int i = 0; i < n_graphs; ++i) {
         graph_case g(be, rng);

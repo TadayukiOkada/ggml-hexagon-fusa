@@ -1,0 +1,85 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b7c180b..1111111 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -2884,6 +2884,57 @@ struct test_set_rows : public test_case {
+     }
+ };
+ 
++// SET_ROWS on recurrent-state rollback views: many short channel rows per slot where dst has
++// contiguous channels (nb2 == row) and src is a strided sliding-window view (nb02 >= row),
++// covering both same-type (F32/F16) and mixed F16<->F32 (produced by F16 lowering).
++struct test_set_rows_gather : public test_case {
++    const ggml_type type_dst;
++    const ggml_type type_src;
++    const ggml_type type_idx;
++    const int64_t n_cols, K, channels, n_src;
++
++    test_set_rows_gather(ggml_type type_dst, ggml_type type_src, ggml_type type_idx,
++            int64_t n_cols, int64_t K, int64_t channels, int64_t n_src)
++        : type_dst(type_dst), type_src(type_src), type_idx(type_idx),
++          n_cols(n_cols), K(K), channels(channels), n_src(n_src) {}
++
++    std::string vars() override {
++        return "gather," + VARS_TO_STR7(type_dst, type_src, type_idx, n_cols, K, channels, n_src);
++    }
++
++    double max_nmse_err() override {
++        return (type_dst != type_src) ? 1e-6 : 0.0;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * dst_buf = ggml_new_tensor_3d(ctx, type_dst, n_cols, channels, K);
++        ggml_set_name(dst_buf, "dst_buf");
++        ggml_tensor * dst = ggml_view_4d(ctx, dst_buf, n_cols, K, channels, 1,
++                dst_buf->nb[2], dst_buf->nb[1], dst_buf->nb[2] * K, 0);
++
++        ggml_tensor * src_buf = ggml_new_tensor_3d(ctx, type_src, n_cols + n_src - 1, channels, 1);
++        ggml_set_name(src_buf, "src_buf");
++        ggml_tensor * src = ggml_view_4d(ctx, src_buf, n_cols, n_src, channels, 1,
++                ggml_element_size(src_buf), src_buf->nb[1], src_buf->nb[2], 0);
++
++        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, type_idx, n_src);
++        ggml_set_name(row_idxs, "row_idxs");
++
++        return ggml_set_rows(ctx, dst, src, row_idxs);
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op)) { continue; }
++            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
++                init_set_rows_row_ids(t, K);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
+ struct test_rope_set_rows : public test_case {
+     const ggml_type type;
+@@ -13602,6 +13650,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             }
+         }
+     }
++    for (ggml_type type_dst : {GGML_TYPE_F32, GGML_TYPE_F16}) {
++        for (ggml_type type_src : {GGML_TYPE_F32, GGML_TYPE_F16}) {
++            for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
++                test_cases.emplace_back(new test_set_rows_gather(type_dst, type_src, idx_type, 3,  8,   64,  4));
++                test_cases.emplace_back(new test_set_rows_gather(type_dst, type_src, idx_type, 6, 16,  256, 16));
++                test_cases.emplace_back(new test_set_rows_gather(type_dst, type_src, idx_type, 6, 16, 2048, 16));
++            }
++        }
++    }
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32, 6, 16, 2048, 1));
++    // Non-multiple-of-64 element count (3 * 17 = 51) to exercise HVX conversion remainder tails.
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32, 3,  8,   17, 4));
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, 3,  8,   17, 4));
++    // Multi-round gather (8192 slots x 16 channels = 4 rounds at 32768/ne02 = 2048 slots/round).
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, 1, 8192, 16, 8192));
++    test_cases.emplace_back(new test_set_rows_gather(GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I32, 1, 8192, 16, 8192));
+ 
+     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
+         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

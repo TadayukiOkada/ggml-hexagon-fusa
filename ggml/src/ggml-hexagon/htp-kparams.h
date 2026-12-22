@@ -15,6 +15,7 @@
 #include "htp/diag-ops.h"
 #include "htp/dsv4-hc-ops.h"
 #include "htp/fill-ops.h"
+#include "htp/htp-v73-arange.h"
 #include "htp/flash-attn-ops.h"
 #include "htp/gated-delta-net-ops.h"
 #include "htp/get-rows-ops.h"

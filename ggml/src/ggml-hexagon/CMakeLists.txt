@@ -5,6 +5,7 @@ set(HEXAGON_HOST_SOURCES
     htp-budget.cpp
     htp-budget.h
     htp-v73-policy.h
+    htp-v73-lower.h
     htp-common.h
     htp-kparams.cpp
     htp-kparams.h

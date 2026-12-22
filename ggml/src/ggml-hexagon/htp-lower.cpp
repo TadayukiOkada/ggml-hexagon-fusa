@@ -3,6 +3,7 @@
 #include "htp-common.h"
 #include "htp-kparams.h"
 #include "htp-opnode.h"
+#include "htp-v73-lower.h"
 
 #include <algorithm>
 #include <cstring>
@@ -1257,8 +1258,16 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         const bool safe = htp_lower_is_root_candidate(root, is_produced) &&
                           htp_lower_safe_class(graph, root, ctx.class_head[rid], ctx.class_links, tensor_map, tinfos);
         ctx.root_safe_class[rid] = safe ? 1 : 0;
-        if (opt_verbose && safe && ctx.owner_idx[rid] >= 0) {
-            ++n_candidates;
+    }
+
+    // fork: keep integer-derived F32 tensors (e.g. token IDs cast to F32, ARANGE) out of F16 lowering
+    htp_v73_lower_block_int_roots(ctx.roots, ctx.root_map, nodes, ctx.root_safe_class);
+
+    if (opt_verbose) {
+        for (size_t rid = 0; rid < n_roots; ++rid) {
+            if (ctx.root_safe_class[rid] && ctx.owner_idx[rid] >= 0) {
+                ++n_candidates;
+            }
         }
     }
 

@@ -9,6 +9,7 @@
 #include "htp/diag-ops.h"
 #include "htp/dsv4-hc-ops.h"
 #include "htp/fill-ops.h"
+#include "htp/htp-v73-arange.h"
 #include "htp/flash-attn-ops.h"
 #include "htp/gated-delta-net-ops.h"
 #include "htp/get-rows-ops.h"
@@ -56,6 +57,7 @@ std::string htp_opnode::name() const {
         case HTP_OP_MUL_MAT_LORA:   return "MUL_MAT_LORA";
         case HTP_OP_LORA_ADD:       return "LORA_ADD";
         case HTP_OP_MUL_ID:         return "MUL_ID";
+        case HTP_OP_ARANGE:         return "ARANGE";
         case HTP_OP_ADD:
         case HTP_OP_SUB:
         case HTP_OP_MUL:
@@ -326,6 +328,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_fill_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->kernel_type == HTP_FILL_KERNEL_CONTIGUOUS ? "contig" : "strided",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_ARANGE) {
+        const auto * kparams = node.kparams<htp_arange_kernel_params>();
+        snprintf(str, max_size, "nhvx %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_ROLL) {
         const auto * kparams = node.kparams<htp_roll_kernel_params>();
         snprintf(str, max_size, "k%d nhvx %u vtcm %u", (int) kparams->kernel_type,

@@ -24,6 +24,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "htp/set-rows-ops.h"
+#include "htp-v73-set-rows.h"
 
 #define set_rows_preamble                                              \
     const uint32_t __attribute__((unused)) ne00 = octx->src[0]->ne[0]; \
@@ -351,6 +352,14 @@ int op_set_rows(struct htp_ops_context * octx) {
         return HTP_STATUS_INTERNAL_ERR;
     }
     srctx.src1_data = src1_buf;
+
+    // fork: batched 2D gather/write DMA for many short channel rows per index (e.g. recurrent rollback slots)
+    if (htp_v73_set_rows_try_gather(octx, src1_buf, task_start, tasks, n_hvx, srctx.is_i32)) {
+        if (src1_buf != octx->ctx->ddr_spad_base) {
+            free(src1_buf);
+        }
+        return HTP_STATUS_OK;
+    }
 
     FARF(HIGH, "set-rows: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : src0-vtcm-size %zu dst-vtcm-size %zu n-hvx %d\n",
          octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
