@@ -127,9 +127,10 @@ logs it (`ggml-hex: HTP0 build ...`).
 
 - `test-backend-ops-hex` is upstream `test-backend-ops` with `tests/patches/*.patch`
   applied at configure time (extra cases for this backend).
-- `scripts/device-tests.sh <package> <out> [--ops] [--long] [--leak] [--bench MODEL]` runs
-  on the target: per-op tests against the CPU, the long single ops with
-  `GGML_HEXAGON_PROFILE=1`, the tensor metadata check, and `llama-bench`.
+- `scripts/device-tests.sh <package> <out> [--ops] [--long] [--leak] [--rows] [--bench MODEL]`
+  runs on the target: per-op tests against the CPU, the long single ops with
+  `GGML_HEXAGON_PROFILE=1`, the tensor metadata check, the check that a row of a
+  2 to 4 row matmul has the bits of the row computed alone, and `llama-bench`.
 - `test-hexagon-metadata` (`--leak`, seconds) allocates graphs again and again with
   views of a weight, of a KV-cache-like tensor and scratch views, checks the
   results, and fails if the backend's tensor metadata of a buffer grows.

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """PASS / REVIEW / FAIL for the target test runs of an upstream import.
 
-  --ops DIR       device-tests.sh --ops output. Every op listed by the support run (ops.txt) must
+  --ops DIR       device-tests.sh --ops --rows output. Every op listed by the support run (ops.txt) must
                   have exactly one result row with a pass count; every failing case must match
                   tests/known-failures.txt (op, case regex, largest error); an op that fails without
-                  a list of failing cases (crash, timeout, signal) fails. --leak in the same summary
-                  must pass. An empty or partial summary fails. The op times of test_*.log
+                  a list of failing cases (crash, timeout, signal) fails. The --rows result
+                  (test-hexagon-mm-rows) must be there and pass; --leak in the same summary must
+                  pass. An empty or partial summary fails. The op times of test_*.log
                   (GGML_HEXAGON_PROFILE) must stay within the op budget (scripts/op-budget.py --fail),
                   except the groups in tests/known-over-budget.txt (--known-budget).
   --long DIR      device-tests.sh --long output: every long step rc=0 with a log that has profile
@@ -138,15 +139,17 @@ def check_ops(d, known, out, known_budget=()):
     if not os.path.isfile(summary):
         out.fail(f"ops: no {summary}")
         return
-    rows = [l.rstrip("\n") for l in open(summary, errors="replace") if l.startswith(("test ", "metadata "))]
+    rows = [l.rstrip("\n") for l in open(summary, errors="replace") if l.startswith(("test ", "metadata ", "mm-rows "))]
     ops_txt = os.path.join(d, "ops.txt")
     expected = [l.strip() for l in open(ops_txt)] if os.path.isfile(ops_txt) else []
     expected = [o for o in expected if o]
     if not expected:
         out.fail(f"ops: no supported ops listed in {ops_txt} (support run failed?)")
+    if not any(row.startswith("mm-rows ") for row in rows):
+        out.fail("ops: no mm-rows result (device-tests.sh --rows)")
     seen = {}
     for row in rows:
-        if row.startswith("metadata "):
+        if row.startswith(("metadata ", "mm-rows ")):
             if rc_of(row) != 0:
                 out.fail(f"ops: {row.strip()}")
             continue

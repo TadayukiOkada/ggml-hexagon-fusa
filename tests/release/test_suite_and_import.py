@@ -66,6 +66,11 @@ if [ "$tool" = "test-backend-ops-hex" ]; then
     echo "2/2 backends passed"
     exit 0
 fi
+if [ "$tool" = "test-hexagon-mm-rows" ]; then
+    if [ "{mode}" = "rows_fail" ]; then echo "FAIL"; exit 1; fi
+    echo "PASS"
+    exit 0
+fi
 if [ "$tool" = "test-hexagon-metadata" ]; then
     echo "OK, 64 graphs on HTP0"
     exit 0
@@ -121,6 +126,23 @@ exit 0
             steps = f.read()
         self.assertIn("STOP ops: verdict failed", steps)
         self.assertNotIn("long ", steps)
+
+    def test_target_suite_ops_runs_mm_rows(self):
+        sdir = self._stage_scripts(self.d)
+        kit = os.path.join(self.d, "kit")
+        os.makedirs(kit, exist_ok=True)
+        env = dict(os.environ, TEST_PAUSE="0")
+        for mode, rc in (("pass", 0), ("rows_fail", 1)):
+            pkg = os.path.join(self.d, "pkg_" + mode)
+            out = os.path.join(self.d, "res_" + mode)
+            self._make_fake_pkg(pkg, mode=mode)
+            r = subprocess.run(
+                ["sh", os.path.join(sdir, "target-suite.sh"), "--evk", pkg, "-", kit, out, "ops"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+            with open(os.path.join(out, "ops", "summary.txt"), encoding="utf-8") as f:
+                self.assertIn(f"mm-rows rc={rc}", f.read())
 
     def test_llama_release_review_ops_exits_3_on_review(self):
         repo = os.path.join(self.d, "repo")

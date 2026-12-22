@@ -93,7 +93,8 @@ class VerdictTest(unittest.TestCase):
 
     OP_PROFILE = "ggml-hex: HTP0 profile-op {op}|a -> b|1:1 -> 1:1|f32 -> f32|x|usec {usec} cycles 1\n"
 
-    def ops_dir(self, rows, ops=("ADD", "SUB"), logs=None, profile=True):
+    def ops_dir(self, rows, ops=("ADD", "SUB"), logs=None, profile=True, mm_rows="mm-rows rc=0 PASS"):
+        rows = [*rows, mm_rows] if mm_rows else rows
         d = os.path.join(self.d, "ops")
         write(os.path.join(d, "ops.txt"), "".join(o + "\n" for o in ops))
         write(os.path.join(d, "summary.txt"), "package: x\n" + "".join(r + "\n" for r in rows))
@@ -163,6 +164,13 @@ class VerdictTest(unittest.TestCase):
         d = self.ops_dir(["test ADD rc=0 10/10 tests passed", "test ADD rc=0 10/10 tests passed",
                           "test SUB rc=0 4/4 tests passed"])
         self.assertEqual(self.run_verdict("--ops", d), FAIL, self.output)
+
+    def test_ops_mm_rows(self):
+        rows = ["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed"]
+        for mm_rows, want in (("mm-rows rc=0 PASS", PASS), ("mm-rows rc=1 FAIL", FAIL), ("mm-rows rc=77 skipped", FAIL),
+                              (None, FAIL)):
+            self.assertEqual(self.run_verdict("--ops", self.ops_dir(rows, mm_rows=mm_rows)), want, self.output)
+        self.assertIn("no mm-rows result", self.output)
 
     def test_ops_metadata_fail(self):
         d = self.ops_dir(["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed", "metadata rc=1 grew"])

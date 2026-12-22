@@ -6,7 +6,8 @@
 #   scripts/target-suite.sh --fusa <new pkg> <old pkg> <kit> <out> [group]...
 #
 # groups (default: all of the mode's, in this order)
-#   ops      device-tests.sh --ops (every supported op against the CPU)          --evk only
+#   ops      device-tests.sh --ops --rows (every supported op against the CPU,   --evk only
+#            rows of small batches against the row alone)
 #   long     device-tests.sh --long --leak (single ops of tens of ms), probed    --evk only
 #   compare  compare-packages.sh leak llm bench mtp lora prefill asr sv servers vlm, one step at a time;
 #            prefill, asr, servers and vlm probed on --evk (vlm on both cDSPs)
@@ -84,7 +85,7 @@ echo "suite $mode new=$(head -1 "$new/BUILD_INFO.txt") old=$([ "$old" = - ] && e
 for g in $groups; do
     case $g in
     ops)
-        probe=0 run ops ops sh "$here/device-tests.sh" "$new" "$out/ops" --ops
+        probe=0 run ops ops sh "$here/device-tests.sh" "$new" "$out/ops" --ops --rows
         if [ -f "$here/verdict.py" ] && command -v python3 >/dev/null 2>&1; then
             kargs=""
             for f in "$here/known-failures.txt" "$here/../tests/known-failures.txt"; do
