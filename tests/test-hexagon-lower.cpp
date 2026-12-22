@@ -14,6 +14,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -328,7 +329,7 @@ bool check_int_id_diag_arith_lowering(ggml_backend_t be) {
                     const float val  = got[r * 72 + c];
                     // Allow 1-ULP F32 qf32 tolerance from ADD on pre-v79; any F16 lowering
                     // rounds 2049/4097 by >= 1.0 and clamps 65536/127999 to 65504.
-                    if (std::fabs(val - want) > 1e-2f) {
+                    if (!std::isfinite(val) || std::fabs(val - want) > 1e-2f) {
                         fprintf(stderr, "test-hexagon-lower: int-id-diag-arith[%d,%d] corrupted: got %.6f want %.6f\n",
                                 r, c, val, want);
                         ok = false;
