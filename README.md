@@ -312,12 +312,14 @@ Decode uses HVX and is the same in every mode. `GGML_HEXAGON_MM_SELECT` chooses:
 | `2` | FP16 HMX |
 | `1`, `0` | HVX, CPU |
 
-When output quality matters more than prefill speed, enable upstream's online block-32 FWHT
-rotation (`GGML_HEXAGON_MM_FWHT=1`, off by default). Measured on the v73 EVK (Q4_0; mean KL
-divergence of the logits against the CPU backend on Wikitext-2, context 512, 32 chunks;
-`llama-bench` pp512 in tokens/s):
+W8A8 can rotate the operands with upstream's online block-32 FWHT, which lowers the quantization
+error. `GGML_HEXAGON_MM_FWHT` chooses: `1` (default) for Q6_K, Q8_0 and F8_E4M3 weights only, `2`
+for every W8A8 weight type, `0` off. With Q4_0 weights, set `2` when output quality matters more
+than prefill speed. Measured on the v73 EVK with Q4_0 weights before the v1.2.0 import, when `1`
+still meant every type (mean KL divergence of the logits against the CPU backend on Wikitext-2,
+context 512, 32 chunks; `llama-bench` pp512 in tokens/s):
 
-| Model | KLD `FWHT=0` / `FWHT=1` | pp512 `FWHT=0` / `FWHT=1` |
+| Model | KLD off / on | pp512 off / on |
 |---|---|---|
 | Qwen3-0.6B | 0.0316 / 0.0155 | 3687 / 3374 |
 | Qwen3.5-0.8B | 0.0157 / 0.0073 | 3370 / 3132 |
