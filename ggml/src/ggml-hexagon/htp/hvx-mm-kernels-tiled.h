@@ -1362,9 +1362,10 @@ static void tiled_vec_dot_q4_0_32x3(
     const uint8_t * restrict y1_q = vy1;
     const uint8_t * restrict y2_q = vy2;
 
-    HVX_Vector v_sum_float_c0 = Q6_V_vzero();
-    HVX_Vector v_sum_float_c1 = Q6_V_vzero();
-    HVX_Vector v_sum_float_c2 = Q6_V_vzero();
+    // accumulate in qf32 as the packed 32x1 / 32x2 kernels do: a row must not depend on the row count
+    HVX_Vector v_sum_qf_c0 = Q6_V_vzero();
+    HVX_Vector v_sum_qf_c1 = Q6_V_vzero();
+    HVX_Vector v_sum_qf_c2 = Q6_V_vzero();
     const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector i8      = Q6_Vb_vsplat_R(8);
 
@@ -1383,11 +1384,11 @@ static void tiled_vec_dot_q4_0_32x3(
         const HVX_Vector v4 = vp[4];
         HVX_Vector s0_0, s1_0, s2_0;
         accum_q4_0_32x3_vecs(vp[0], vp[1], vp[2], vp[3], v_act0_0, v_act1_0, v_act2_0, mask_h4, i8, &s0_0, &s1_0, &s2_0);
-        v_sum_float_c0 = hvx_vec_add_f32_f32(v_sum_float_c0, hvx_vec_mul_f32_f32(
+        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s0_0), hvx_vec_mul_f16_f16_to_f32_lower32(v4, v_act0_0[8])));
-        v_sum_float_c1 = hvx_vec_add_f32_f32(v_sum_float_c1, hvx_vec_mul_f32_f32(
+        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s1_0), hvx_vec_mul_f16_f16_to_f32_lower32(v4, v_act1_0[8])));
-        v_sum_float_c2 = hvx_vec_add_f32_f32(v_sum_float_c2, hvx_vec_mul_f32_f32(
+        v_sum_qf_c2 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c2, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s2_0), hvx_vec_mul_f16_f16_to_f32_lower32(v4, v_act2_0[8])));
 
         const HVX_Vector v5 = vp[5];
@@ -1400,17 +1401,17 @@ static void tiled_vec_dot_q4_0_32x3(
             Q6_V_valign_VVR(v7, v6, 64), Q6_V_valign_VVR(v8, v7, 64),
             v_act0_1, v_act1_1, v_act2_1, mask_h4, i8, &s0_1, &s1_1, &s2_1);
         const HVX_Vector v_scale_w1 = Q6_V_vror_VR(v8, 64);
-        v_sum_float_c0 = hvx_vec_add_f32_f32(v_sum_float_c0, hvx_vec_mul_f32_f32(
+        v_sum_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c0, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s0_1), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w1, v_act0_1[8])));
-        v_sum_float_c1 = hvx_vec_add_f32_f32(v_sum_float_c1, hvx_vec_mul_f32_f32(
+        v_sum_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c1, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s1_1), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w1, v_act1_1[8])));
-        v_sum_float_c2 = hvx_vec_add_f32_f32(v_sum_float_c2, hvx_vec_mul_f32_f32(
+        v_sum_qf_c2 = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf_c2, Q6_Vqf32_vmpy_VsfVsf(
             Q6_Vsf_equals_Vw(s2_1), hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w1, v_act2_1[8])));
     }
 
-    store_row(s0, valid_rows, v_sum_float_c0, sz0);
-    store_row(s1, valid_rows, v_sum_float_c1, sz1);
-    store_row(s2, valid_rows, v_sum_float_c2, sz2);
+    store_row(s0, valid_rows, Q6_Vsf_equals_Vqf32(v_sum_qf_c0), sz0);
+    store_row(s1, valid_rows, Q6_Vsf_equals_Vqf32(v_sum_qf_c1), sz1);
+    store_row(s2, valid_rows, Q6_Vsf_equals_Vqf32(v_sum_qf_c2), sz2);
 }
 #endif  // __HVX_ARCH__ == 73
 
