@@ -498,7 +498,8 @@ static bool htp_kparams_solve_flash_attn(
         lp.alias_sp       = htp_v73_fa_alias_sp_eligible(opt_arch, lp.kernel_type, neq1, has_mask, mask_broadcast);
 
         size_t Bc_fixed = htp_v73_fa_decode_bc_fixed(opt_arch, &lp, neq1, kv_cap, vtcm_size, fa_team_size);
-        int ret = (Bc_fixed == 0) ? htp_v73_fa_prefill_find_chunk_size(opt_arch, &lp, neq1, nek1, vtcm_size, fa_team_size) : -1;
+        int ret = (Bc_fixed == 0) ? htp_v73_fa_prefill_find_chunk_size(opt_arch, &lp, neq1, nek1, vtcm_size, fa_team_size,
+                                                                       logit_softcap == 0.0f && max_bias == 0.0f) : -1;
         if (ret != 0) {
             ret = hmx_fa_find_chunk_size(&lp, neq1, nek1, vtcm_size, fa_team_size, Bc_fixed);
         }
@@ -547,7 +548,8 @@ static bool htp_kparams_solve_flash_attn(
                 kparams->flags |= HTP_FA_FLAG_MASK_BCAST;
             }
             // vtcm_mask_buf is single-buffered for non-broadcast masks, so disable block pipelining.
-            const bool pipeline = (kparams->n_kv_blocks >= 3 && n_hvx >= 2 && (!has_mask || mask_broadcast));
+            const bool pipeline = (kparams->n_kv_blocks >= 3 && n_hvx >= 2 && (!has_mask || mask_broadcast) &&
+                                   htp_fa_pipeline_fits(lp, vtcm_size));
             if (pipeline) {
                 kparams->flags |= HTP_FA_FLAG_PIPELINE;
             }
