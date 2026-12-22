@@ -149,6 +149,7 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_Q4_0, 1536, 2048, false, false, GGML_TYPE_Q6_K },
         { GGML_TYPE_Q6_K, 1536, 2048, false, false, GGML_TYPE_Q4_0 },
         { GGML_TYPE_Q8_0, 1536, 2048, false, false, GGML_TYPE_Q4_0 },
+        { GGML_TYPE_Q4_0, 1536, 2048, false, false, GGML_TYPE_Q8_0 }, // 3-row kernel, then none
     };
     const mm_case vocab_cases[] = {
         { GGML_TYPE_Q6_K, 1536, 262144, false, false },
