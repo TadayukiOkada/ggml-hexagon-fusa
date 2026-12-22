@@ -69,7 +69,7 @@ if [ $ops -eq 1 ]; then
     # *_FWHT0: the matmuls with GGML_HEXAGON_MM_FWHT=0. The FWHT rotation of the default clips the uniform
     # random test weights, so tests/known-failures.txt allows larger errors there; these runs keep upstream's limit
     fused="F16_DIV_PRECISION FA_SINK_NORMALIZATION FLASH_ATTN_EXT_W8A8 GDN_DECAY LORA_FUSION LORA_FUSION_UNFUSED MUL_MAT_ADD_RESIDUAL
-        MUL_MAT_GLU MUL_MAT_SOFTCAP NORM_MUL_MAT RMS_NORM_ADD_SCALE RMS_NORM_ROPE
+        MUL_MAT_GLU MUL_MAT_SOFTCAP NORM_MUL_MAT RMS_NORM_ADD_SCALE RMS_NORM_ROPE SCALE_I32
         MUL_MAT_FWHT0 MUL_MAT_ID_FWHT0 MUL_MAT_GLU_FWHT0 MUL_MAT_ADD_RESIDUAL_FWHT0 NORM_MUL_MAT_FWHT0"
     { grep -aoE '^  [A-Z_0-9]+\(' "$out/support.log" | tr -d ' ('; printf '%s\n' $fused; } | sort -u > "$out/ops.txt"
     echo "ops: $(wc -l < "$out/ops.txt")" | tee -a "$summary"

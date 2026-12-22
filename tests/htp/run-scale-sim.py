@@ -65,6 +65,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=10800, help="seconds per simulator run (the full test takes over an hour)")
     ap.add_argument("--bench", action="store_true", help="also run bench-scale-f16 (cycle counts)")
     ap.add_argument("--bench-only", action="store_true")
+    ap.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
     args = ap.parse_args()
     out, sdk = args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -74,13 +75,18 @@ def main():
     flags = entry.get("arguments") or shlex.split(entry["command"])
     flags = [x for x in flags if not x.startswith("-flto")]
     cwd = entry.get("directory")
-    if not args.bench_only:
+    if not args.bench_only and not args.f32:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
     (out / "osam.cfg").write_text(f"{sdk}/rtos/qurt/computev73/debugger/lnx64/qurt_model.so\n")
     runner = next((sdk / "libs/run_main_on_hexagon/ship").glob("hexagon_*_v73/run_main_on_hexagon_sim"))
-    names = ["bench-scale-f16"] if args.bench_only else ["test-scale-f16"] + (["bench-scale-f16"] if args.bench else [])
+    if args.f32:
+        names = ["test-scale-f32"]
+    elif args.bench_only:
+        names = ["bench-scale-f16"]
+    else:
+        names = ["test-scale-f32", "test-scale-f16"] + (["bench-scale-f16"] if args.bench else [])
     for name in names:
         obj, so = out / (name + ".o"), out / (name + ".so")
         cmd = list(flags)
