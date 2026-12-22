@@ -67,8 +67,15 @@ static inline bool htp_v73_fa_alias_sp_eligible(int arch, int kernel_type, uint3
 }
 
 // fork: v73 prefill flash-attention (Br, Bc) policy.
-// Balances Q-blocks and evaluates all feasible Bc values per Br with an active row-tile/block
-// cost model (including the g4 L1 softmax threshold at Bc=256 and tile_cmask eligibility).
+// Balances Q-blocks and evaluates all feasible Bc values per Br with a cost model of one KV head,
+// in ps on an IQ-9075 at 1.46 GHz (fitted to FLASH_ATTN_EXT times of G = 2, 4, 8 with DK = 64..512):
+//   - per Q block, per KV block, K/V load and tiling (kv_rows)
+//   - the HMX products cover whole blocks, including the columns the causal mask drops (area), so one
+//     large Q block costs more than two when the KV length is close to the Q length
+//   - each Q block starts and drains the pipeline once (bubble)
+//   - softmax hands 64-row vectors to the HVX threads: a count that does not divide leaves threads idle.
+//     With the tile cmask it visits the unmasked columns only. G % 4 == 0 has the faster 4-row kernel,
+//     whose row buffers leave L1 above Bc = 256
 static inline int htp_v73_fa_prefill_find_chunk_size(
     int arch,
     struct hmx_fa_layout_params * lp,
@@ -88,6 +95,9 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
     const bool   g4_l1        = ((gqa_factor & 3u) == 0u);
+    const uint64_t dkv        = lp->DK + lp->DV;
+    const uint64_t c_sfm_blk  = g4_l1 ? 2500000ull : 7200000ull;  // per 64-row vector and KV block
+    const uint64_t c_sfm_col  = g4_l1 ? 27600ull : 47800ull;      // per 64-row vector and KV column
 
     const size_t br_cmask_max = hex_align_down((FA_MAX_ROW_TILES * T) / gqa_factor, br_unit);
     size_t Br_max = qo_len >= br_unit ? hex_round_up(qo_len, br_unit) : br_unit;
@@ -143,28 +153,26 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
             if (L.total_bytes <= vtcm_budget) {
                 const bool cmask_fits = (kv_blocks <= FA_MAX_KV_BLOCKS_CMASK && Bc <= 1024 &&
                                          cmask_scratch_min <= L.group_b_bytes);
-                size_t kv_iters = 0;
-                size_t kv_rows  = 0;
-                size_t rt_blks  = 0;
+                const size_t threads = (kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2) ? n_hvx : 1;
+                uint64_t cost = 0;
                 for (size_t b = 0; b < q_blocks; ++b) {
-                    const size_t q_rows = (std::min)(Br, qo_len - b * Br);
-                    const size_t n_rt   = hex_align_up(q_rows * gqa_factor, T) / T;
-                    const size_t last   = (kv_len >= qo_len) ? (kv_len - qo_len + b * Br + q_rows) : kv_len;
-                    const size_t need   = (std::min)(kv_blocks, (last + Bc - 1) / Bc);
-                    kv_iters += need;
-                    kv_rows  += need * Bc;
-                    rt_blks  += need * n_rt;
+                    const size_t   q_rows  = (std::min)(Br, qo_len - b * Br);
+                    const uint64_t n_rt    = hmx_ceil_div(q_rows * gqa_factor, T);
+                    const size_t   n_vec   = hmx_ceil_div(q_rows * gqa_factor, 2 * T);
+                    const uint64_t n_sfm   = hmx_ceil_div(n_vec, (std::min)(threads, n_vec));  // vectors of the busiest thread
+                    const size_t   past    = (kv_len >= qo_len) ? (kv_len - qo_len + b * Br) : kv_len;
+                    const size_t   last    = (std::min)(kv_len, past + q_rows);
+                    const uint64_t need    = hmx_ceil_div(last, Bc);
+                    const uint64_t kv_rows = need * Bc;
+                    const uint64_t area    = kv_rows * n_rt;
+                    const uint64_t bubble  = Bc * n_rt;
+                    const uint64_t cols    = cmask_fits ? (past + last) / 2 : kv_rows;  // mean columns per row
+                    cost += 7700000ull + need * 2500000ull + kv_rows * dkv * 23ull +
+                            area * (dkv * 6ull + 690ull) + bubble * (dkv * 5ull + 160ull) +
+                            n_sfm * (need * c_sfm_blk + cols * (c_sfm_col + (g4_l1 && Bc > 256 ? 800ull : 0ull)));
                 }
-                const uint64_t qb_nsp    = (q_blocks + qs - 1) / qs;
-                const uint64_t iter_nsp  = (kv_iters + qs - 1) / qs;
-                const uint64_t rows_nsp  = (kv_rows  + qs - 1) / qs;
-                const uint64_t rt_nsp    = (rt_blks  + qs - 1) / qs;
-                const uint64_t sfm_spill = (g4_l1 && Bc > 256) ? (rt_nsp * (uint64_t) Bc) / 2ull : 0ull;
-                const uint64_t no_cmask  = !cmask_fits ? (rt_nsp * (uint64_t) lp->DV) : 0ull;
-                const uint64_t cost      = qb_nsp * 15000ull + iter_nsp * 6000ull +
-                                           (rows_nsp * (uint64_t) (lp->DK + lp->DV) * 18ull) / 100ull +
-                                           (rt_nsp * (uint64_t) lp->DV) / 4ull +
-                                           sfm_spill + no_cmask;
+                // q_split members share the Q blocks
+                cost = cost / q_blocks * hmx_ceil_div(q_blocks, qs);
                 if (cost < best_cost || (cost == best_cost && Bc > best_Bc)) {
                     best_cost       = cost;
                     best_Br         = Br;
