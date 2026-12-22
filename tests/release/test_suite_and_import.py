@@ -44,6 +44,7 @@ if [ "$tool" = "test-backend-ops-hex" ]; then
         if [ "$1" = "-o" ]; then op=$2; break; fi
         shift
     done
+    echo "fwht=${{GGML_HEXAGON_MM_FWHT-unset}}"
     if [ "$op" = "SIN" ]; then
         echo "0/0 tests passed"
         echo "no test case ran: the selected test cases are not supported"
@@ -94,6 +95,11 @@ exit 0
             env=env, capture_output=True, text=True,
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        for name, fwht in (("MUL_MAT_GLU_FWHT0", "0"), ("MUL_MAT_GLU", "unset")):
+            with open(os.path.join(out_ok, f"test_{name}.log"), encoding="utf-8") as f:
+                log = f.read()
+            self.assertIn(f"fwht={fwht}\n", log)
+            self.assertIn("profile-op MUL_MAT_GLU|", log)
 
         pkg_crash = os.path.join(self.d, "pkg_crash")
         self._make_fake_pkg(pkg_crash, mode="crash")
