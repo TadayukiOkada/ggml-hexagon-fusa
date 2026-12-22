@@ -66,8 +66,11 @@ if [ $ops -eq 1 ]; then
     # LORA_FUSION_UNFUSED: the LORA_FUSION cases with the chains left unfused (GGML_HEXAGON_LORA_UNFUSED),
     # the adapter weights flat on the flat-weight matmuls, as when a fused op does not fit
     # FLASH_ATTN_EXT_W8A8: FLASH_ATTN_EXT with GGML_HEXAGON_FA_SELECT=3 (W8A8 for Q8_0 K/V, not the v73 default)
+    # *_FWHT0: the matmuls with GGML_HEXAGON_MM_FWHT=0. The FWHT rotation of the default clips the uniform
+    # random test weights, so tests/known-failures.txt allows larger errors there; these runs keep upstream's limit
     fused="F16_DIV_PRECISION FA_SINK_NORMALIZATION FLASH_ATTN_EXT_W8A8 GDN_DECAY LORA_FUSION LORA_FUSION_UNFUSED MUL_MAT_ADD_RESIDUAL
-        MUL_MAT_GLU MUL_MAT_SOFTCAP NORM_MUL_MAT RMS_NORM_ADD_SCALE RMS_NORM_ROPE"
+        MUL_MAT_GLU MUL_MAT_SOFTCAP NORM_MUL_MAT RMS_NORM_ADD_SCALE RMS_NORM_ROPE
+        MUL_MAT_FWHT0 MUL_MAT_ID_FWHT0 MUL_MAT_GLU_FWHT0 MUL_MAT_ADD_RESIDUAL_FWHT0 NORM_MUL_MAT_FWHT0"
     { grep -aoE '^  [A-Z_0-9]+\(' "$out/support.log" | tr -d ' ('; printf '%s\n' $fused; } | sort -u > "$out/ops.txt"
     echo "ops: $(wc -l < "$out/ops.txt")" | tee -a "$summary"
     ops_bad=0
@@ -75,6 +78,9 @@ if [ $ops -eq 1 ]; then
         o=${op%_UNFUSED}; unfused=0; [ "$o" != "$op" ] && unfused=1
         if [ "$op" = FLASH_ATTN_EXT_W8A8 ]; then
             GGML_HEXAGON_FA_SELECT=3 GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o FLASH_ATTN_EXT
+        elif [ "${op%_FWHT0}" != "$op" ]; then
+            # a subshell: POSIX leaves open whether an assignment before a function call outlives it
+            (export GGML_HEXAGON_MM_FWHT=0 GGML_HEXAGON_PROFILE=1; run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "${op%_FWHT0}")
         else
             GGML_HEXAGON_LORA_UNFUSED=$unfused GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "$o"
         fi

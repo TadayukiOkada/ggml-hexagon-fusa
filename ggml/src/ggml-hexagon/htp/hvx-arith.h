@@ -779,6 +779,20 @@ static inline void hvx_ceil_f32_aa(uint8_t * restrict dst, const uint8_t * restr
     }
 }
 
+// fork: below v79 hvx_vec_f16_to_f32 goes through qf32 and returns magnitudes about 1 f32 ulp too large, so ceil of a
+// positive integer gave the next one. An f16 value has at most 10 mantissa bits: round the f32 mantissa back to them.
+static inline HVX_VectorPair hvx_ceil_f16_to_f32_exact(HVX_Vector v) {
+    const HVX_VectorPair p = hvx_vec_f16_to_f32(v);
+#if __HVX_ARCH__ < 79
+    const HVX_Vector half = Q6_V_vsplat_R(0x1000);
+    const HVX_Vector mask = Q6_V_vsplat_R(0xffffe000);
+    return Q6_W_vcombine_VV(Q6_V_vand_VV(Q6_Vw_vadd_VwVw(Q6_V_hi_W(p), half), mask),
+                            Q6_V_vand_VV(Q6_Vw_vadd_VwVw(Q6_V_lo_W(p), half), mask));
+#else
+    return p;
+#endif
+}
+
 static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
     assert((unsigned long) dst % 128 == 0);
     assert((unsigned long) src % 128 == 0);
@@ -795,11 +809,11 @@ static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restr
 
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
+        HVX_VectorPair p = hvx_ceil_f16_to_f32_exact(vsrc[i]);
         vdst[i] = hvx_vec_f32_to_f16(hvx_vec_ceil_f32(Q6_V_lo_W(p)), hvx_vec_ceil_f32(Q6_V_hi_W(p)));
     }
     if (nloe) {
-        HVX_VectorPair p = hvx_vec_f16_to_f32(vsrc[i]);
+        HVX_VectorPair p = hvx_ceil_f16_to_f32_exact(vsrc[i]);
         HVX_Vector v = hvx_vec_f32_to_f16(hvx_vec_ceil_f32(Q6_V_lo_W(p)), hvx_vec_ceil_f32(Q6_V_hi_W(p)));
         hvx_vec_store_a((void *) &vdst[i], nloe * elem_size, v);
     }

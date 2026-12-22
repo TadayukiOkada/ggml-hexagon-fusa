@@ -6,14 +6,16 @@
 ADD              type=f16                     1e-6  f16 rounding on tiny tensors: NMSE above 1e-7 when there are few elements
 SUB              type=f16                     1e-6  same as ADD
 DIV              type=f16                     1e-6  same as ADD (1.22e-07 on 8 elements, EVK 2026-12-04; 99/99 in other runs)
-CEIL             type=f16                     any   upstream f16 CEIL differs on some elements; graphs use it in f32
 
 # Recorded on the llama.cpp v1.2.0 (7b923e60a) import (2026-12-16).
 # Note: the FWHT-1 patterns assume test-backend-ops field order (,n=...,k=... for MUL_MAT*; k=...,n=... for fused ops); reordering upstream fails safe.
 SWIGLU                type=f16                          1e-6  f16 fast sigmoid + rounding on small tensors: NMSE ~2-5e-7 vs 1e-7 threshold (new v1.2.0 f16 test cases)
 MUL_MAT_ID            type_a=bf16.*wide_range=1         any   BF16 weights are tiled to F16 for HMX, so |w| up to 1e5 overflows F16 (65504); real model weights are inside F16 range
-MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      1e-2  upstream #33581 GGML_HEXAGON_MM_FWHT=1 auto-default: fixed-shift FWHT-32 clips >2.45 sigma tail on uniform [-1,1] test tensors (NMSE ~0.0025, small-m q6_K up to ~0.0078 vs 5e-4; passes with FWHT=0)
-MUL_MAT_ID            type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      1e-2  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
-MUL_MAT_ADD_RESIDUAL  type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        6e-3  same as MUL_MAT (FWHT=1 auto-default on uniform test tensors; passes with FWHT=0)
-MUL_MAT_GLU           type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; gate*up doubles NMSE to ~0.0055; passes with FWHT=0)
-NORM_MUL_MAT          type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        1e-2  same as MUL_MAT (FWHT=1 auto-default; glu=1 NMSE ~0.0053; passes with FWHT=0)
+MUL_MAT_ID_FWHT0      type_a=bf16.*wide_range=1         any   BF16 weights are tiled to F16 for HMX, so |w| up to 1e5 overflows F16 (65504); real model weights are inside F16 range
+MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,m=1,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      2e-2  one weight row, 64 outputs: the same clipping scatters up to several times its mean (0.0082 measured)
+MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,m=16,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      1e-2  same as the next line, larger and more scattered on 16 weight rows
+MUL_MAT               type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      4e-3  upstream #33581: GGML_HEXAGON_MM_FWHT=1 (default) uses a fixed-shift FWHT-32, which clips the uniform [-1,1] test weights at 2.45 sigma (NMSE ~0.0025, limit 5e-4); block-scaled normal weights stay under the limit. The MUL_MAT*_FWHT0 runs have no such allowance
+MUL_MAT_ID            type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b      4e-3  same as MUL_MAT
+MUL_MAT_ADD_RESIDUAL  type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        3e-3  same as MUL_MAT
+MUL_MAT_GLU           type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        7e-3  same as MUL_MAT; gate*up doubles the error (~0.0055)
+NORM_MUL_MAT          type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        7e-3  same as MUL_MAT; glu=1 ~0.0055
