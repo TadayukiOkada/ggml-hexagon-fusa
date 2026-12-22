@@ -68,6 +68,10 @@ COMPARE_LINES = {
 # twice the lines per version.
 COMPARE_ABBA = {"mtp", "lora"}
 
+# known-failures.txt allows these a larger error with the default GGML_HEXAGON_MM_FWHT=1, so their run without
+# FWHT (device-tests.sh: <op>_FWHT0) has to be there.
+FWHT_OPS = ("MUL_MAT", "MUL_MAT_ID", "MUL_MAT_GLU", "MUL_MAT_ADD_RESIDUAL", "NORM_MUL_MAT")
+
 
 def load_known(path):
     known = []
@@ -129,7 +133,8 @@ def _match_known_failures(listed, errs, known, out, prefix, op=None):
             k["hits"] += 1
             matched += 1
         else:
-            out.fail(f"{prefix}: {case} ERR {err:g} not in the known failures")
+            name = f"{op}: {case}" if op and op != case.split("(", 1)[0] else case
+            out.fail(f"{prefix}: {name} ERR {err:g} not in the known failures")
     return matched
 
 
@@ -174,6 +179,9 @@ def check_ops(d, known, out, known_budget=()):
     for op, n in sorted(seen.items()):
         if n > 1:
             out.fail(f"ops: {op} has {n} result rows (mixed runs in one directory?)")
+    for op in FWHT_OPS:
+        if op in seen and f"{op}_FWHT0" not in seen:
+            out.fail(f"ops: {op} without its {op}_FWHT0 run")
     missing = [o for o in expected if o not in seen]
     if missing:
         out.fail(f"ops: {len(missing)} of {len(expected)} supported ops have no result: {' '.join(missing[:10])}")

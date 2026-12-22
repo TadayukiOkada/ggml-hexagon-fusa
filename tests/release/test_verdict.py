@@ -109,6 +109,19 @@ class VerdictTest(unittest.TestCase):
         d = self.ops_dir(["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed", "metadata rc=0 OK"])
         self.assertEqual(self.run_verdict("--ops", d), PASS, self.output)
 
+    def test_ops_fwht_ops_need_the_run_without_fwht(self):
+        case = "MUL_MAT(type_a=q8_0,type_b=f32,m=64,n=64,k=256,bs=[1,1])"
+        log = f"[MUL_MAT] ERR = 0.002500000 > 0.000500000   {case}: FAIL\nFailing tests:\n  {case}\n"
+        fail, ok = "rc=1 0/1 tests passed", "rc=0 1/1 tests passed"
+        known = os.path.join(self.d, "known.txt")
+        write(known, "MUL_MAT type_a=q8_0 4e-3 clipped test weights\n")
+        for rows, expected in (((fail, ok), PASS), ((ok, None), FAIL), ((fail, None), FAIL), ((ok, fail), FAIL)):
+            names = [n for n, r in zip(("MUL_MAT", "MUL_MAT_FWHT0"), rows) if r]
+            d = self.ops_dir([f"test {n} {r}" for n, r in zip(names, rows)], ops=names,
+                             logs={n: log for n, r in zip(names, rows) if r == fail})
+            self.assertEqual(self.run_verdict("--ops", d, "--known", known), expected, self.output)
+        self.assertIn("MUL_MAT_FWHT0: MUL_MAT(", self.output)
+
     def test_ops_no_supported_cases_requires_matching_inventory(self):
         log = "0/0 tests passed\nno test case ran: the selected test cases are not supported\n"
         d = self.ops_dir(["test ADD rc=1 0/0 tests passed"], ops=("ADD",), logs={"ADD": log})

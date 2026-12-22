@@ -90,6 +90,7 @@ exit 0
         self._make_fake_pkg(pkg_ok, mode="pass")
         out_ok = os.path.join(self.d, "out_ok")
         env = dict(os.environ, TEST_PAUSE="0")
+        env.pop("GGML_HEXAGON_MM_FWHT", None)
         r_ok = subprocess.run(
             ["sh", os.path.join(SCRIPTS, "device-tests.sh"), pkg_ok, out_ok, "--ops"],
             env=env, capture_output=True, text=True,
@@ -118,6 +119,7 @@ exit 0
         os.makedirs(kit, exist_ok=True)
         self._make_fake_pkg(pkg, mode="unknown_fail")
         env = dict(os.environ, TEST_PAUSE="0")
+        env.pop("GGML_HEXAGON_MM_FWHT", None)
         r = subprocess.run(
             ["sh", os.path.join(sdir, "target-suite.sh"), "--evk", pkg, "-", kit, out, "ops", "long"],
             env=env, capture_output=True, text=True,

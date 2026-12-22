@@ -79,7 +79,8 @@ if [ $ops -eq 1 ]; then
         if [ "$op" = FLASH_ATTN_EXT_W8A8 ]; then
             GGML_HEXAGON_FA_SELECT=3 GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o FLASH_ATTN_EXT
         elif [ "${op%_FWHT0}" != "$op" ]; then
-            GGML_HEXAGON_MM_FWHT=0 GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "${op%_FWHT0}"
+            # a subshell: POSIX leaves open whether an assignment before a function call outlives it
+            (export GGML_HEXAGON_MM_FWHT=0 GGML_HEXAGON_PROFILE=1; run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "${op%_FWHT0}")
         else
             GGML_HEXAGON_LORA_UNFUSED=$unfused GGML_HEXAGON_PROFILE=1 run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o "$o"
         fi
