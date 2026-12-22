@@ -5,11 +5,11 @@
 #include <stdint.h>
 
 // fork: F32 SCALE of small tensors in IEEE arithmetic below v79.
-// HVX has only qf32 there, and its result can be one F32 step below the exact one: 0 * -1 + 15 gives
-// 14.999999. A cast to I32 truncates that to 14. llama.cpp computes the rollback slots of the
-// recurrent state this way (ARANGE -> SCALE(-1, K - 1) -> I32), so every slot index is one too low.
-// Tensors of indices are small (at most one per token of a ubatch), so they take the scalar loop. It costs
-// about 45 cycles per element, so larger tensors, such as one row of activations, keep the HVX loop.
+// HVX qf32 below v79 can land one F32 step below the exact value: 0 * -1 + 15 gives 14.999999.
+// A cast to I32 truncates that to 14. llama.cpp computes recurrent rollback slots
+// (ARANGE -> SCALE(-1, K - 1) -> I32) and backend sampler indices this way, producing off-by-one
+// indices. Small tensors (<= 512 elements, below LLM hidden sizes) take the scalar loop (~45
+// cycles/elem), while larger tensors keep the HVX loop. (On v79+, HVX qf32 is exact on integers.)
 #define HTP_V73_SCALE_EXACT_MAX_ELEMS 512u
 
 static inline bool htp_v73_scale_f32_use_exact(uint64_t n_elems) {
@@ -21,10 +21,17 @@ static inline bool htp_v73_scale_f32_use_exact(uint64_t n_elems) {
 #endif
 }
 
-// Rounds twice (product, then sum) like the CPU backend. Vectorizing or contracting the loop would
-// bring qf32 or a fused multiply-add back.
+// Separate IEEE F32 multiply and add (no FMA contraction; vectorizing would bring qf32 back).
+// Skips the addition when bias == 0.0f so signed zero matches ggml-cpu's b == 0.0f branch.
 static inline void htp_v73_scale_f32_exact(float * restrict dst, const float * restrict src, uint32_t n, float scale, float bias) {
 #pragma clang fp contract(off)
+    if (bias == 0.0f) {
+#pragma clang loop vectorize(disable) interleave(disable)
+        for (uint32_t i = 0; i < n; ++i) {
+            dst[i] = src[i] * scale;
+        }
+        return;
+    }
 #pragma clang loop vectorize(disable) interleave(disable)
     for (uint32_t i = 0; i < n; ++i) {
         const float m = src[i] * scale;
