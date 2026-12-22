@@ -66,23 +66,35 @@ static inline bool htp_v73_fa_alias_sp_eligible(int arch, int kernel_type, uint3
     return arch == 73 && kernel_type == HTP_FA_KERNEL_HMX_F16 && neq1 > HTP_FA_FEW_ROWS && has_mask && mask_broadcast;
 }
 
+// fork: whether the double buffers of the pipelined kernel fit in VTCM. The upstream search sizes the
+// buffers before it knows the block count, so with 129 to 191 KV rows it can return a (Br, Bc) that only
+// fits without the pipeline.
+static inline bool htp_fa_pipeline_fits(struct hmx_fa_layout_params lp, size_t vtcm_size) {
+    lp.pipeline = true;
+    return hmx_fa_compute_vtcm_usage(&lp) <= vtcm_size;
+}
+
 // fork: v73 prefill flash-attention (Br, Bc) policy.
 // Balances Q-blocks and evaluates all feasible Bc values per Br with a cost model of one KV head,
 // in ps on an IQ-9075 at 1.46 GHz (fitted to FLASH_ATTN_EXT times of G = 2, 4, 8 with DK = 64..512):
 //   - per Q block, per KV block, K/V load and tiling (kv_rows)
-//   - the HMX products cover whole blocks, including the columns the causal mask drops (area), so one
-//     large Q block costs more than two when the KV length is close to the Q length
+//   - HMX products per row tile and KV column of the blocks a Q block needs (area). The kernel skips masked
+//     tiles, but the softmax threads split the rows in order, so the last rows (the longest KV prefix) set
+//     the time of a causal block. The fit puts that in this term: one large Q block costs more than two
+//     when the KV length is close to the Q length
 //   - each Q block starts and drains the pipeline once (bubble)
 //   - softmax hands 64-row vectors to the HVX threads: a count that does not divide leaves threads idle.
 //     With the tile cmask it visits the unmasked columns only. G % 4 == 0 has the faster 4-row kernel,
-//     whose row buffers leave L1 above Bc = 256
+//     whose row buffers leave L1 above Bc = 256; soft cap, ALiBi and indexed bias do not use it
+// plain_softmax: neither soft cap nor ALiBi.
 static inline int htp_v73_fa_prefill_find_chunk_size(
     int arch,
     struct hmx_fa_layout_params * lp,
     size_t qo_len,
     size_t kv_len,
     size_t vtcm_budget,
-    size_t q_split) {
+    size_t q_split,
+    bool plain_softmax) {
     if (arch != 73 || qo_len <= HTP_FA_FEW_ROWS || lp->kernel_type != HTP_FA_KERNEL_HMX_F16 ||
         !lp->has_mask || !lp->mask_broadcast) {
         return -1;
@@ -94,7 +106,7 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     const size_t br_unit      = hmx_ceil_div(T, gqa_factor);
     const size_t bc_unit      = HMX_FP16_TILE_N_COLS * 2;  // 64
     const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2);
-    const bool   g4_l1        = ((gqa_factor & 3u) == 0u);
+    const bool   g4_l1        = ((gqa_factor & 3u) == 0u) && plain_softmax && !lp->has_bias;
     const uint64_t dkv        = lp->DK + lp->DV;
     const uint64_t c_sfm_blk  = g4_l1 ? 2500000ull : 7200000ull;  // per 64-row vector and KV block
     const uint64_t c_sfm_col  = g4_l1 ? 27600ull : 47800ull;      // per 64-row vector and KV column
@@ -126,10 +138,8 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     uint64_t best_cost       = UINT64_MAX;
     size_t   best_Br         = 0;
     size_t   best_Bc         = 0;
-    bool     best_cmask_fits = false;
 
     struct hmx_fa_layout_params cand = *lp;
-    cand.pipeline = can_pipeline;
 
     const size_t max_qb = (qo_len + br_unit - 1) / br_unit;
     const size_t qs     = q_split ? q_split : 1;
@@ -148,18 +158,21 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
             if (kv_blocks > FA_MAX_KV_BLOCKS) {
                 break;
             }
+            // the caller pipelines on the block count of the chosen Bc, so size the buffers the same way
+            cand.pipeline = kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2;
             struct hmx_fa_vtcm_layout L;
             hmx_fa_vtcm_layout_build(&L, &cand);
-            if (L.total_bytes <= vtcm_budget) {
-                const bool cmask_fits = (kv_blocks <= FA_MAX_KV_BLOCKS_CMASK && Bc <= 1024 &&
-                                         cmask_scratch_min <= L.group_b_bytes);
-                const size_t threads = (kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2) ? n_hvx : 1;
+            // the kernel builds the tile cmask for these shapes: its scratch has to fit
+            const bool use_cmask  = kv_blocks <= FA_MAX_KV_BLOCKS_CMASK && Bc <= 1024;
+            const bool cmask_fits = use_cmask && cmask_scratch_min <= L.group_b_bytes;
+            if (L.total_bytes <= vtcm_budget && cmask_fits == use_cmask) {
+                const size_t threads = cand.pipeline ? n_hvx : 1;
                 uint64_t cost = 0;
                 for (size_t b = 0; b < q_blocks; ++b) {
                     const size_t   q_rows  = (std::min)(Br, qo_len - b * Br);
                     const uint64_t n_rt    = hmx_ceil_div(q_rows * gqa_factor, T);
                     const size_t   n_vec   = hmx_ceil_div(q_rows * gqa_factor, 2 * T);
-                    const uint64_t n_sfm   = hmx_ceil_div(n_vec, (std::min)(threads, n_vec));  // vectors of the busiest thread
+                    const uint64_t n_sfm   = hmx_ceil_div(n_vec, threads);  // vectors of the busiest thread
                     const size_t   past    = (kv_len >= qo_len) ? (kv_len - qo_len + b * Br) : kv_len;
                     const size_t   last    = (std::min)(kv_len, past + q_rows);
                     const uint64_t need    = hmx_ceil_div(last, Bc);
@@ -168,7 +181,7 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
                     const uint64_t bubble  = Bc * n_rt;
                     const uint64_t cols    = cmask_fits ? (past + last) / 2 : kv_rows;  // mean columns per row
                     cost += 7700000ull + need * 2500000ull + kv_rows * dkv * 23ull +
-                            area * (dkv * 6ull + 690ull) + bubble * (dkv * 5ull + 160ull) +
+                            area * (dkv * 565ull / 100ull + 690ull) + bubble * (dkv * 5ull + 160ull) +
                             n_sfm * (need * c_sfm_blk + cols * (c_sfm_col + (g4_l1 && Bc > 256 ? 800ull : 0ull)));
                 }
                 // q_split members share the Q blocks
@@ -177,7 +190,6 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
                     best_cost       = cost;
                     best_Br         = Br;
                     best_Bc         = Bc;
-                    best_cmask_fits = cmask_fits;
                 }
             }
             if (Bc == bc_unit) {
@@ -187,9 +199,6 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     }
 
     if (best_Br == 0 || best_Bc == 0) {
-        return -1;
-    }
-    if (!best_cmask_fits && best_Bc <= 1024 && ((kv_len + best_Bc - 1) / best_Bc) <= FA_MAX_KV_BLOCKS_CMASK) {
         return -1;
     }
     lp->Br = best_Br;
