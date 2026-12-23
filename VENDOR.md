@@ -132,6 +132,13 @@ F32 `SCALE` of up to 512 elements takes an IEEE scalar loop below v79 (`htp-v73-
 slots of the recurrent state then truncates to the slot before. Larger tensors (above 512 elements) and pre-v79
 F32 `ADD`/`SUB`/`MUL` remain on HVX `qf32` for throughput. `SCALE_I32` in `test-backend-ops-hex` and
 `tests/htp/run-scale-sim.py --f32` (v73 simulator IEEE edge-case check) check it.
+The logit softcap of flash attention (four calls in `flash-attn-ops.c`) and the F16 `TANH` op (two calls and the
+pair function of the SCALE fusion in `unary-ops.c`) use `htp_v73_tanh_f16` (`htp-v73-tanh.h`, fork) on v73 instead
+of `hvx_vec_tanh_f16` (the pair function: instead of the F16 sigmoid), whose `2 * sigmoid(2x) - 1` cancels around 0;
+a softcap then multiplies the error. Check it
+with `tests/htp/run-scale-sim.py --tanh-f16` (v73 simulator, all F16 inputs), the softcap 50 cases and the small
+input `TANH` case of `0032-tanh-f16.patch`, and `UNARY_SCALE_FUSION`; drop it when `--tanh-f16` reports that
+`hvx_vec_tanh_f16` would pass and the cases pass with it. F16 `GEGLU` still uses `hvx_vec_tanh_f16`.
 `htp_v73_lower_block_int_roots` (`htp-v73-lower.h`, one hook in `htp-lower.cpp`) keeps integer-derived F32 tensors
 (`CPY` from `I32`/`I64`, `ARANGE`, and data-packing ops like `CONCAT`/`PAD`) out of F16 lowering so packed token IDs
 above 2048 are not rounded or clamped (`test-hexagon-lower` checks it).
