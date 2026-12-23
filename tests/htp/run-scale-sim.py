@@ -3,7 +3,8 @@
 
 The golden corpus is s*x + 0 in IEEE F32 (round to nearest even) converted to F16 (RNE), which is
 what the CPU backend computes for SCALE with offset 0. --tanh-f16 instead checks the F16 tanh of
-htp-v73-tanh.h (test-tanh-f16.c) over all F16 inputs. SDK/tool locations are explicit arguments,
+htp-v73-tanh.h (test-tanh-f16.c) over all F16 inputs, and --rope-powers the ROPE angle powers of
+htp-v73-rope.h (test-rope-powers.c). SDK/tool locations are explicit arguments,
 never embedded in the repository. The compile database is from the HTP ExternalProject.
 """
 import argparse
@@ -95,6 +96,25 @@ def check_tanh_f16(path):
     print("PASS tanh-f16: all F16 inputs")
 
 
+def rope_scales():
+    """freq_base^(-2 / dims) of common ROPE settings, then random scales; 8192 in all."""
+    f = np.float32
+    real = [np.power(f(b), f(-2) / f(n), dtype=f) for b in (1e4, 1e5, 1.5e5, 5e5, 1e6, 2e6, 3e6, 5e6, 1e7)
+            for n in (16, 20, 24, 32, 36, 40, 48, 64, 72, 80, 96, 112, 128, 160, 192, 256, 384, 512, 768, 1024)]
+    rnd = np.random.default_rng(1).uniform(0.05, 0.9999, 8192 - len(real))
+    return np.concatenate([np.array(real, f), rnd.astype(f)])
+
+
+def check_rope_powers(path, scales):
+    """scale^k for k < 32 in F64; the error must stay near F32 rounding (1.23e-6 measured)."""
+    y = np.fromfile(path, np.float32).reshape(-1, 32).astype(np.float64)
+    e = np.abs(y - scales.astype(np.float64)[:, None] ** np.arange(32)).max()
+    print("BENCH rope powers: max error %.2e over %d scales" % (e, len(scales)))
+    if not e <= 2e-6:
+        raise RuntimeError("rope-powers: error bound")
+    print("PASS rope-powers: all scales")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sdk", required=True, type=Path)
@@ -107,6 +127,7 @@ def main():
     ap.add_argument("--bench-only", action="store_true")
     ap.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
     ap.add_argument("--tanh-f16", action="store_true", help="only run the F16 tanh test (test-tanh-f16)")
+    ap.add_argument("--rope-powers", action="store_true", help="only run the ROPE angle power test (test-rope-powers)")
     args = ap.parse_args()
     out, sdk = args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -116,13 +137,16 @@ def main():
     flags = entry.get("arguments") or shlex.split(entry["command"])
     flags = [x for x in flags if not x.startswith("-flto")]
     cwd = entry.get("directory")
-    if not args.bench_only and not args.f32 and not args.tanh_f16:
+    if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
     (out / "osam.cfg").write_text(f"{sdk}/rtos/qurt/computev73/debugger/lnx64/qurt_model.so\n")
     runner = next((sdk / "libs/run_main_on_hexagon/ship").glob("hexagon_*_v73/run_main_on_hexagon_sim"))
-    if args.tanh_f16:
+    if args.rope_powers:
+        names = ["test-rope-powers"]
+        rope_scales().tofile(out / "rope-scales.bin")
+    elif args.tanh_f16:
         names = ["test-tanh-f16"]
     elif args.f32:
         names = ["test-scale-f32"]
@@ -155,6 +179,8 @@ def main():
                 print(line, flush=True)
     if args.tanh_f16:
         check_tanh_f16(out / "tanh-f16.bin")
+    if args.rope_powers:
+        check_rope_powers(out / "rope-powers.bin", rope_scales())
 
 if __name__ == "__main__":
     main()
