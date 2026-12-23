@@ -71,7 +71,8 @@ COMPARE_ABBA = {"mtp", "lora"}
 
 # known-failures.txt allows these a larger error with the default GGML_HEXAGON_MM_FWHT=1, so their run without
 # FWHT (device-tests.sh: <op>_FWHT0) has to be there.
-FWHT_OPS = ("MUL_MAT", "MUL_MAT_ID", "MUL_MAT_GLU", "MUL_MAT_ADD_RESIDUAL", "NORM_MUL_MAT")
+FWHT_OPS = ("MUL_MAT", "MUL_MAT_ID", "MUL_MAT_GLU", "MUL_MAT_ADD_RESIDUAL", "NORM_MUL_MAT", "MUL_MAT_FUSION", "MUL_MAT_ADD",
+            "MUL_MAT_ID_SHARED")
 
 
 def load_known(path):
@@ -87,16 +88,18 @@ def load_known(path):
 
 
 def failing_cases(log):
-    """(listed failing cases or None, {case: error}); error is inf for mismatches without a number."""
+    """(listed failing cases or None, {case: error}); the largest error of a case that checks several nodes,
+    inf when any of them has a mismatch without a number (NaN, sentinel bytes)."""
     text = ANSI.sub("", open(log, errors="replace").read())
     errs = {}
-    for m in re.finditer(r"^\[[A-Z0-9_]+\] (.*?)\s+([A-Z0-9_]+\(.*\)): FAIL$", text, re.M):
-        e = re.match(r"ERR = ([0-9.eE+-]+)", m.group(1))
-        errs[m.group(2)] = float(e.group(1)) if e else math.inf
+    for m in re.finditer(r"^\[[A-Za-z0-9_]+\] (.*?)\s+([A-Za-z0-9_]+\(.*\)): FAIL$", text, re.M):
+        nodes = re.split(r"\s+\[[A-Za-z0-9_]+\] ", m.group(1))
+        es = [re.fullmatch(r"ERR = ([0-9.eE+-]+) > [0-9.eE+-]+", n.strip()) for n in nodes]
+        errs[m.group(2)] = max(float(e.group(1)) if e else math.inf for e in es)
     listed = None
     if "Failing tests:" in text:
         tail = text.split("Failing tests:", 1)[1]
-        listed = [l.strip() for l in tail.splitlines() if re.match(r"^  [A-Z0-9_]+\(", l)]
+        listed = [l.strip() for l in tail.splitlines() if re.match(r"^  [A-Za-z0-9_]+\(", l)]
     return listed, errs
 
 

@@ -1,0 +1,36 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8175096..78c1352 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1800,7 +1800,8 @@ struct test_case {
+ 
+         gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+ 
+-        ggml_tensor * out = build_graph(ctx.get());
++        ggml_context_ptr ctx_weights(use_weight_context() ? ggml_init(params) : nullptr);
++        ggml_tensor *    out = build_graph(ctx.get(), ctx_weights.get());
+         current_op_name   = op_desc(out);
+ 
+         if (!matches_filter(out, op_names_filter)) {
+@@ -1808,6 +1809,12 @@ struct test_case {
+         }
+ 
+         bool supported = ggml_backend_supports_op(backend, out);
++        if (run_whole_graph()) {
++            // as eval: such a test runs only if every node is supported
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
++                supported = supported && ggml_backend_supports_op(backend, t);
++            }
++        }
+ 
+         std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
+         std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+@@ -19606,7 +19613,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+             test_cases.end());
+     }
+ 
+-    if (mode == MODE_GRAD || mode == MODE_SUPPORT) {
++    if (mode == MODE_GRAD) {
+         test_cases.erase(std::remove_if(test_cases.begin(), test_cases.end(),
+             [](const std::unique_ptr<test_case> & tc) { return tc->run_whole_graph(); }),
+             test_cases.end());

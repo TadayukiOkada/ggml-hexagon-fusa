@@ -8,7 +8,7 @@ SUB              type=f16                     1e-6  same as ADD
 DIV              type=f16                     1e-6  same as ADD (1.22e-07 on 8 elements, EVK 2026-12-04; 99/99 in other runs)
 
 # Recorded on the llama.cpp v1.2.0 (7b923e60a) import (2026-12-16).
-# Note: the FWHT-1 patterns assume test-backend-ops field order (,n=...,k=... for MUL_MAT*; k=...,n=... for fused ops); reordering upstream fails safe.
+# Note: the FWHT-1 patterns assume test-backend-ops field order (,n=...,k=... for MUL_MAT, MUL_MAT_ID and MUL_MAT_ADD; ,m=...,n=...,k=... for MUL_MAT_FUSION; k=...,n=... for the other fused ops); reordering upstream fails safe.
 SWIGLU                type=f16                          1e-6  f16 fast sigmoid + rounding on small tensors: NMSE ~2-5e-7 vs 1e-7 threshold (new v1.2.0 f16 test cases)
 MUL_MAT_ID            type_a=bf16.*wide_range=1         any   BF16 weights are tiled to F16 for HMX, so |w| up to 1e5 overflows F16 (65504); real model weights are inside F16 range
 MUL_MAT_ID_FWHT0      type_a=bf16.*wide_range=1         any   BF16 weights are tiled to F16 for HMX, so |w| up to 1e5 overflows F16 (65504); real model weights are inside F16 range
@@ -19,3 +19,11 @@ MUL_MAT_ID            type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[
 MUL_MAT_ADD_RESIDUAL  type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        3e-3  same as MUL_MAT
 MUL_MAT_GLU           type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        7e-3  same as MUL_MAT; gate*up doubles the error (~0.0055)
 NORM_MUL_MAT          type=(q8_0|q6_K|f8_e4m3)\b.*,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*,n=([5-9]|[1-9][0-9]+)\b        7e-3  same as MUL_MAT; glu=1 ~0.0055
+MUL_MAT_FUSION        type=(q8_0|q6_K|f8_e4m3)\b.*,m=8,n=[0-9]+,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*with_gate=1        3e-2  same as MUL_MAT_GLU; 8 activation rows scatter most: median 0.006, p99 0.013, largest 0.0195 of 1395 (28 runs)
+MUL_MAT_FUSION        type=(q8_0|q6_K|f8_e4m3)\b.*,m=([5-9]|[1-9][0-9]+),n=[0-9]+,k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,}),.*with_gate=1        1e-2  same as MUL_MAT_GLU (largest 0.0069 of 246)
+MUL_MAT_FUSION        wtype=q8_0,n_embd=128,n_ff=256,n_tok=16\b      1e-2  same as MUL_MAT_GLU (largest 0.0069 of 26)
+MUL_MAT_ADD           type_a=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+),k=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})\b        4e-3  same as MUL_MAT (largest 0.0027 of 210)
+MUL_MAT_ID_SHARED     type=(q8_0|q6_K|f8_e4m3)\b.*,n=([5-9]|[1-9][0-9]+)\b        1.5e-2  same as MUL_MAT_GLU (largest 0.0074 of 56)
+
+GDN_PROLOGUE          head_count=        2e-6  rounding in most cases, also without the fusion: largest 8.7e-7 of 114, limit 1e-7
+RMS_NORM_MUL_ROPE     mul=1,rope=1,set_rows=1        1e-6  rounding: largest 2.8e-7 of 10 in 6 runs, limit 1e-7

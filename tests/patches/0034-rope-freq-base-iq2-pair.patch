@@ -1,0 +1,41 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 78c1352..5406db9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16963,6 +16963,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
+     }
+ 
++    // Dims and freq_base whose angle powers a chain of qf32 products gets wrong on Hexagon v73
++    for (auto [n, freq_base] : std::vector<std::pair<int, float>>{ {64, 2e6f}, {72, 5e6f}, {160, 1.5e5f}, {192, 1e6f}, {384, 3e6f}, {512, 5e5f}, {768, 1e4f} }) {
++        for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
++            test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {n, 4, 16, 1}, n, mode, 512, 1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, freq_base));
++        }
++        test_cases.emplace_back(new test_rope(GGML_TYPE_F16, {n, 4, 16, 1}, n, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, freq_base));
++        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {n, 4, 16, 1}, n, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, freq_base));
++    }
++
+     for (int v : { 0, 1, 2, 3, 16 }) {
+         for (int dim : { 0, 1, 2, 3, }) {
+             test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {11, 12, 13, 14}, 7, dim, v));
+@@ -17960,6 +17969,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // Two IQ2_XXS weights on one activation (one MUL_MAT_NX on Hexagon: no SWIGLU_CLAMP in the fused matmul),
++    // with enough rows for the HMX kernel, which decodes the weights with a table in VTCM
++    for (int64_t m : {5, 33, 64}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_XXS, GGML_GLU_OP_SWIGLU_CLAMP, m, 64, 512, false, 1, 1, false, false, true, false, {1, 1}));
++    }
++
+     for (bool b : {false, true}) {
+         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
+             true, 16, 8, b, false, true, false));
+@@ -18404,6 +18419,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_norm_mul_mat(type, 1024, 1056, n, 2, true));
+         }
+     }
++    test_cases.emplace_back(new test_norm_mul_mat(GGML_TYPE_IQ2_XXS, 1024, 1056, 70, 3, false)); // the norm and the IQ2_XXS table in VTCM
+ 
+     // LoRA fusion: single MUL_MAT+LoRA across base/LoRA dtypes, ranks, batch sizes, outputs, scales
+     for (ggml_type type_w : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F16}) {

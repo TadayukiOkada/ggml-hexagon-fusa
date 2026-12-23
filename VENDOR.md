@@ -139,6 +139,15 @@ a softcap then multiplies the error. Check it
 with `tests/htp/run-scale-sim.py --tanh-f16` (v73 simulator, all F16 inputs), the softcap 50 cases and the small
 input `TANH` case of `0032-tanh-f16.patch`, and `UNARY_SCALE_FUSION`; drop it when `--tanh-f16` reports that
 `hvx_vec_tanh_f16` would pass and the cases pass with it. F16 `GEGLU` still uses `hvx_vec_tanh_f16`.
+The ROPE angle powers (`hvx_rope_init_theta_powers`, one hook in `rope-ops.c`) use `htp_v73_rope_theta_powers`
+(`htp-v73-rope.h`, fork) below v79: upstream multiplies qf32 products by each other without rounding, which on v73
+gives wrong angles for some pairs of dims and `freq_base`. Check it with `tests/htp/run-scale-sim.py --rope-powers`
+(v73 simulator, the fork's function only) and the `freq_base` cases of `0034-rope-freq-base-iq2-pair.patch` on a
+device; drop it when those cases pass in a build without the hook.
+`hmx_w8a8_mm_nx_2d` has to load the IQ2_XXS table (`iq2xxs_lut_copy`) before its first round, not only in
+`hmx_w8a8_mm_nx_2d_vtcm_load` after a yield: the v1.2.0 merge lost that line, because the fork and upstream call it
+by different names. The IQ2_XXS cases of the same patch check it; after a merge run the whole-graph tests, which
+`0033-support-whole-graph.patch` puts on the list of `scripts/device-tests.sh`.
 `htp_v73_lower_block_int_roots` (`htp-v73-lower.h`, one hook in `htp-lower.cpp`) keeps integer-derived F32 tensors
 (`CPY` from `I32`/`I64`, `ARANGE`, and data-packing ops like `CONCAT`/`PAD`) out of F16 lowering so packed token IDs
 above 2048 are not rounded or clamped (`test-hexagon-lower` checks it).
