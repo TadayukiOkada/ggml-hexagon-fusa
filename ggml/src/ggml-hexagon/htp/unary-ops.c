@@ -19,6 +19,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "htp-v73-scale.h"
+#include "htp-v73-tanh.h"  // fork: accurate F16 tanh
 #include "htp-vtcm.h"
 #include "htp-trace.h"
 
@@ -3301,10 +3302,10 @@ static inline void unary_tanh_f16_aa(uint8_t * restrict dst, const uint8_t * res
 
     _Pragma("clang loop unroll(disable)")
     for (uint32_t i = 0; i < nvec; i++) {
-        vdst[i] = hvx_vec_tanh_f16(vsrc[i]);
+        vdst[i] = htp_v73_tanh_f16(vsrc[i]);
     }
     if (nloe) {
-        hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16), hvx_vec_tanh_f16(vsrc[nvec]));
+        hvx_vec_store_a(&vdst[nvec], nloe * sizeof(_Float16), htp_v73_tanh_f16(vsrc[nvec]));
     }
 }
 
@@ -3372,6 +3373,9 @@ static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
                                              HVX_Vector u_hi,
                                              HVX_Vector * restrict y_lo,
                                              HVX_Vector * restrict y_hi) {
+#if __HVX_ARCH__ == 73
+    htp_v73_tanh_pair_f16_f32(u_lo, u_hi, y_lo, y_hi);  // fork (htp-v73-tanh.h)
+#else
     const HVX_Vector c_two  = hvx_vec_splat_f32(2.0f);
     const HVX_Vector c_neg1 = hvx_vec_splat_f32(-1.0f);
     HVX_Vector in_lo = hvx_vec_clamp_sig_f16_f32(hvx_vec_mul_f32_f32(u_lo, c_two));
@@ -3380,6 +3384,7 @@ static inline void hvx_vec_tanh_pair_f16_f32(HVX_Vector u_lo,
     HVX_VectorPair sp = hvx_vec_f16_to_f32_shuff(s_f16);
     *y_lo = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_lo_W(sp), c_two), c_neg1);
     *y_hi = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_V_hi_W(sp), c_two), c_neg1);
+#endif
 }
 
 #define DEFINE_UNARY_SCALE_BIAS_FNS_EX(NAME, VEC_ATTR, VEC_FN, PAIR_F16_FN, F32_LOOP)                                  \

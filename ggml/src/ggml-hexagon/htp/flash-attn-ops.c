@@ -37,6 +37,7 @@
 #if __HVX_ARCH__ == 73
 #include "htp-v73-fa.h"  // fork: cached cmask scan across layers sharing mask->data
 #endif
+#include "htp-v73-tanh.h"  // fork: accurate tanh for the logit softcap
 
 // Must be multiple of 32
 #define FLASH_ATTN_BLOCK_SIZE (32 * 2)
@@ -1411,7 +1412,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
         HVX_Vector * restrict         out_P,
         float * restrict              out_ms) {
     if (factx->has_softcap) {
-        scores_f16 = hvx_vec_tanh_f16(scores_f16);
+        scores_f16 = htp_v73_tanh_f16(scores_f16);
         scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
     }
 
@@ -3939,10 +3940,10 @@ static inline void fa_softmax_impl(
                         HVX_Vector     v_s_row0  = Q6_V_lo_W(vp_s_drow);
                         HVX_Vector     v_s_row1  = Q6_V_hi_W(vp_s_drow);
 
-                        HVX_Vector t0   = hvx_vec_tanh_f16(v_s_row0);
+                        HVX_Vector t0   = htp_v73_tanh_f16(v_s_row0);
                         my_row_buf0[ci] = hvx_vec_mul_f16_f16(t0, v_cap);
 
-                        HVX_Vector t1   = hvx_vec_tanh_f16(v_s_row1);
+                        HVX_Vector t1   = htp_v73_tanh_f16(v_s_row1);
                         my_row_buf1[ci] = hvx_vec_mul_f16_f16(t1, v_cap);
                     }
                 } else {
@@ -4539,7 +4540,7 @@ static __attribute__((noinline)) void fa_w8a8_decode_s_quad_rows_cap(
         #pragma clang loop pipeline(disable) unroll(disable)
         for (size_t c = 0; c < kv_rows; c += 64) {
             const size_t ci = c / 64;
-            rb[ci] = hvx_vec_mul_f16_f16(hvx_vec_tanh_f16(rb[ci]), hvx_vec_splat_f16(cap));
+            rb[ci] = hvx_vec_mul_f16_f16(htp_v73_tanh_f16(rb[ci]), hvx_vec_splat_f16(cap));
         }
     }
 }

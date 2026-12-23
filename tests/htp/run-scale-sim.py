@@ -2,7 +2,8 @@
 """Build/run the exact F16 SCALE test (test-scale-f16.c) on the v73 ISA simulator.
 
 The golden corpus is s*x + 0 in IEEE F32 (round to nearest even) converted to F16 (RNE), which is
-what the CPU backend computes for SCALE with offset 0. SDK/tool locations are explicit arguments,
+what the CPU backend computes for SCALE with offset 0. --tanh-f16 instead checks the F16 tanh of
+htp-v73-tanh.h (test-tanh-f16.c) over all F16 inputs. SDK/tool locations are explicit arguments,
 never embedded in the repository. The compile database is from the HTP ExternalProject.
 """
 import argparse
@@ -55,6 +56,45 @@ def golden(out, n_random):
     return len(ss)
 
 
+def check_tanh_f16(path):
+    """All F16 inputs against tanh in F64: error bounds, |y| <= 1, odd symmetry, exact ends (NaN is not checked).
+
+    The kernel measures 2.18 ulp and 1.04e-3; the bounds leave room for small changes of the shared exp2.
+    Also says whether hvx_vec_tanh_f16 would pass, in which case the fork's function can go."""
+    x = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float64)
+    new, pair, old = np.fromfile(path, np.uint16).reshape(3, 65536)
+    fin = np.isfinite(x)
+    ref = np.tanh(x[fin])
+    ulp = np.spacing(np.abs(ref).astype(np.float16)).astype(np.float64)
+    err = {}
+    for name, bits in (("tanh (fork)", new), ("tanh pair (fork)", pair), ("hvx_vec_tanh_f16", old)):
+        d = np.abs(bits.view(np.float16).astype(np.float64)[fin] - ref)
+        near0 = np.abs(x[fin]) < 0.03
+        err[name] = (d.max(), (d / ulp).max(), np.sqrt(np.mean(d[near0] ** 2)))
+        print("BENCH %-22s max error %.2e, %.2f ulp; rms for |x| < 0.03 %.1e" % (name, *err[name]))
+
+    def problems(name, y):
+        e_abs, e_ulp, _ = err[name]
+        bad = []
+        if not (e_ulp <= 2.5 and e_abs <= 1.2e-3):
+            bad.append("error bound")
+        if not np.all((y[~np.isnan(x)] & 0x7fff) <= 0x3c00):
+            bad.append("|y| > 1")
+        if not np.array_equal(y[:0x7c01] ^ 0x8000, y[0x8000:0xfc01]):
+            bad.append("odd symmetry")
+        if [int(y[i]) for i in (0x0000, 0x8000, 0x7c00, 0xfc00)] != [0x0000, 0x8000, 0x3c00, 0xbc00]:
+            bad.append("zero/infinity")
+        return bad
+
+    print("BENCH hvx_vec_tanh_f16 would", "fail: " + ", ".join(b) if (b := problems("hvx_vec_tanh_f16", old)) else "pass")
+    bad = problems("tanh (fork)", new)
+    if [i for i in np.where(~np.isnan(x) & (new != pair))[0] if i != 0x8000] or (pair[0x8000] & 0x7fff):
+        bad.append("the pair form differs")  # -0 may become +0: qf32 has no signed zero
+    if bad:
+        raise RuntimeError("tanh-f16: " + ", ".join(bad))
+    print("PASS tanh-f16: all F16 inputs")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sdk", required=True, type=Path)
@@ -66,6 +106,7 @@ def main():
     ap.add_argument("--bench", action="store_true", help="also run bench-scale-f16 (cycle counts)")
     ap.add_argument("--bench-only", action="store_true")
     ap.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
+    ap.add_argument("--tanh-f16", action="store_true", help="only run the F16 tanh test (test-tanh-f16)")
     args = ap.parse_args()
     out, sdk = args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -75,13 +116,15 @@ def main():
     flags = entry.get("arguments") or shlex.split(entry["command"])
     flags = [x for x in flags if not x.startswith("-flto")]
     cwd = entry.get("directory")
-    if not args.bench_only and not args.f32:
+    if not args.bench_only and not args.f32 and not args.tanh_f16:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
     (out / "osam.cfg").write_text(f"{sdk}/rtos/qurt/computev73/debugger/lnx64/qurt_model.so\n")
     runner = next((sdk / "libs/run_main_on_hexagon/ship").glob("hexagon_*_v73/run_main_on_hexagon_sim"))
-    if args.f32:
+    if args.tanh_f16:
+        names = ["test-tanh-f16"]
+    elif args.f32:
         names = ["test-scale-f32"]
     elif args.bench_only:
         names = ["bench-scale-f16"]
@@ -110,6 +153,8 @@ def main():
         for line in text.splitlines():
             if line.startswith(("PASS ", "BENCH ", "known ")):
                 print(line, flush=True)
+    if args.tanh_f16:
+        check_tanh_f16(out / "tanh-f16.bin")
 
 if __name__ == "__main__":
     main()
