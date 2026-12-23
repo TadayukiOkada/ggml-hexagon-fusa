@@ -37,6 +37,10 @@ if [ "$tool" = "test-backend-ops-hex" ]; then
     if [ "$sub" = "support" ]; then
         echo "  ADD(type=f32): SUPPORTED"
         echo "  SIN(type=f32): NOT SUPPORTED"
+        [ "{mode}" = "no_whole_graph" ] || echo "  MUL_MAT_FUSION(type=q8_0): SUPPORTED"
+        echo "  MUL_MAT_GLU(type=q8_0): SUPPORTED"
+        echo "  ggml_internal_fake(ne=[1,1,1,1]): SUPPORTED"
+        [ "{mode}" != "support_crash" ] || exit 139
         exit 0
     fi
     op=""
@@ -97,11 +101,18 @@ exit 0
         out_ok = os.path.join(self.d, "out_ok")
         env = dict(os.environ, TEST_PAUSE="0")
         env.pop("GGML_HEXAGON_MM_FWHT", None)
+        # a sleep that only records: no pause after SIN, which has no supported case
+        slept, bindir = os.path.join(self.d, "slept"), os.path.join(self.d, "bin")
+        os.makedirs(bindir)
+        write(os.path.join(bindir, "sleep"), f'#!/bin/sh\necho "$1" >> "{slept}"\n')
+        os.chmod(os.path.join(bindir, "sleep"), 0o755)
         r_ok = subprocess.run(
             ["sh", os.path.join(SCRIPTS, "device-tests.sh"), pkg_ok, out_ok, "--ops"],
-            env=env, capture_output=True, text=True,
+            env=dict(env, TEST_PAUSE="7", PATH=bindir + os.pathsep + env["PATH"]), capture_output=True, text=True,
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("test SIN rc=1", r_ok.stdout)
+        self.assertFalse(os.path.exists(slept))
         for name, fwht in (("MUL_MAT_GLU_FWHT0", "0"), ("MUL_MAT_GLU", "unset")):
             with open(os.path.join(out_ok, f"test_{name}.log"), encoding="utf-8") as f:
                 log = f.read()
@@ -116,6 +127,21 @@ exit 0
             env=env, capture_output=True, text=True,
         )
         self.assertNotEqual(r_crash.returncode, 0)
+
+    def test_device_tests_ops_runs_whole_graph_tests(self):
+        env = dict(os.environ, TEST_PAUSE="0")
+        for mode, rc in (("pass", 0), ("no_whole_graph", 1), ("support_crash", 1)):
+            pkg, out = os.path.join(self.d, "pkg_" + mode), os.path.join(self.d, "out_" + mode)
+            self._make_fake_pkg(pkg, mode=mode)
+            r = subprocess.run(["sh", os.path.join(SCRIPTS, "device-tests.sh"), pkg, out, "--ops"],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+            with open(os.path.join(out, "summary.txt"), encoding="utf-8") as f:
+                summary = f.read()
+            for op in ("MUL_MAT_FUSION", "MUL_MAT_FUSION_FWHT0", "ggml_internal_fake"):
+                self.assertEqual(f"test {op} rc=0" in summary, rc == 0, summary)
+            self.assertEqual("lists no whole-graph tests" in summary, mode == "no_whole_graph", summary)
+            self.assertEqual("the support run failed" in summary, mode == "support_crash", summary)
 
     def test_target_suite_stops_on_ops_verdict_failure(self):
         sdir = self._stage_scripts(self.d)

@@ -6,6 +6,7 @@
 
 import contextlib
 import io
+import math
 import os
 import sys
 import tempfile
@@ -122,6 +123,17 @@ class VerdictTest(unittest.TestCase):
                              logs={n: log for n, r in zip(names, rows) if r == fail})
             self.assertEqual(self.run_verdict("--ops", d, "--known", known), expected, self.output)
         self.assertIn("MUL_MAT_FWHT0: MUL_MAT(", self.output)
+
+    def test_failing_cases_takes_the_worst_of_several_nodes(self):
+        log = os.path.join(self.d, "nodes.log")
+        for text, expected in (
+                ("[MUL_MAT] ERR = 0.002000000 > 0.000500000", 0.002),
+                ("[MUL_MAT] ERR = 0.002000000 > 0.000500000   [ADD] ERR = 0.030000000 > 0.000500000", 0.03),
+                ("[MUL_MAT] ERR = 0.002000000 > 0.000500000   [ADD] NaN at index 3 (HTP0=nan CPU=1.0)", math.inf),
+                ("[MUL_MAT] ERR = 0.002000000 > 0.000500000 tensor byte mismatch: sentinel_1", math.inf)):
+            for op in ("MUL_MAT_FUSION", "ggml_internal_op"):
+                write(log, f"{text}   {op}(type=q8_0,m=8): FAIL\nFailing tests:\n  {op}(type=q8_0,m=8)\n")
+                self.assertEqual(verdict.failing_cases(log), ([f"{op}(type=q8_0,m=8)"], {f"{op}(type=q8_0,m=8)": expected}))
 
     def test_ops_no_supported_cases_requires_matching_inventory(self):
         log = "0/0 tests passed\nno test case ran: the selected test cases are not supported\n"

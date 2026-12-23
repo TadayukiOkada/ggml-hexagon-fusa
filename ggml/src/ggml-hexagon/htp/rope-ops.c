@@ -15,6 +15,7 @@
 #include "htp-ops.h"
 #include "htp-tensor.h"
 #include "rope-ops.h"
+#include "htp-v73-rope.h"
 
 // Redefined the rope type constants as we can't include ggml.h
 #define HTP_ROPE_TYPE_NORMAL 0
@@ -1137,6 +1138,9 @@ done:
 }
 
 static inline void hvx_rope_init_theta_powers(float * dst, float theta_scale) {
+#if __HVX_ARCH__ < 79
+    htp_v73_rope_theta_powers(dst, theta_scale);  // not in upstream: the qf32 chain below loses precision
+#else
     static const int32_t lane_idx[32] __attribute__((aligned(128))) = {
          0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
         16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
@@ -1156,6 +1160,7 @@ static inline void hvx_rope_init_theta_powers(float * dst, float theta_scale) {
     }
 
     hvx_vmemu(dst) = Q6_Vsf_equals_Vqf32(v);
+#endif
 }
 
 static int execute_op_rope(struct htp_ops_context * octx) {
