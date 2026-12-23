@@ -20,6 +20,7 @@
 #include "hmx-fa-fp16-kernels.h"
 #include "hmx-queue.h"
 #include "gated-delta-net-ops.h"
+#include "htp-v73-gdn.h"
 
 struct htp_gdn_context;
 
@@ -3011,6 +3012,11 @@ static __attribute__((noinline)) void gdn_hvx_phase5(
     const __fp16 * restrict o_inter     = head->o_inter_tiles;
     const __fp16 * restrict o_intra     = head->o_intra_tiles;
 
+#if __HVX_ARCH__ < 79
+    if (dst_is_f16) {  // fork: replaces the F16 branch below, whose qf16 arithmetic loses small values
+        htp_v73_gdn_store_out_f16((__fp16 *) head->o_buf[curr_buf], o_inter, o_intra, S_v, vscale_hf);
+    } else
+#endif
     if (dst_is_f16) {
         __fp16 * restrict o_out = (__fp16 *) head->o_buf[curr_buf];
 
