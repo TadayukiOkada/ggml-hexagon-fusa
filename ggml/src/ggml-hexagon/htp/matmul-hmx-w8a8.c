@@ -2568,6 +2568,9 @@ int hmx_w8a8_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_
     float   * vtcm_norm       = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_norm, pre.norm_w != NULL);
     htp_mm_act_preop_load(&pre, octx->ctx->dma[0], vtcm_norm, vtcm_f32_act);
 
+    if (L.lut_bytes > 0) {
+        iq2xxs_lut_copy(base + L.off_lut);
+    }
 
     int m_start = 0;
     int m_rows  = m;
