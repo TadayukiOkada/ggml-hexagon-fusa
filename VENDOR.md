@@ -144,6 +144,12 @@ The ROPE angle powers (`hvx_rope_init_theta_powers`, one hook in `rope-ops.c`) u
 gives wrong angles for some pairs of dims and `freq_base`. Check it with `tests/htp/run-scale-sim.py --rope-powers`
 (v73 simulator, the fork's function only) and the `freq_base` cases of `0034-rope-freq-base-iq2-pair.patch` on a
 device; drop it when those cases pass in a build without the hook.
+The F16 result of `GATED_DELTA_NET` on HMX (`gdn_hvx_phase5`, one hook in `gated-delta-net-ops.c`) uses
+`htp_v73_gdn_store_out_f16` (`htp-v73-gdn.h`, fork) below v79: upstream adds and scales in qf16, which flushes
+values below 2^-14 and cost Qwen3.5-0.8B 1 to 3 % of perplexity on v73. Check it with `tests/htp/run-scale-sim.py
+--gdn-out` (v73 simulator, the fork's function and a copy of upstream's arithmetic) and the `norm_mag` cases of
+`0035-gdn-f16-result.patch` on a device; drop it when those cases pass in a build without the hook. The hook hides
+upstream's F16 branch below v79: when a merge changes that branch, compare it with `htp-v73-gdn.h`.
 `hmx_w8a8_mm_nx_2d` has to load the IQ2_XXS table (`iq2xxs_lut_copy`) before its first round, not only in
 `hmx_w8a8_mm_nx_2d_vtcm_load` after a yield: the v1.2.0 merge lost that line, because the fork and upstream call it
 by different names. The IQ2_XXS cases of the same patch check it; after a merge run the whole-graph tests, which

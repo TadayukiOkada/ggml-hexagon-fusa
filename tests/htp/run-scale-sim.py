@@ -3,8 +3,9 @@
 
 The golden corpus is s*x + 0 in IEEE F32 (round to nearest even) converted to F16 (RNE), which is
 what the CPU backend computes for SCALE with offset 0. --tanh-f16 instead checks the F16 tanh of
-htp-v73-tanh.h (test-tanh-f16.c) over all F16 inputs, and --rope-powers the ROPE angle powers of
-htp-v73-rope.h (test-rope-powers.c). SDK/tool locations are explicit arguments,
+htp-v73-tanh.h (test-tanh-f16.c) over all F16 inputs, --rope-powers the ROPE angle powers of
+htp-v73-rope.h (test-rope-powers.c), and --gdn-out the F16 result of GATED_DELTA_NET of
+htp-v73-gdn.h (test-gdn-out.c). SDK/tool locations are explicit arguments,
 never embedded in the repository. The compile database is from the HTP ExternalProject.
 """
 import argparse
@@ -115,6 +116,45 @@ def check_rope_powers(path, scales):
     print("PASS rope-powers: all scales")
 
 
+def gdn_inputs():
+    """The two terms in tiles of 32 x 32 values, 64 calls of 64 x 128: random and nearly cancelling, 1e-5 to 2e4."""
+    r = np.random.default_rng(1223)
+    size = (64, 64 * 128)
+    mag = np.repeat(np.array([1e-5, 1e-4, 1e-3, 1e-2, 1.0, 1e2, 1e3, 2e4]), 8)[:, None]
+    a = np.clip(r.normal(size=size) * mag, -65504, 65504)
+    b = np.where((np.arange(64) % 2 == 0)[:, None], r.normal(size=size) * mag, -a * (1 + 0.02 * r.normal(size=size)))
+    return np.stack([a, np.clip(b, -65504, 65504)]).astype(np.float16)
+
+
+def check_gdn_out(path):
+    """scale * (a + b) in F64 (exact), with the F16 value of the scale. The fork must return one of the nearest F16 values."""
+    x = gdn_inputs().astype(np.float64)
+    y = np.fromfile(path, np.float16).reshape(3, 64, -1)
+
+    def rows(t, s_v):  # tiles hold rows in pairs, values interleaved; the output holds 64 rows of s_v
+        return t[:, :64 * s_v].reshape(64, 2, s_v // 32, 16, 32, 2).transpose(0, 1, 3, 5, 2, 4).reshape(64, -1)
+
+    total = x[0] + x[1]
+    ref = total * float(np.float16(np.float32(0.08838834764831845)))
+    bad = False
+    for name, got, want in (("fork, S_v 128", y[0], rows(ref, 128)), ("fork, S_v 64", y[2, :, :64 * 64], rows(total * 0.125, 64)),
+                            ("upstream's qf16", y[1], ref)):
+        once = want.astype(np.float16)
+        got = got.astype(np.float64)
+        ulp = np.spacing(np.abs(once)).astype(np.float64)
+        # a tie may go either way, also when a much smaller term, which qf32 drops, decides it
+        wrong = ~(np.abs(got - want) <= np.abs(once - want) + 1e-3 * ulp)
+        with np.errstate(invalid="ignore", over="ignore"):
+            nmse = ((got - want) ** 2).sum(1) / (want ** 2).sum(1)
+            print("BENCH gdn out %-16s %d of %d not the nearest, max %.3g ulp, NMSE by size (random) %s, %.2f %% lost"
+                  % (name, wrong.sum(), wrong.size, np.nanmax(np.abs(got - want) / ulp), " ".join("%.0e" % v for v in nmse[::8]),
+                     100 * ((got == 0) & (once != 0)).mean()))
+        bad |= name.startswith("fork") and bool(wrong.any())
+    if bad:
+        raise RuntimeError("gdn-out: not the nearest F16 value")
+    print("PASS gdn-out: one rounding")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sdk", required=True, type=Path)
@@ -128,6 +168,7 @@ def main():
     ap.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
     ap.add_argument("--tanh-f16", action="store_true", help="only run the F16 tanh test (test-tanh-f16)")
     ap.add_argument("--rope-powers", action="store_true", help="only run the ROPE angle power test (test-rope-powers)")
+    ap.add_argument("--gdn-out", action="store_true", help="only run the GATED_DELTA_NET F16 result test (test-gdn-out)")
     args = ap.parse_args()
     out, sdk = args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -137,7 +178,7 @@ def main():
     flags = entry.get("arguments") or shlex.split(entry["command"])
     flags = [x for x in flags if not x.startswith("-flto")]
     cwd = entry.get("directory")
-    if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers:
+    if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers and not args.gdn_out:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
@@ -146,6 +187,9 @@ def main():
     if args.rope_powers:
         names = ["test-rope-powers"]
         rope_scales().tofile(out / "rope-scales.bin")
+    elif args.gdn_out:
+        names = ["test-gdn-out"]
+        gdn_inputs().tofile(out / "gdn-in.bin")
     elif args.tanh_f16:
         names = ["test-tanh-f16"]
     elif args.f32:
@@ -181,6 +225,8 @@ def main():
         check_tanh_f16(out / "tanh-f16.bin")
     if args.rope_powers:
         check_rope_powers(out / "rope-powers.bin", rope_scales())
+    if args.gdn_out:
+        check_gdn_out(out / "gdn-out.bin")
 
 if __name__ == "__main__":
     main()
