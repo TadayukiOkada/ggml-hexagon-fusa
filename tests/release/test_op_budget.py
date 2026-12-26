@@ -7,6 +7,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +24,86 @@ def run(text, *args):
 
 
 class OpBudgetYieldsTest(unittest.TestCase):
+    RESOURCE = ("ggml-hex: HTP0 profile-resource session response-max-us {response} requests {requests} "
+                "pending-us {pending} hold-max-us 80000 releases 2\n")
+    LONG_FA = FA.format(usec=80000, tail=" yields 0")
+
+    def test_multi_head_layout_keeps_tag_and_yields(self):
+        text = FA.format(usec=100, tail=" pmu [1,2,3,4,5,6,7,8] yields 2").replace(
+            "vtcm 8283776", "vtcm 644736 plan_bc 256 plan_blocks 17 "
+            "dsp_mh_bc 512 dsp_mh_blocks 9 dsp_mh_vtcm 3577344")
+        r = run(text, "--fail", "--min-yields", "FLASH_ATTN_EXT:hmx-pipe=2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_response_budget_independent_of_op_time(self):
+        text = self.LONG_FA + self.RESOURCE.format(response=60000, requests=1, pending=0)
+        self.assertEqual(run(text, "--fail").returncode, 0)
+        r = run(text, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("response-max-us 60000", r.stdout)
+
+    def test_response_budget_repeated_counters_and_pending_peak(self):
+        done = self.RESOURCE.format(response=24999, requests=1, pending=0)
+        r = run(self.LONG_FA + done*2, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("requests 1,", r.stdout)
+        pending = self.RESOURCE.format(response=0, requests=0, pending=25001)
+        r = run(self.LONG_FA + pending + done, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pending-max-us 25001", r.stdout)
+
+    def test_contention_strict_boundary_and_diagnostics(self):
+        for response, pending in [(25000, 0), (1, 25000)]:
+            record = self.RESOURCE.format(response=response, requests=1, pending=pending)
+            r = run(record + self.LONG_FA, "--fail", "--response-budget-ms", "25")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("over budget", r.stdout)
+        r = run("HTP0 profile-resource broken\n" + self.LONG_FA, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("malformed profile-resource", r.stdout)
+        self.assertNotIn("no profile-op", r.stderr)
+
+    def test_contention_keeps_later_diagnostics(self):
+        ok = self.RESOURCE.format(response=1, requests=1, pending=0)
+        late = self.RESOURCE.format(response=30000, requests=1, pending=0).replace("HTP0", "HTP1")
+        text = ok + "HTP0 profile-resource truncated\n" + late + self.LONG_FA
+        for options, status in [(("--fail",), 1), ((), 0)]:
+            r = run(text, "--response-budget-ms", "25", *options)
+            self.assertEqual(r.returncode, status)
+            self.assertIn("stdin:2: malformed profile-resource", r.stdout)
+            self.assertIn("HTP1: over budget", r.stdout)
+            self.assertIn("FLASH_ATTN_EXT", r.stdout)
+        # Concatenated resource records on one line must not hide a trailing violation or truncation.
+        merged = ok.rstrip("\n") + " " + late
+        r = run(merged + self.LONG_FA, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("HTP1: over budget", r.stdout)
+        r = run(ok.rstrip("\n") + " HTP1 profile-resource truncated\n" + self.LONG_FA,
+                "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("malformed profile-resource", r.stdout)
+
+    def test_missing_file_keeps_later_diagnostics(self):
+        with tempfile.TemporaryDirectory() as root:
+            later = os.path.join(root, "later.log")
+            with open(later, "w") as f:
+                f.write(self.LONG_FA)
+            r = run("", os.path.join(root, "missing.log"), later)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("missing.log", r.stdout)
+            self.assertIn("FLASH_ATTN_EXT", r.stdout)
+
+    def test_response_budget_requires_measurement_on_each_device(self):
+        zero = self.RESOURCE.format(response=0, requests=0, pending=0)
+        ok = self.RESOURCE.format(response=1, requests=1, pending=0)
+        for extra in ("", zero, ok.replace("HTP0", "HTP1:0"), ok + "HTP0 profile-resource truncated\n"):
+            with self.subTest(extra=extra):
+                r = run(self.LONG_FA + extra, "--fail", "--response-budget-ms", "25")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("!!", r.stdout)
+        for limit in ("nan", "inf", "0", "-1"):
+            self.assertEqual(run(self.LONG_FA + ok, "--response-budget-ms", limit).returncode, 2)
+
     def test_sums_yields_per_group(self):
         text = MM.format(usec=900, tail=" yields 2") + MM.format(usec=800, tail=" yields 1") + \
             FA.format(usec=500, tail=" yields 0")

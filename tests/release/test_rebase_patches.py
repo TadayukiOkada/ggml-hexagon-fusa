@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "..", "scripts", "rebase-patches.sh")
@@ -72,7 +73,7 @@ class RebasePatchesTest(unittest.TestCase):
         self.run_script("start", "sub", "patches", new, self.work)
         r = self.run_script("export", self.work)
         self.assertIn("same lines as before", r.stdout)
-        patch = open(os.path.join(self.top, "patches/0001-h.patch")).read()
+        patch = Path(self.top, "patches/0001-h.patch").read_text()
         self.assertIn("+int h(void) {", patch)
 
     def test_union_conflict(self):
@@ -83,7 +84,7 @@ class RebasePatchesTest(unittest.TestCase):
         self.assertNotEqual(self.run_script("continue", self.work, check=False).returncode, 0)
         self.run_script("continue", self.work, "--union")
         r = self.run_script("export", self.work)
-        a = open(os.path.join(self.work, "repo", "a.c")).read()
+        a = Path(self.work, "repo", "a.c").read_text()
         self.assertEqual(a, "int f(void) {\n    return 1;\n}\n\nint u(void) {\n    return 4;\n}\n\n"
                             "int h(void) {\n    return 3;\n}\n\nint g(void) {\n    return 2;\n}\n")
 
@@ -93,7 +94,7 @@ class RebasePatchesTest(unittest.TestCase):
         self.run_script("start", "sub", "patches", new, self.work, check=False)
         self.run_script("continue", self.work, "--union")
         repo = os.path.join(self.work, "repo")
-        a = open(os.path.join(repo, "a.c")).read().replace("int h(void) {\n    return 3;\n}\n", "int h(void) {\n    return 3;\n")
+        a = Path(repo, "a.c").read_text().replace("int h(void) {\n    return 3;\n}\n", "int h(void) {\n    return 3;\n")
         self.write(repo, "a.c", a)
         sh("git", "commit", "-q", "--amend", "-a", "--no-edit", cwd=repo)
         r = self.run_script("export", self.work, check=False)

@@ -131,6 +131,24 @@ logs it (`ggml-hex: HTP0 build ...`).
   runs on the target: per-op tests against the CPU, the long single ops with
   `GGML_HEXAGON_PROFILE=1`, the tensor metadata check, the check that a row of a
   2 to 4 row matmul has the bits of the row computed alone, and `llama-bench`.
+- `test-hexagon-repack` checks the host weight conversion without opening a
+  DSP session. It compares every byte with the whole-matrix packer at row
+  and chunk boundaries, including partial tiles and multi-slice weights.
+  It checks which packing path ran and unpacks lossless test inputs.
+  On native Linux, build with `-DGGML_HEXAGON_STUB=ON -DLLAMA_BUILD_TESTS=ON`
+  and run `ctest --test-dir <build> -R '^hexagon-repack'`. The failure test
+  checks scratch allocation, each worker launch, and backend `graph_optimize` /
+  `graph_compute` OOM recovery in a separate test executable.
+- Run `test-hexagon-split-state`, `test-hexagon-split-norm`,
+  `test-hexagon-index-split`, and `test-hexagon-profile` on the target.
+  They split graphs at evaluation callbacks and check the tensors read after
+  each split, index-scale lowering across splits, and asynchronous profile label
+  stability. The state test covers shared and private views of normalization
+  and matrix product results, reuse of convolution input storage, Q/K views,
+  V-range views across splits, recurrent state gather and the state copied out
+  of Gated Delta Net. It also checks both branches of the unsplit graphs.
+  Set `GGML_HEXAGON_PROFILE=1` to inspect the fused operations and
+  `GGML_HEXAGON_OPFUSION=0` for the unfused control.
 - `test-hexagon-metadata` (`--leak`, seconds) allocates graphs again and again with
   views of a weight, of a KV-cache-like tensor and scratch views, checks the
   results, and fails if the backend's tensor metadata of a buffer grows.
@@ -166,6 +184,37 @@ with VTCM/HMX maxima since the session opened (not per batch).
 `response-max-us` (release request to release) is the delay a waiting self-test
 or peer sees; `hold-max-us` also counts holds nobody asked to end, so it can be
 as long as a whole batch.
+
+For a run with a competing VTCM client, use
+`scripts/op-budget.py --fail --response-budget-ms 25 profile.log` or
+`scripts/verdict.py --contention profile.log --probe-ms 25`.
+Use one run per log. Each profiled device must report a served request.
+Both the maximum response and the greatest pending age must be strictly below
+the limit (25,000 us fails at 25 ms), including for ops with internal yields.
+Keep the external latency probe to cover requests outside the recorded batches.
+
+When a graph first uses an eligible weight, the host converts it in place.
+For dense 2D Q4_0, Q6_K, Q8_0 and F16 weights, temporary copies are
+limited to 8 MiB in total if 128 rows fit. Above 128 KiB each worker
+copies 32 rows at a time for Q4_0 and Q8_0, whose row sizes stay unchanged.
+The caller allocates scratch for all workers before modifying any rows.
+If a thread cannot start, the caller packs the remaining ranges while
+the existing workers finish their own tiles.
+Large Q6_K and F16 weights are packed from the end so expanding Q6_K
+tiles cannot overwrite unread rows. Other shapes and formats keep the
+whole-tensor copy.
+
+Fusion checks the original graph use counts before dropping a shared
+intermediate. In particular, the state tail of Gated Delta Net can go
+directly to its destination only when the copy is its sole reader.
+Other readers of the score prefix can still use the fused operation.
+
+On v73, a broadcast RMS normalization followed by an in-place NEOX RoPE
+can keep the rounded F16 rows in VTCM. This path requires 128 elements
+per head, 4 or 16 heads, 512 tokens and four HVX workers. A pending
+release between operations writes the rows back before yielding. A
+separate W8A8 SwiGLU path packs full 32-by-64 output blocks directly
+for the 512-row, 2048-to-7680 Q4_0 projection.
 
 Each session keeps the last `GGML_HEXAGON_GRAPH_CACHE` (default 4, at least 1)
 prepared graphs: weight repack, fusion, kernel parameters and lowering are done
@@ -214,6 +263,34 @@ that op gave VTCM/HMX away because another client asked. `scripts/op-budget.py`
 sums them per op group, and `--min-yields OP=N` checks that a run really
 released inside the named ops.
 
+On v73 with in-op yields, an F16 `PAD` with all padding widths zero can
+still pack a strided view. When the two inner dimensions are dense and the
+copy fits the DMA layout checks, the DSP transfers up to 512 KiB at a time.
+It completes each transfer before checking for a release request. The host
+profile still shows the original PAD plan.
+
+On v73 with in-op yields, `GELU_ERF` with F16 input and output checks
+for release requests after roughly 512 KiB of input. Each round handles
+whole rows across the workers. At width 1,024 with four workers this
+gives 256 rows per round. The arithmetic and VTCM allocation stay the same.
+
+On v73 with in-op yields, pipelined W8A8 matrix products whose first
+weight is Q8_0 can release VTCM before starting the first HMX task.
+During the first attempt, each worker checks for a release request
+after receiving a four-row input step. It drains any prefetched input
+and auxiliary data before stopping. The coordinator waits for all
+workers, drains any prefetched weight, then yields and packs the input
+again on reacquisition. Each row block can take this early exit only
+once. Further requests use the normal chunk boundaries.
+
+For `FLASH_ATTN_EXT`, the kernel label, `vtcm` (bytes), `plan_bc` (KV columns
+per block) and `plan_blocks` describe the host plan. During decode the DSP
+can process several KV heads together and choose a different block width.
+When that path runs, `dsp_mh_bc`, `dsp_mh_blocks` and `dsp_mh_vtcm` report
+its chosen width, block count before mask skipping and scratch layout size
+in bytes for the current query rows. These fields do not measure memory
+traffic. The DSP omits them if the layout cannot fit the profile record.
+
 The DSP main thread's timed queue wait sometimes returns QuRT's own timeout
 code (`QURT_ETIMEDOUT`, 47) instead of `AEE_EEXPIRED`; the thread took it for a
 failure and stopped, and the host then waited forever for its next batch (seen
@@ -251,6 +328,15 @@ keys; SOFT_MAX by element count, in builds without
 `unknown` (the kernel parameter checks of the op reject it: a type, shape,
 layout or VTCM size the kernels do not cover).
 
+## Benchmark output reservation
+
+The v73 FuSa build of `llama-bench` reserves one logits row for ordinary prompt
+and generation runs. Both request only the last token's output. This keeps the
+input microbatch intact and reduces pressure on the 32-bit DMA address space.
+Embedding runs retain the upstream reservation. Applications using the llama API
+can set `n_outputs_max` to the maximum number of rows they request per microbatch.
+Allow enough rows for all requested logits, including those used for scoring.
+
 ## KV cache formats
 
 Flash Attention accepts independently selected K and V caches in `f16`, `q8_0`,
@@ -265,11 +351,10 @@ are supported too. Quantized head dimensions must be multiples of 32.
     --spec-type draft-simple -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q4_0
 ```
 
-For FP8 evaluation, configure with `-DGGML_HEXAGON_EXPERIMENTAL_FP8_KV=ON` and use
-`f8_e4m3`. The pinned llama.cpp has FP8 kernels but omits this type from its CLI
-whitelists; this option compiles copies of the common argument parser and benchmark
-parser with FP8 exposed, leaving the submodule unchanged. FP8 uses the upstream
-saturating conversion, with maximum magnitude 448 and no per-block scale.
+Both the common CLI and `llama-bench` accept `f8_e4m3` directly. The former
+`GGML_HEXAGON_EXPERIMENTAL_FP8_KV` option remains a no-op for older build scripts.
+FP8 uses the upstream saturating conversion, with maximum magnitude 448 and no
+per-block scale.
 
 The upstream graph applies Hadamard rotation to quantized K/V for eligible head
 dimensions. FP8 is a floating-point type and does not trigger that rotation. This
@@ -326,6 +411,11 @@ context 512, 32 chunks; `llama-bench` pp512 in tokens/s):
 | Qwen3.5-0.8B | 0.0157 / 0.0073 | 3370 / 3132 |
 | LFM3-1.7B | 0.0258 / 0.0130 | 3251 / 2814 |
 | Gemma-4-E2B | 0.0269 / 0.0123 | 3378 / 2964 |
+
+On v73, Q8_0 weight conversion with FWHT uses one rounded, saturating shift per vector.
+The shift rounds ties toward positive infinity, including negative ties. Run the v73 ISA
+simulator with `tests/htp/run-scale-sim.py --q8-fwht` to compare tiles, sums and L1 norms
+against the generic conversion.
 
 ## Flash attention with Q8_0 caches
 

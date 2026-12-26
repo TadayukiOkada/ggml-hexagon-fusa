@@ -56,6 +56,7 @@
 #include "ggml-quants.h"
 #include "htp-opnode.h"
 #include "htp/htp-ops.h"
+#include "htp/htp-fa-profile.h"
 #include "htp/htp-vtcm.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
@@ -231,7 +232,7 @@ static const char * htp_event_name(uint16_t id) {
     }
 }
 
-static void ggml_hexagon_dump_op_prof(const char * sess_name, const htp_opnode & node, const htp_prof_desc & pd) {
+static void ggml_hexagon_dump_op_prof(const char * sess_name, const std::string & label, const htp_prof_desc & pd) {
     if (!opt_profile) return;
 
     uint32_t op_usec = pd.usecs;
@@ -245,10 +246,16 @@ static void ggml_hexagon_dump_op_prof(const char * sess_name, const htp_opnode &
                 pmu[0], pmu[1], pmu[2], pmu[3], pmu[4], pmu[5], pmu[6], pmu[7]);
     }
 
+    char mh_str[96] = "";
+    if (pd.opcode == HTP_OP_FLASH_ATTN_EXT && pd.reserved) {
+        const auto mh = htp_fa_mh_profile_unpack(pd.reserved);
+        snprintf(mh_str, sizeof(mh_str), " dsp_mh_bc %u dsp_mh_blocks %u dsp_mh_vtcm %u", mh.bc, mh.blocks, mh.bytes);
+    }
+
     float mhz = op_usec > 0 ? (float) op_cycles / op_usec : 0.0f;
     // yields: times the op gave VTCM/HMX away on request. Last, so parsers of the fields before it still match.
-    GGML_LOG_DEBUG("ggml-hex: %s profile-op %s|usec %u cycles %u start %u mhz %.1f%s yields %u\n",
-                   sess_name, htp_format_op(node, HTP_OPFMT_PROF).c_str(), op_usec, op_cycles, pd.cycles_start, mhz, pmu_str,
+    GGML_LOG_DEBUG("ggml-hex: %s profile-op %s%s|usec %u cycles %u start %u mhz %.1f%s yields %u\n",
+                   sess_name, label.c_str(), mh_str, op_usec, op_cycles, pd.cycles_start, mhz, pmu_str,
                    pd.yields);
 }
 
@@ -1475,6 +1482,7 @@ struct ggml_hexagon_opbatch {
     ggml_hexagon_session*      sess;
 
     std::vector<htp_opnode>    ops;       // htp_opnode of ops
+    std::vector<std::string>   profile_labels;
     std::vector<htp_buf_desc>  h_bufs;    // htp buffer descriptors
     std::vector<htp_tensor>    h_tens;    // htp tensor descriptors
     std::vector<htp_op_desc>   h_ops;     // htp op descriptors
@@ -1531,6 +1539,9 @@ struct ggml_hexagon_opbatch {
         b_vmem_max = max_vmem;
 
         ops.resize(n_ops_max);
+        if (opt_profile) {
+            profile_labels.resize(n_ops_max);
+        }
 
         h_bufs.resize(n_bufs_max);
         h_tens.resize(n_tens_max);
@@ -1767,6 +1778,12 @@ struct ggml_hexagon_opbatch {
         for (unsigned int i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
             o.dst[i] = (i < outputs.size() && outputs[i]) ? add_tensor(outputs[i]) : 0xffff;
         }
+
+        // fork: the next graph can reuse tensor metadata even before queue push.
+        // Capture alongside the descriptor, including when fusion rewrites it.
+        if (opt_profile) {
+            profile_labels[n] = htp_format_op(node, HTP_OPFMT_PROF);
+        }
     }
 
     // caller must ensure the op fits
@@ -1861,9 +1878,7 @@ struct ggml_hexagon_opqueue {
     size_t                      slot_size;
     size_t                      depth;
 
-    using opvec = std::vector<htp_opnode>;
-
-    std::vector<opvec>          op_cache;       // per batch op cache
+    std::vector<std::vector<std::string>> profile_cache; // one snapshot per in-flight batch
 
     static size_t size_of(size_t batch_size, size_t n_threads, size_t depth = 1) {
         size_t n_bufs    = HTP_OP_MAX_BUFS;
@@ -1888,7 +1903,9 @@ struct ggml_hexagon_opqueue {
           data(shm_buf->base() + offset),
           slot_size(size_of(batch_size, shm_buf->sess->n_threads)),
           depth(depth) {
-        op_cache.resize(depth);
+        if (opt_profile) {
+            profile_cache.resize(depth);
+        }
 
         if (opt_verbose) {
             GGML_LOG_INFO("ggml-hex: %s allocated opqueue : batch-size %zu depth %zu shm-size %zu slot-size %zu\n",
@@ -1915,7 +1932,8 @@ struct ggml_hexagon_opqueue {
         req.n_ops     = op_batch->n_ops;
 
         if (opt_profile) {
-            op_cache[slot].assign(op_batch->ops.begin(), op_batch->ops.begin() + req.n_ops);
+            const auto & labels = op_batch->profile_labels;
+            profile_cache[slot].assign(labels.begin(), labels.begin() + req.n_ops);
         }
 
         const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
@@ -1995,8 +2013,8 @@ struct ggml_hexagon_opqueue {
         uint8_t * p_ptr = m_ptr + (b_size + t_size + o_size);
 
         if (rsp.n_ops > 0 && opt_profile) {
-            auto & ops = op_cache[slot];
-            GGML_ASSERT(rsp.n_ops <= ops.size());
+            const auto & labels = profile_cache[slot];
+            GGML_ASSERT(rsp.n_ops <= labels.size());
 
             const htp_prof_desc * pd = (const htp_prof_desc *) p_ptr;
             const htp_trace_desc * trace_events = nullptr;
@@ -2007,7 +2025,7 @@ struct ggml_hexagon_opqueue {
             ggml_hexagon_dump_batch_prof(shm_buf->sess->c_name(), rsp);
 
             for (uint32_t i = 0; i < rsp.n_ops; i++) {
-                ggml_hexagon_dump_op_prof(shm_buf->sess->c_name(), ops[i], pd[i]);
+                ggml_hexagon_dump_op_prof(shm_buf->sess->c_name(), labels[i], pd[i]);
             }
 
             ggml_hexagon_dump_trace_events(shm_buf->sess->c_name(), rsp, trace_events, shm_buf->sess->n_threads, n_traces);
