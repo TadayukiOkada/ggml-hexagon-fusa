@@ -164,11 +164,16 @@ def main():
     ap.add_argument("--random", type=int, default=40, help="random scales per group")
     ap.add_argument("--timeout", type=int, default=10800, help="seconds per simulator run (the full test takes over an hour)")
     ap.add_argument("--bench", action="store_true", help="also run bench-scale-f16 (cycle counts)")
-    ap.add_argument("--bench-only", action="store_true")
-    ap.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
-    ap.add_argument("--tanh-f16", action="store_true", help="only run the F16 tanh test (test-tanh-f16)")
-    ap.add_argument("--rope-powers", action="store_true", help="only run the ROPE angle power test (test-rope-powers)")
-    ap.add_argument("--gdn-out", action="store_true", help="only run the GATED_DELTA_NET F16 result test (test-gdn-out)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--bench-only", action="store_true")
+    mode.add_argument("--f32", action="store_true", help="only run the fast F32 small-tensor exact SCALE test (test-scale-f32)")
+    mode.add_argument("--tanh-f16", action="store_true", help="only run the F16 tanh test (test-tanh-f16)")
+    mode.add_argument("--rope-powers", action="store_true", help="only run the ROPE angle power test (test-rope-powers)")
+    mode.add_argument("--gdn-out", action="store_true", help="only run the GATED_DELTA_NET F16 result test (test-gdn-out)")
+    mode.add_argument("--fa-mask", action="store_true", help="only test finite Flash Attention masks")
+    mode.add_argument("--q8-fwht", action="store_true", help="compare v73 Q8_0 FWHT stores with the generic kernel")
+    mode.add_argument("--q4-hmx", action="store_true", help="only test tiled Q4_0 conversion for FP16 and W8A8 HMX")
+    mode.add_argument("--ssm-silu", action="store_true", help="only check the v73 SSM SiLU tile and reciprocal")
     args = ap.parse_args()
     out, sdk = args.out.resolve(), args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -178,7 +183,7 @@ def main():
     flags = entry.get("arguments") or shlex.split(entry["command"])
     flags = [x for x in flags if not x.startswith("-flto")]
     cwd = entry.get("directory")
-    if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers and not args.gdn_out:
+    if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers and not args.gdn_out and not args.fa_mask and not args.q8_fwht and not args.q4_hmx and not args.ssm_silu:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
@@ -192,6 +197,14 @@ def main():
         gdn_inputs().tofile(out / "gdn-in.bin")
     elif args.tanh_f16:
         names = ["test-tanh-f16"]
+    elif args.fa_mask:
+        names = ["test-fa-mask"]
+    elif args.ssm_silu:
+        names = ["test-ssm-silu"]
+    elif args.q8_fwht:
+        names = ["test-q8-fwht"]
+    elif args.q4_hmx:
+        names = ["test-q4-hmx", "test-q4-w8a8"]
     elif args.f32:
         names = ["test-scale-f32"]
     elif args.bench_only:

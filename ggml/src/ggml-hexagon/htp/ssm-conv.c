@@ -990,6 +990,10 @@ DEFINE_SSM_CONV_TOKEN_GEN(hvx_ssm_conv_token_gen_f16_f16, true,  true)
 
 // Staged epilogue leaves for token-major worker
 
+#if __HVX_ARCH__ == 73
+#include "htp-v73-ssm.h"
+#endif
+
 static void ssm_conv_stage_silu_f16(
         void * restrict       dst_tile,
         uint32_t              cur_c,
@@ -998,6 +1002,12 @@ static void ssm_conv_stage_silu_f16(
         const void * restrict stage_ctx) {
     (void) cur_c;
     (void) stage_ctx;
+#if __HVX_ARCH__ == 73
+    if (cur_c == 512 && cur_t == 64 && d_row_stride == 1024) {
+        htp_v73_ssm_silu_512((HVX_Vector *) dst_tile);
+        return;
+    }
+#endif
     hvx_ssm_conv_silu_inplace_f16((HVX_Vector *) dst_tile, cur_t * (uint32_t) (d_row_stride >> 7));
 }
 

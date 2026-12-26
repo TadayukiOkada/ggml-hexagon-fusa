@@ -3853,16 +3853,8 @@ static const char * ggml_hexagon_reject_reason(struct ggml_backend_hexagon_devic
         }
     }
 
-    if (htp_op_remap(op) == HTP_OP_INVALID) {
-        return "unsupported_op";
-    }
-    if (!htp_kparams_check(sess, op)) {
-        return "unknown";
-    }
-    if (!htp_op_within_budget(sess, op)) {
-        return "op_budget";
-    }
-    return nullptr;
+    // fork: keep the support and time-budget checks in the same call.
+    return htp_kparams_reject_reason(sess, op);
 }
 
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {

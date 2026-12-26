@@ -61,6 +61,9 @@ struct htp_ops_context {
     const float *         fa_shifts;    // fork: optional per-mask-row offsets, valid during FA
     struct htp_fa_scan *  fa_pending;   // fork: v73 HMX can classify a Q block before scanning for offsets
     bool                  fa_wide_mask; // fork: true when a finite mask lane exceeds +-32768 (needs F32 score+mask*log2e)
+#if __HVX_ARCH__ == 73
+    uint8_t *             qk_rows; // fork: F16 rows live only until the adjacent in-place RoPE
+#endif
     uint32_t              fa_mh_profile; // fork: consumed and cleared with each op's profile
 
     // Must stay last: not cleared by htp_ops_context_reset(), ops init the caches they use
@@ -125,7 +128,7 @@ struct htp_context {
     atomic_bool            vtcm_needs_release;
     // Opt-in profiler diagnostics; timestamps only at resource boundaries.
     uint64_t               resource_acquired_us;
-    atomic_uint            resource_request_us;
+    _Atomic uint64_t       resource_request;
     uint32_t               resource_hold_max_us;
     uint32_t               resource_response_max_us;
     uint32_t               resource_requests_served;

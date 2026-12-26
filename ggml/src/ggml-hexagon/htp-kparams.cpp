@@ -3,6 +3,8 @@
 #include "htp-kparams.h"
 #include "htp-budget.h"
 #include "htp-v73-policy.h"
+#include "htp/htp-fusa-scale.h"
+#include "htp/htp-fusa-mv-layout.h"
 #include "htp-opnode.h"
 #include "ggml-impl.h"
 
@@ -906,7 +908,8 @@ static bool htp_kparams_solve_hmx_mm(
     bool is_glu = false,
     size_t scale_size = 0,
     uint32_t norm_len = 0,
-    bool has_norm_glu = false
+    bool has_norm_glu = false,
+    bool is_nx = false
 ) {
     const bool     bias_is_2d        = bias && (bias->ne[1] > 1);
     const bool     bias_batched      = bias && (bias->ne[2] > 1 || bias->ne[3] > 1);
@@ -965,6 +968,7 @@ static bool htp_kparams_solve_hmx_mm(
     solve_in.arch               = opt_arch;
     solve_in.is_matmul_id       = is_matmul_id;
     solve_in.is_glu             = is_glu;
+    solve_in.is_nx              = is_nx;
     solve_in.is_batched         = is_batched;
     solve_in.is_tiled           = is_tiled;
     solve_in.has_norm           = has_norm;
@@ -1126,14 +1130,20 @@ static void htp_kparams_solve_hvx_mm(
                                       ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
 
                 struct htp_mm_hvx_vtcm_layout L;
-                const uint32_t max_prefetch = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+                const bool plain_mv = src1_nrows == 1 && ne02 == 1 && ne03 == 1 && !norm_len && !scale_size &&
+                        !gate_elem_size && !bias_row_size && src1->type == GGML_TYPE_F32 &&
+                        dst && dst->type == GGML_TYPE_F32 && htp_session_mdev_count(sess) == 1;
+                const uint32_t max_prefetch = htp_v73_mv_prefetch(opt_arch, n_hvx, src1_nrows, ne10, src0->ne[1], wtype, plain_mv);
+                const uint32_t mv_limit = plain_mv && dst->op == GGML_OP_MUL_MAT
+                        ? htp_fusa_mv_round_cols(opt_arch, n_hvx, src0->ne[1], wtype) : 0;
+                const size_t stage_bytes = mv_limit ? mv_limit * sizeof(float) : dst_row_size;
                 // the deepest weight prefetch whose layout for all rows fits, with the given output stage
                 auto pick_prefetch = [&](uint32_t group) {
                     for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                         struct htp_mm_hvx_vtcm_layout Ld;
                         htp_mm_hvx_vtcm_layout_build_ex(
                             &Ld, kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                            dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, d, false, false, group
+                            stage_bytes, src0->nb[1], act_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, d, false, false, group
                         );
                         if (Ld.total_bytes <= vtcm_budget) {
                             return d;
@@ -1144,7 +1154,7 @@ static void htp_kparams_solve_hvx_mm(
                 auto solve = [&](uint32_t group, uint32_t d, struct htp_mm_hvx_vtcm_layout * Lo, uint32_t * mc) {
                     return htp_mm_hvx_solve_vtcm_params_ex(
                         kparams->kernel_type, wtype, ne10, src1_nrows, n_hvx,
-                        dst_row_size, src0->nb[1], act_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, d, group, vtcm_budget, Lo, mc);
+                        stage_bytes, src0->nb[1], act_elem_size, bias_row_size, scale_size, norm_size, gate_elem_size, d, group, vtcm_budget, Lo, mc);
                 };
 
                 uint32_t few_rows_group  = (src1_nrows > 1 && src1_nrows <= HTP_MM_HMX_MIN_NROWS) ? HTP_MM_FEW_ROWS_GROUP : 0;
@@ -1536,8 +1546,9 @@ static bool htp_kparams_solve_mmnx(
     struct htp_mm_kernel_params * kparams,
     size_t hmx_scale_size,
     size_t hvx_scale_size,
-    uint32_t norm_len = 0,
-    size_t gate_elem_size = 0
+    uint32_t norm_len,
+    size_t gate_elem_size,
+    bool equal_q4_pair
 ) {
     const uint32_t n_hvx       = htp_session_n_hvx(sess);
     const uint32_t n_hmx       = htp_session_n_hmx(sess);
@@ -1566,7 +1577,7 @@ static bool htp_kparams_solve_mmnx(
     // The fused NX kernel needs K aligned to 32 (no padding).
     const bool hmx_enabled = (n_hmx > 0) && (opt_mm_select >= 2) && (ne00 % 32 == 0);
     if (hmx_enabled && htp_matmul_is_hmx_eligible(src0, act, dst, false, is_batched)) {
-        if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, vtcm_budget, kparams, false, hmx_scale_size, norm_len, gate_elem_size != 0)) {
+        if (htp_kparams_solve_hmx_mm(sess, src0, act, nullptr, dst, wtype, ne00_padded, ne01_tiled, ne02, ne11, ne12, ne11_padded, false, is_batched, vtcm_budget, kparams, false, hmx_scale_size, norm_len, gate_elem_size != 0, /*is_nx=*/true)) {
             kparams->n_weights = n_weights;
             goto finalize;
         }
@@ -1588,7 +1599,9 @@ static bool htp_kparams_solve_mmnx(
         const size_t  dst_row_size  = (size_t) src0->ne[1] * sizeof(float);
         const size_t  norm_size     = norm_len ? htp_mm_fused_norm_vtcm_bytes(norm_len) : 0;
 
-        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+        const uint32_t max_prefetch = htp_v73_mm_nx_prefetch(opt_arch, n_hvx, act_nrows, ne10,
+                equal_q4_pair && norm_len && !gate_elem_size && !hvx_scale_size && act->type == GGML_TYPE_F16 &&
+                dst->type == GGML_TYPE_F16 && htp_session_mdev_count(sess) == 1);
         uint32_t best_n_prefetch = 2;
         uint32_t few_rows_group  = (act_nrows > 1 && act_nrows <= HTP_MM_HMX_MIN_NROWS) ? HTP_MM_FEW_ROWS_GROUP : 0;
         struct htp_mm_hvx_vtcm_layout L;
@@ -2594,8 +2607,14 @@ static bool htp_kparams_solve_unary_impl(
     const uint32_t mdev_count     = htp_session_mdev_count(sess);
     const uint32_t src0_nrows     = (uint32_t) ggml_nrows(src0);
     const uint32_t nrows_per_mdev = (src0_nrows < mdev_count) ? src0_nrows : (src0_nrows + mdev_count - 1) / mdev_count;
-    const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
-    const size_t   vtcm_size      = htp_session_vtcm_size(sess);
+    // The cast marker is assigned after solving the layout. Reserve by shape.
+    const bool split_cols = op == HTP_OP_SCALE && htp_fusa_parallel_scale(opt_arch, nrows_per_mdev, src0->ne[0]);
+    const uint32_t n_hvx = split_cols ? htp_session_n_hvx(sess)
+                                     : (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
+    size_t vtcm_size = htp_session_vtcm_size(sess);
+    if (split_cols && n_hvx > 1 && src0->type == GGML_TYPE_F16) {
+        vtcm_size = (std::min)(vtcm_size, HTP_SCALE_F16_VTCM);
+    }
 
     kparams->n_hvx = n_hvx;
 
@@ -7153,7 +7172,9 @@ static bool htp_kparams_solve_mm_node(
         d_for_solve.type = max_dst_type;
         const bool solved = is_id
             ? htp_kparams_solve_mmidnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
-            : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size);
+            : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size,
+                                    n_w == 2 && tmp.inputs[0]->type == GGML_TYPE_Q4_0 && tmp.inputs[1]->type == GGML_TYPE_Q4_0 &&
+                                    tmp.inputs[0]->ne[1] == tmp.inputs[1]->ne[1]);
         if (!solved) {
             return false;
         }

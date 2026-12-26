@@ -22,6 +22,9 @@
 #include "htp-v73-tanh.h"  // fork: accurate F16 tanh
 #include "htp-vtcm.h"
 #include "htp-trace.h"
+#ifdef HTP_YIELD_IN_OPS
+#include "htp-fusa-unary.h"
+#endif
 
 struct htp_unary_context;
 
@@ -3870,6 +3873,14 @@ static void unary_thread_row_block(const htp_thread_t * th, unsigned int nth, un
 }
 
 // 2a. RMS_NORM_MUL row-block task with broadcast src1 buffer.
+#if __HVX_ARCH__ == 73
+static void qk_norm_store(void * ctx, const struct dma_pipe_task * task, void * src) {
+    const struct unary_row_pipe_state * s = ctx;
+    uint8_t * dst = s->uctx->octx->qk_rows + (size_t) task->row * s->nb1;
+    unary_rms_norm_mul_bc_compute(ctx, task, dst, src);
+}
+#endif
+
 static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     const struct htp_unary_context * uctx = (const struct htp_unary_context *) data;
@@ -3913,6 +3924,12 @@ static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int n
         .ir_end          = src0_end_row,
     };
 
+#if __HVX_ARCH__ == 73
+    if (octx->qk_rows) {
+        dma_pipe_in_run(dma_q, th->trace, &s, in_buf, unary_row_next_task, unary_row_push_in, qk_norm_store);
+        return;
+    }
+#endif
     dma_pipe_io_run(dma_q, th->trace, &s, in_buf, out_buf,
                     unary_row_next_task, unary_row_push_in, unary_rms_norm_mul_bc_compute, unary_row_push_out);
 }
@@ -4351,7 +4368,7 @@ static void unary_thread_tiled(const htp_thread_t * th, unsigned int nth, unsign
         .uctx          = uctx,
         .data_src0     = uctx->data_src0,
         .data_dst      = uctx->data_dst,
-        .ne0 = ne0, .ne01 = ne01, .ne02 = ne02,
+        .ne0 = uctx->nc, .ne01 = ne01, .ne02 = ne02,
         .nb00 = nb00, .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
         .nb0 = nb0, .nb1 = nb1,
         .col_tile      = uctx->col_tile,
@@ -4368,6 +4385,10 @@ static void unary_thread_tiled(const htp_thread_t * th, unsigned int nth, unsign
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
                     unary_tiled_next_task, unary_tiled_push_in, unary_tiled_compute, unary_tiled_push_out);
 }
+
+#if defined(HTP_YIELD_IN_OPS) && __HVX_ARCH__ < 79
+#include "htp-fusa-scale.h"
+#endif
 
 // 5. TRI tiled task.
 static void unary_thread_tiled_tri_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -4694,13 +4715,25 @@ static int execute_op_unary(struct htp_ops_context * octx) {
     // Large tensors (e.g. logit soft-capping over a whole ubatch, 128M elements) run in rounds of
     // about 32 MiB, so VTCM/HMX can be given away between rounds when a release is requested.
     // Each round stages its own rows; nothing in VTCM outlives a round.
-    size_t round_bytes = 32u << 20;
+    size_t round_bytes = htp_fusa_unary_round_bytes(__HVX_ARCH__, octx->op, is_f16, uctx.dst_f16);
 #if __HVX_ARCH__ < 79
-    // F16 SCALE is exact below v79 (hvx-scale.h): integer HVX for offset +0 (about 2 cycles per
-    // element on one thread) or a scalar loop otherwise (about 57), many times slower per byte
-    // than the HVX ops the 32 MiB rounds were sized for.
-    if (octx->op == HTP_OP_SCALE && is_f16) {
-        round_bytes = 4u << 20;
+    // fork: bound slow scalar work, including vectors wider than a round.
+    const bool split_cols = n_hvx > 1 && htp_fusa_parallel_scale(__HVX_ARCH__, nrows, src0->ne[0]);
+    if (octx->op == HTP_OP_SCALE && (is_f16 || octx->op_params[HTP_SCALE_PARAM_INDEX] || split_cols)) {
+        float params[2];
+        memcpy(params, octx->op_params, sizeof(params));
+        // Keep 4 MiB rounds for fast F16 unless the row is split across workers.
+        const bool fast = is_f16 && hvx_scale_f16_exact_params(params[0], params[1]);
+        round_bytes = fast ? (4u << 20) : HTP_SCALE_ROUND_ELEMS * src0_elem_size;
+        if (split_cols || src0_data_row_size > round_bytes) {
+            const uint32_t round = htp_fusa_scale_round(n_hvx, split_cols, is_f16 && !fast);
+            htp_fusa_scale_wide(&uctx, n_hvx, src0_elem_size, round);
+            return err;
+        }
+    } else if (__HVX_ARCH__ == 73 && octx->op == HTP_OP_SCALE && uctx.nc > HTP_SCALE_VECTOR_ROUND_ELEMS) {
+        // Whole-row groups cannot bound the time to release a very wide F32 tensor.
+        htp_fusa_scale_wide(&uctx, n_hvx, src0_elem_size, HTP_SCALE_VECTOR_ROUND_ELEMS);
+        return err;
     }
 #endif
     const size_t   rows_32m   = round_bytes / MAX(src0_data_row_size, (size_t) 1);

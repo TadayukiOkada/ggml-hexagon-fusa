@@ -374,7 +374,8 @@ static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Ve
 }
 #else
 // Clamping u >= -14.0f keeps 2^u in normal fp16 range while 1.0f + 2^-14 == 1.0f in fp16
-static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
+static inline HVX_Vector hvx_vec_fast_sigmoid_f16_with_inverse(
+        HVX_Vector x_v, HVX_Vector (*inverse)(HVX_Vector)) {
     const HVX_Vector v_one       = hvx_vec_splat_f16(1.0f);
     const HVX_Vector v_neg_log2e = hvx_vec_splat_f16(-EXP_LOG2E_F);
     const HVX_Vector em_mask     = Q6_Vh_vsplat_R(0x7FFF);
@@ -403,9 +404,13 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
 
     HVX_Vector exp_val = Q6_Vh_vaslacc_VhVhR(Q6_Vhf_equals_Vqf16(y), k_v, 10);
     HVX_Vector denom   = hvx_vec_add_f16_f16(v_one, exp_val);
-    HVX_Vector sig_abs = hvx_vec_inverse_pos_f16(denom);
+    HVX_Vector sig_abs = inverse(denom);
     HVX_Vector sig_neg = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(v_one, sig_abs));
     return Q6_V_vmux_QVV(is_neg, sig_neg, sig_abs);
+}
+
+static inline HVX_Vector hvx_vec_fast_sigmoid_f16(HVX_Vector x_v) {
+    return hvx_vec_fast_sigmoid_f16_with_inverse(x_v, hvx_vec_inverse_pos_f16);
 }
 
 static inline HVX_VectorPair hvx_vec_fast_sigmoid_f16_pair(HVX_Vector x0, HVX_Vector x1) {

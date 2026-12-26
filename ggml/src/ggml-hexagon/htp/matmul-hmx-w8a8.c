@@ -1,5 +1,9 @@
 #include "matmul-hmx-w8a8.h"
 #include "hmx-mm-w8a8-kernels.h"
+#include "htp-fusa-w8a8.h"
+#if __HVX_ARCH__ == 73
+#include "htp-v73-w8a8-layout.h"
+#endif
 
 // --- W8A8 HMX Threaded Helpers ---
 
@@ -309,6 +313,9 @@ typedef struct {
     size_t                        vtcm_f32_act_bytes;
     uint32_t                      act_elem_size;
     bool                          use_fwht;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+    bool                          can_restart;
+#endif
 } hmx_w8a8_act_params_t;
 
 static void hmx_w8a8_transfer_act(const hmx_w8a8_act_params_t * p) {
@@ -333,6 +340,9 @@ static void hmx_w8a8_transfer_act(const hmx_w8a8_act_params_t * p) {
 
     const htp_mm_act_preop_t * pre = p->preop;
     htp_act_pipe_t pipe = {
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        .release_request = p->can_restart ? &p->ctx->vtcm_needs_release : NULL,
+#endif
         .streams = {
             {
                 .src_addr       = p->act_dma_addr,
@@ -484,6 +494,12 @@ static void hmx_w8a8_transfer_output(
 
     hmx_w8a8_output_state_t state;
     state.col_chunk_fn       = resolve_w8a8_output_col_chunk_fn((uint32_t) p->n_groups, p->dst_elem_size, p->bias, p->bias_elem_size, dst_aligned_nt);
+#if __HVX_ARCH__ == 73
+    if (p->dst_elem_size == 2 && !p->bias && dst_aligned_nt && p->n_rows % 4 == 0 &&
+        p->n_cols % 64 == 0 && p->dst_cols >= p->n_cols && (p->n_groups == 3 || p->n_groups == 4)) {
+        state.col_chunk_fn = p->n_groups == 3 ? htp_down_output_3 : htp_down_output_4;
+    }
+#endif
     state.dst                = p->dst;
     state.bias               = p->bias;
     state.vtcm_src           = (const uint8_t *) p->vtcm_src;
@@ -817,12 +833,21 @@ static __attribute__((noinline)) void hmx_w8a8_mm_2d_pipe(hmx_w8a8_mm_2d_rt_t * 
     rt->out_p.dst_stride  = res_out_stride_elems;
     rt->out_p.bias_stride = has_2d_bias ? res_in_stride_elems : bias_stride;
 
+#if __HVX_ARCH__ == 73
+    // A shared writeback slot must be drained before HVX writes the next result.
+    const bool shared_out = rt->vtcm_res_out[0] == rt->vtcm_res_out[1];
+#else
+    const bool shared_out = false;
+#endif
     const bool preissue_w0 = L->can_preissue_weight && n > 0;
 
     for (size_t mr = 0; mr < (size_t) m; mr += m_chunk_n_rows) {
         const size_t n_rows      = hex_smin((size_t) m - mr, m_chunk_n_rows);
         const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
         uint32_t     i_start     = 0; // not in upstream: first chunk of this pass, > 0 after a yield
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        bool retry_act = p->weight_type == HTP_TYPE_Q8_0;
+#endif
 pipelined_pass: __attribute__((unused));
         const size_t nc_s0       = (size_t) i_start * n_chunk_n_cols;
 
@@ -837,7 +862,16 @@ pipelined_pass: __attribute__((unused));
         rt->act_p.act_dma_addr = act_dma_addr + (size_t) mr * act_stride * act_elem_size;
         rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        rt->act_p.can_restart = retry_act && i_start == 0;
+#endif
         hmx_w8a8_transfer_act(&rt->act_p);
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        if (rt->act_p.can_restart && htp_fusa_yield_q8_act(ctx, &retry_act, preissue_w0)) {
+            hmx_w8a8_mm_2d_vtcm_load(rt);
+            goto pipelined_pass;
+        }
+#endif
 
         if (!preissue_w0) {
             dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[i_start & 1], weight + nc_s0 * weight_stride),
@@ -925,6 +959,9 @@ pipelined_pass: __attribute__((unused));
                 dma_queue_pop(weight_dma);
             }
 
+            if (shared_out) {
+                dma_queue_pop(weight_dma);
+            }
             const int chunk_dst_cols = dst_cols - (int) nc_prev;
             if (chunk_dst_cols > 0) {
                 rt->out_p.dst                = rt->vtcm_res_out[prev];
@@ -937,7 +974,9 @@ pipelined_pass: __attribute__((unused));
                 hmx_w8a8_transfer_output(octx, &rt->out_p);
             }
 
-            dma_queue_pop(weight_dma);
+            if (!shared_out) {
+                dma_queue_pop(weight_dma);
+            }
             {
                 const int    vcols_o = hex_smin((int) n_cols_p, chunk_dst_cols);
                 const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
@@ -1006,6 +1045,9 @@ pipelined_pass: __attribute__((unused));
                 dma_queue_pop(weight_dma);
             }
 
+            if (shared_out) {
+                dma_queue_pop(weight_dma);
+            }
             const int chunk_dst_cols = dst_cols - (int) nc_last;
             if (chunk_dst_cols > 0) {
                 rt->out_p.dst                = rt->vtcm_res_out[last];
@@ -1018,7 +1060,9 @@ pipelined_pass: __attribute__((unused));
                 hmx_w8a8_transfer_output(octx, &rt->out_p);
             }
 
-            dma_queue_pop(weight_dma);
+            if (!shared_out) {
+                dma_queue_pop(weight_dma);
+            }
             const int    vcols_o = hex_smin((int) n_cols_last, chunk_dst_cols);
             const size_t cbytes  = (vcols_o > 0) ? (size_t) vcols_o * dst_elem_size : 0;
             dma_queue_push(weight_dma,
@@ -1235,6 +1279,14 @@ int hmx_w8a8_mm_2d(
                                            m_chunk_n_rows, n_chunk_n_cols, 1, pipeline, act_hvx, aligned_tile_size, bias_bytes,
                                            vtcm_scale_bytes, res_in_elem_size, res_out_elem_size, pre.vtcm_norm_bytes);
 
+#if __HVX_ARCH__ == 73
+    // The host reports the shortened layout only when the last slot is shared.
+    if (pipeline && weight_type == HTP_TYPE_Q4_0 && k == 7680 && n == 2048 && m_chunk == 512 &&
+        n_chunk == 128 && dst_elem_size == 2 && !has_bias && !has_2d_bias &&
+        L.off_res_out[1] == kparams->vtcm_size && !htp_v73_w8a8_share_output(&L, k, act_hvx)) {
+        return -1;
+    }
+#endif
     if (L.total_bytes > vtcm_budget) {
         FARF(ERROR, "hmx-w8a8-mm-2d: VTCM overflow: used %zu budget %zu, m %d k %d n %d mc %zu nc %zu",
              L.total_bytes, vtcm_budget, m, k, n, m_chunk_n_rows, n_chunk_n_cols);
@@ -1497,6 +1549,9 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_glu_2d_pipe(hmx_w8a8_mm_nx_
         const size_t n_rows      = hex_smin(mr_end - mr, m_chunk_n_rows);
         const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
         uint32_t s_start = 0; // not in upstream: first chunk of this pass, > 0 after a yield
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        bool retry_act = rt->rescale_p.weight_type == HTP_TYPE_Q8_0;
+#endif
 glu_pipelined_pass: __attribute__((unused));
         const size_t nc_s0 = (size_t) s_start * n_chunk_n_cols;
 
@@ -1513,7 +1568,16 @@ glu_pipelined_pass: __attribute__((unused));
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
         rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        rt->act_p.can_restart = retry_act && s_start == 0;
+#endif
         hmx_w8a8_transfer_act(&rt->act_p);
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        if (rt->act_p.can_restart && htp_fusa_yield_q8_act(ctx, &retry_act, preissue_gate0)) {
+            hmx_w8a8_mm_nx_glu_2d_vtcm_load(rt);
+            goto glu_pipelined_pass;
+        }
+#endif
 
         if (!preissue_gate0) {
             dma_queue_push(weight_dma, dma_make_data(rt->vtcm_weight_raw[0], rt->w_gate + nc_s0 * rt->w_gate_stride),
@@ -1947,6 +2011,9 @@ int hmx_w8a8_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_ker
     glu_state.n_groups        = (uint32_t) n_groups;
     glu_state.dst_stride      = (uint32_t) res_out_stride_elems;
     glu_state.dst_elem_size   = dst_elem_size;
+#if __HVX_ARCH__ == 73
+    glu_state.v73_swiglu = htp_v73_use_swiglu(octx, kparams, m_rows, res_out_stride_elems);
+#endif
 
     hmx_w8a8_mm_nx_glu_2d_rt_t rt = {
         .octx      = octx,
@@ -2096,6 +2163,9 @@ static __attribute__((noinline)) void hmx_w8a8_mm_nx_2d_pipe(hmx_w8a8_mm_nx_2d_r
         const size_t n_row_tiles = hmx_ceil_div(n_rows, 64u);
         uint32_t p_start = 0; // not in upstream: first weight and chunk of this pass, > 0 after a yield
         uint32_t i_start = 0;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        bool retry_act = octx->src[0] && octx->src[0]->type == HTP_TYPE_Q8_0;
+#endif
 nx_pipelined_pass: __attribute__((unused));
         const bool do_preissue_p0 = preissue_p0 && p_start == 0 && i_start == 0;
 
@@ -2111,7 +2181,16 @@ nx_pipelined_pass: __attribute__((unused));
         rt->act_p.act_dma_addr = rt->act_dma_addr + (size_t) mr * rt->act_stride * rt->act_elem_size;
         rt->act_p.aux_dma_addr = htp_mm_act_preop_aux_addr(rt->act_p.preop, mr);
         rt->act_p.n_rows       = (int) n_rows;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        rt->act_p.can_restart = retry_act && p_start == 0 && i_start == 0;
+#endif
         hmx_w8a8_transfer_act(&rt->act_p);
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        if (rt->act_p.can_restart && htp_fusa_yield_q8_act(ctx, &retry_act, do_preissue_p0)) {
+            hmx_w8a8_mm_nx_2d_vtcm_load(rt);
+            goto nx_pipelined_pass;
+        }
+#endif
 
         rt->out_p.n_rows = (int) n_rows;
 

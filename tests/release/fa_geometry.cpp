@@ -9,6 +9,7 @@ typedef short __fp16;  // only its size is used
 #endif
 
 #include "htp-v73-policy.h"
+#include "htp/htp-fa-profile.h"
 #include "htp/htp-vtcm.h"
 
 static const size_t VTCM = htp_vtcm_usable_size(8u << 20);
@@ -64,7 +65,31 @@ static void check(bool ok, const char * what, const shape & s, const result & r)
     }
 }
 
+static void check_mh_profile() {
+    static_assert(sizeof(htp_prof_desc) == 56, "profile descriptor size changed");
+    for (uint32_t bc : { 64u, 128u, 256u, 512u, 1024u }) {
+        for (uint32_t blocks : { 1u, 5u, 9u, 1024u }) {
+            for (uint32_t bytes : { 128u, 3577344u, 7003648u, (32u << 20) - 128 }) {
+                const auto word = htp_fa_mh_profile_pack(bc, blocks, bytes);
+                const auto p    = htp_fa_mh_profile_unpack(word);
+                if (!word || p.bc != bc || p.blocks != blocks || p.bytes != bytes) {
+                    fprintf(stderr, "FA profile round trip failed for %u/%u/%u\n", bc, blocks, bytes);
+                    failed++;
+                }
+            }
+        }
+    }
+    if (htp_fa_mh_profile_pack(0, 1, 128) || htp_fa_mh_profile_pack(65, 1, 128) ||
+        htp_fa_mh_profile_pack(1088, 1, 128) || htp_fa_mh_profile_pack(64, 0, 128) ||
+        htp_fa_mh_profile_pack(64, 1025, 128) || htp_fa_mh_profile_pack(64, 1, 0) ||
+        htp_fa_mh_profile_pack(64, 1, 129) || htp_fa_mh_profile_pack(64, 1, 32u << 20)) {
+        fprintf(stderr, "FA profile accepted an unrepresentable layout\n");
+        failed++;
+    }
+}
+
 int main() {
+    check_mh_profile();
     // a masked prefill stays on HMX and every chosen layout fits
     for (int G : { 1, 2, 3, 4, 8, 16 })
         for (int D : { 64, 128, 256, 512 })

@@ -15,6 +15,11 @@
 #include "htp-vtcm.h"
 #include "pad-ops.h"
 
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+#include "dma-copy.h"
+#include "htp-v73-pad.h"
+#endif
+
 // Circular wrap: maps any integer x into [0, n)
 static inline uint32_t wrap_around(int32_t x, uint32_t n, const struct fastdiv_values * div_n) {
     if (x >= 0) {
@@ -409,6 +414,13 @@ int op_pad(struct htp_ops_context * octx) {
     if (!htp_ops_context_set_n_hvx(octx, MIN(kparams->n_hvx, nrows))) {
         return HTP_STATUS_INVAL_PARAMS;
     }
+
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+    // fork: pack unpadded F16 views in bounded transfers.
+    if (htp_v73_pad_copy(octx, kparams)) {
+        return HTP_STATUS_OK;
+    }
+#endif
 
     const uint32_t n_hvx = octx->n_hvx;
 

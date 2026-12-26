@@ -4,6 +4,8 @@
 #include "matmul-hvx.h"
 #include "hvx-glu.h"
 #if __HVX_ARCH__ == 73
+#include "htp-fusa-w8a8.h"
+#include "htp-v73-act.h"
 #include "htp-v73-glu.h"  // fork: fast single-pass v73 FP16 GEGLU store
 #endif
 
@@ -130,6 +132,12 @@ static __attribute__((noinline)) void hvx_rms_norm_mul_rows_f16(
     const HVX_Vector denom_v   = hvx_vec_inverse_f32(hvx_vec_splat_f32((float) (int32_t) k_valid));
     const HVX_Vector epsilon_v = hvx_vec_splat_f32(norm_eps);
 
+#if __HVX_ARCH__ == 73
+    if (valid_rows == 4 && (k_valid == 1536 || k_valid == 2048)) {
+        htp_v73_rms_norm_pairs_f16(curr_buf, row_bytes, v_w, nvec, denom_v, epsilon_v);
+        return;
+    }
+#endif
     for (uint32_t rr = 0; rr < valid_rows; ++rr) {
         HVX_Vector * restrict v_row = (HVX_Vector *) (curr_buf + rr * row_bytes);
 
@@ -756,6 +764,11 @@ static void htp_act_pipe_run_range(
                 curr[1] = (uint8_t *) dma_queue_pop(dma_q).dst;
             }
             const uint32_t valid_rows = hex_smin(valid_end - r, step_rows);
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+            if (htp_fusa_stop_q8_act(pipe->release_request, dma_q, r + step_rows < valid_end ? n_streams : 0)) {
+                return;
+            }
+#endif
             htp_trace_event_start(tr, trace_evt, (uint16_t) r);
             if (pipe->pre_fn) {
                 pipe->pre_fn(pipe->pre_ctx, curr, strides, valid_rows, k_valid);
@@ -778,6 +791,11 @@ static void htp_act_pipe_run_range(
             if (n_streams > 1u) {
                 curr[1] = (uint8_t *) dma_queue_pop(dma_q).dst;
             }
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+            if (htp_fusa_stop_q8_act(pipe->release_request, dma_q, 0)) {
+                return;
+            }
+#endif
             htp_trace_event_start(tr, trace_evt, (uint16_t) r);
             if (pipe->pre_fn) {
                 pipe->pre_fn(pipe->pre_ctx, curr, strides, valid_rows, k_valid);

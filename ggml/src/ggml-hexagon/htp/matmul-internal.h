@@ -429,6 +429,9 @@ typedef struct {
     htp_act_pack_stage_fn_t pack_fn;
     const void *            pack_ctx;
     uint16_t                trace_evt;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+    const atomic_bool *     release_request; // fusa: only on a restartable first pass
+#endif
 } htp_act_pipe_t;
 
 void htp_act_pipe_worker(const htp_thread_t * th, unsigned int n, unsigned int i, void * data);
@@ -523,6 +526,9 @@ typedef struct {
     hmx_glu_store_quad_fn_t       store_quad_fn;
     hmx_glu_store_tail_fn_t       store_tail_fn;
     hmx_glu_store_strip_fn_t      store_strip_fn;
+#if __HVX_ARCH__ == 73
+    bool                          v73_swiglu;  // fork: W8A8 single-group output
+#endif
 } hmx_output_glu_state_t;
 
 bool resolve_hmx_glu_store_fns(
