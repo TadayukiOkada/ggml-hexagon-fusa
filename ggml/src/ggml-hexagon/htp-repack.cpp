@@ -1,4 +1,5 @@
 #include "htp-repack.h"
+#include "htp-fusa-repack.h"
 
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
@@ -256,16 +257,36 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
     }
 
     const int chunk = n_col_tiles / n_threads;
-    std::thread workers[3];
-    for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i] = std::thread([&fn, i, chunk]() {
-            fn(i * chunk, (i + 1) * chunk);
-        });
+    // fork: a failed launch leaves the remaining ranges with the caller.
+    // Never retry a range that may already contain packed data.
+    htp_repack_workers workers;
+    int i = 0;
+    for (; i < n_threads - 1; ++i) {
+        try {
+            workers.threads[i] = std::thread([&fn, i, chunk]() {
+                fn(i * chunk, (i + 1) * chunk);
+            });
+        } catch (const std::exception &) {
+            break;
+        }
     }
-    fn((n_threads - 1) * chunk, n_col_tiles);
-    for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i].join();
-    }
+    fn(i * chunk, n_col_tiles);
+}
+
+// fork: allocate all scratch before modifying the first weight. Schedule
+// worker indices so uneven tile counts differ by at most one tile.
+void htp_repack_equal_rows(ggml_tensor * t) {
+    const size_t row = ggml_row_size(t->type, t->ne[0]);
+    GGML_ASSERT(htp_tiled_row_size(t->type, t->ne[0]) == row);
+    GGML_ASSERT(t->ne[1] > 0 && t->ne[1] <= INT32_MAX);
+    const int tiles = (int) ((t->ne[1] + 31) / 32);
+    const int workers = std::min(tiles, 4);
+    const size_t stride = 32 * row;
+    std::unique_ptr<uint8_t[]> raw(new uint8_t[workers * stride]);
+    const auto begin = [=](int i) { return i * (tiles / workers) + std::min(i, tiles % workers); };
+    repack_parallel_for_ct(ggml_nbytes(t), workers, [&](int first, int last) {
+        htp_repack_tile_range(t, row, raw.get() + first * stride, begin(first), begin(last));
+    });
 }
 
 template <typename SrcElemT, int ELEMS_PER_KTILE, typename PackTileFn>

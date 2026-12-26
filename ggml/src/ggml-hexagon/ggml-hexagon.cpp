@@ -59,7 +59,7 @@
 #include "htp/htp-vtcm.h"
 #include "htp_iface.h"
 #include "htp-drv.h"
-#include "htp-repack.h"
+#include "htp-fusa-repack.h"
 #include "htp-common.h"
 #include "htp-kparams.h"
 #include "htp-fusion.h"
@@ -3035,35 +3035,40 @@ static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_sessio
         return;
     }
     HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
-    std::vector<uint8_t> raw(ggml_nbytes(tensor));
-    memcpy(raw.data(), tensor->data, raw.size());
-    htp_repack_tensor_tiled(tensor, raw.data(), raw.size());
+    htp_repack_in_place(tensor);
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
 
 // LoRA A/B weights stay in the standard layout for good (HTP_TENSOR_FLAT): the fused LoRA ops read
 // them as rows, and a graph that leaves a chain unfused runs those matmuls on the flat-weight
 // kernels. Tiling them once would rule out fusion for every later graph.
-static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
-    if (htp_fusion_enabled(HTP_FUSE_LORA) && htp_session_mdev_count(sess) <= 1) {
-        std::unordered_set<const struct ggml_tensor *> lora_weights;
-        htp_fusion_collect_lora_weights(graph, lora_weights);
-        for (const ggml_tensor * w : lora_weights) {
-            if (!ggml_hexagon_tensor_is_tiled(w)) {
-                ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(w), HTP_TENSOR_FLAT);
+// fork: catch scratch OOM so backend entry points never throw across C APIs.
+static bool ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
+    try {
+        if (htp_fusion_enabled(HTP_FUSE_LORA) && htp_session_mdev_count(sess) <= 1) {
+            std::unordered_set<const struct ggml_tensor *> lora_weights;
+            htp_fusion_collect_lora_weights(graph, lora_weights);
+            for (const ggml_tensor * w : lora_weights) {
+                if (!ggml_hexagon_tensor_is_tiled(w)) {
+                    ggml_hexagon_tensor_set_flags(const_cast<ggml_tensor *>(w), HTP_TENSOR_FLAT);
+                }
             }
         }
-    }
 
-    for (int i = 0; i < graph->n_nodes; ++i) {
-        ggml_tensor * n = graph->nodes[i];
-        if (!ggml_hexagon_op_is_compute(n)) {
-            continue;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            ggml_tensor * n = graph->nodes[i];
+            if (!ggml_hexagon_op_is_compute(n)) {
+                continue;
+            }
+            if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+                ggml_hexagon_tensor_repack(n->src[0], sess);
+            }
         }
-        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
-            ggml_hexagon_tensor_repack(n->src[0], sess);
-        }
+    } catch (const std::bad_alloc &) {
+        GGML_LOG_ERROR("ggml-hex: %s rt-repack failed: out of memory\n", sess->c_name());
+        return false;
     }
+    return true;
 }
 
 static void ggml_hexagon_graph_append_opnode(
@@ -3211,7 +3216,9 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
     auto *     entry     = sess->graph_cache_find(graph);
     const bool cache_hit = entry != nullptr;
     if (!cache_hit) {
-        ggml_hexagon_graph_repack(graph, sess);
+        if (!ggml_hexagon_graph_repack(graph, sess)) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
 
         htp_lower_reset_graph(graph);
         htp_fusion_tag_graph(graph);
@@ -3458,7 +3465,9 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
 
     HEX_VERBOSE("ggml-hex: %s graph-optimize n_nodes %d\n", sess->c_name(), gf->n_nodes);
 
-    ggml_hexagon_graph_repack(gf, sess);
+    if (!ggml_hexagon_graph_repack(gf, sess)) {
+        return;
+    }
 
     const int n = gf->n_nodes;
 
