@@ -311,8 +311,9 @@ static int op_cumsum_impl(struct htp_ops_context * octx, size_t src_elem_size, s
         (const struct htp_cumsum_kernel_params *) octx->kernel_params;
 
     const uint32_t total_rows   = kparams->total_rows;
-    const size_t   src_row_size = src0->nb[1];
-    const size_t   dst_row_size = dst->nb[1];
+    // fork: contiguous views can have an arbitrary nb[1] when ne[1] == 1.
+    const size_t   src_row_size = src0->ne[0] * src_elem_size;
+    const size_t   dst_row_size = dst->ne[0] * dst_elem_size;
 
     uint32_t row_start = 0;
     uint32_t nrows     = total_rows;

@@ -45,6 +45,10 @@ target_link_libraries(test-hexagon-mm-rows PRIVATE ggml)
 add_executable(test-hexagon-lower test-hexagon-lower.cpp)
 target_link_libraries(test-hexagon-lower PRIVATE ggml)
 
+# The scheduler splits ARANGE, SCALE and the final integer cast across two devices.
+add_executable(test-hexagon-index-split test-hexagon-index-split.cpp)
+target_link_libraries(test-hexagon-index-split PRIVATE ggml)
+
 # Splitting a graph at a projection must preserve a shared normalization result.
 add_executable(test-hexagon-split-norm test-hexagon-split-norm.cpp)
 target_link_libraries(test-hexagon-split-norm PRIVATE ggml)

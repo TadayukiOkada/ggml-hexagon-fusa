@@ -58,6 +58,10 @@ struct htp_ops_context {
     struct fastdiv_values n_hvx_div;
     int                   status;
     size_t                ddr_spad_used;
+    const float *         fa_shifts;    // fork: optional per-mask-row offsets, valid during FA
+    struct htp_fa_scan *  fa_pending;   // fork: v73 HMX can classify a Q block before scanning for offsets
+    bool                  fa_wide_mask; // fork: true when a finite mask lane exceeds +-32768 (needs F32 score+mask*log2e)
+    uint32_t              fa_mh_profile; // fork: consumed and cleared with each op's profile
 
     // Must stay last: not cleared by htp_ops_context_reset(), ops init the caches they use
     union {
@@ -150,6 +154,8 @@ struct htp_context {
     struct {
         uint32_t mask, nb1, neq1, nek1, Br, Bc, off, bytes;
         uint16_t G;
+        uint8_t  referenced; // fork: tile eviction
+        uint8_t  unshifted;  // fork: confirmed by a complete row scan (1=plain, 2=wide)
     } fa_mask[HTP_FA_MASK_CACHE];
 
     struct htp_mdev_group  mdev;

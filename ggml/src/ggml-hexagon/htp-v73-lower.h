@@ -3,7 +3,10 @@
 #include "htp-common.h"
 #include "htp-opnode.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 // fork: prevent F32 -> F16 lowering on integer-derived F32 tensors (e.g. token IDs packed into
@@ -12,6 +15,27 @@
 // so mixed-type CONCAT(F32, F16) -> F16 silently corrupts packed token IDs.
 static inline bool htp_v73_lower_is_int_type(enum ggml_type t) {
     return t == GGML_TYPE_I32 || t == GGML_TYPE_I64;
+}
+
+// A graph split can hide both ARANGE and the final cast. Protect rollback
+// vectors on every target, and integer translations/reflections on QF32.
+static inline bool htp_v73_split_index_scale(const htp_opnode & node, bool pre_v79) {
+    float scale, bias;
+    memcpy(&scale, &node.params[0], sizeof(scale));
+    memcpy(&bias, &node.params[1], sizeof(bias));
+    const ggml_tensor * x = node.src0();
+    if (!std::isfinite(scale) || !std::isfinite(bias) || scale == 0 || std::trunc(scale) != scale ||
+        std::trunc(bias) != bias) {
+        return false;
+    }
+    // A copied split input is a leaf. Only broaden the QF32 fallback to
+    // non-unit strides there, not on arbitrary intermediate activations.
+    if (pre_v79 && bias != 0 && (std::abs(scale) == 1 || htp_tensor_root(x)->op == GGML_OP_NONE)) {
+        return true;
+    }
+    // A reverse ramp with an integer stride must also survive F16 lowering.
+    return x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+           scale < 0 && bias == -scale * (float) (x->ne[0] - 1);
 }
 
 static inline bool htp_v73_lower_propagates_int(uint32_t opcode, size_t inp_idx) {
@@ -40,6 +64,81 @@ static inline bool htp_v73_lower_propagates_all_int(uint32_t opcode) {
     return opcode == HTP_OP_ADD || opcode == HTP_OP_SUB || opcode == HTP_OP_MUL;
 }
 
+static inline bool htp_v73_integer_source(const ggml_tensor * root) {
+    return root->op == GGML_OP_ARANGE ||
+           (root->op == GGML_OP_CPY && root->src[0] && htp_v73_lower_is_int_type(root->src[0]->type));
+}
+
+// Backward tracing from an integer cast must follow BOTH arithmetic
+// inputs. Forward propagation needs proof for every operand instead.
+template <typename IsInteger>
+static inline bool htp_v73_all_integer_inputs(const htp_opnode & node, IsInteger is_integer) {
+    if (!htp_v73_lower_propagates_all_int(node.opcode)) return false;
+    bool any = false;
+    for (const ggml_tensor * input : node.inputs) {
+        if (!input) continue;
+        any = true;
+        if (htp_v73_lower_is_int_type(input->type)) continue;
+        if (input->type != GGML_TYPE_F32 || !is_integer(htp_tensor_root(input))) return false;
+    }
+    return any;
+}
+
+// Trace casts backwards through copies and index-preserving inputs, including
+// views. Then trace integer sources forwards for casts in a later graph split.
+// Both walks run on topologically ordered nodes before batches are formed.
+static inline void htp_v73_mark_index_scales(std::vector<htp_opnode> & nodes, bool pre_v79 = false) {
+    if (std::none_of(nodes.begin(), nodes.end(), [](const htp_opnode & n) { return n.opcode == HTP_OP_SCALE; })) {
+        return;
+    }
+    std::unordered_set<const ggml_tensor *> roots;
+    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+        htp_opnode & node = *it;
+        const ggml_tensor * dst = node.outputs.empty() ? nullptr : node.dst();
+        const bool cast = node.opcode == HTP_OP_CPY && dst && htp_v73_lower_is_int_type(dst->type);
+        const bool index = !roots.empty() && dst && roots.count(htp_tensor_root(dst));
+        if (node.opcode == HTP_OP_SCALE) {
+            const bool f32 = node.src0()->type == GGML_TYPE_F32;
+            node.params[HTP_SCALE_PARAM_INDEX] = f32 && (index || htp_v73_split_index_scale(node, pre_v79));
+        }
+        if (cast || index) {
+            for (size_t i = 0; i < node.inputs.size(); ++i) {
+                const ggml_tensor * input = node.inputs[i];
+                if (input && input->type == GGML_TYPE_F32 &&
+                    (htp_v73_lower_propagates_int(node.opcode, i) || htp_v73_lower_propagates_all_int(node.opcode))) {
+                    roots.insert(htp_tensor_root(input));
+                }
+            }
+        }
+    }
+
+    roots.clear();
+    const auto integer = [&](const ggml_tensor * root) {
+        return htp_v73_integer_source(root) || roots.count(root);
+    };
+    for (htp_opnode & node : nodes) {
+        if (node.outputs.empty() || !node.dst() || node.dst()->type != GGML_TYPE_F32) {
+            continue;
+        }
+        bool derived = node.opcode == HTP_OP_ARANGE ||
+                       (node.opcode == HTP_OP_CPY && htp_v73_lower_is_int_type(node.src0()->type));
+        for (size_t i = 0; !derived && i < node.inputs.size(); ++i) {
+            const ggml_tensor * input = node.inputs[i];
+            if (input && input->type == GGML_TYPE_F32 && htp_v73_lower_propagates_int(node.opcode, i)) {
+                derived = integer(htp_tensor_root(input));
+            }
+        }
+        derived = derived || htp_v73_all_integer_inputs(node, integer);
+        if (node.opcode == HTP_OP_SCALE) {
+            derived = derived || node.params[HTP_SCALE_PARAM_INDEX];
+            node.params[HTP_SCALE_PARAM_INDEX] = derived;
+        }
+        if (derived) {
+            roots.insert(htp_tensor_root(node.dst()));
+        }
+    }
+}
+
 template <typename RootMap>
 static inline void htp_v73_lower_block_int_roots(
     const std::vector<const ggml_tensor *> & roots,
@@ -58,9 +157,20 @@ static inline void htp_v73_lower_block_int_roots(
         if (!r || r->type != GGML_TYPE_F32) {
             continue;
         }
-        if (r->op == GGML_OP_ARANGE ||
-            (r->op == GGML_OP_CPY && r->src[0] && htp_v73_lower_is_int_type(r->src[0]->type))) {
+        if (htp_v73_integer_source(r)) {
             int_root[rid] = 1;
+        }
+    }
+
+    // The input and output of an index SCALE must both survive as F32, even if
+    // the original integer producer was in a different scheduler split.
+    for (const htp_opnode & node : nodes) {
+        if (node.opcode == HTP_OP_SCALE && node.params[HTP_SCALE_PARAM_INDEX]) {
+            const int src = root_map.find(htp_tensor_root(node.src0()));
+            const int dst = root_map.find(htp_tensor_root(node.dst()));
+            // Only propagate from the output. The input can also feed unrelated float branches.
+            if (src >= 0) root_safe_class[(size_t) src] = 0;
+            if (dst >= 0) int_root[(size_t) dst] = 1;
         }
     }
 
@@ -90,31 +200,10 @@ static inline void htp_v73_lower_block_int_roots(
                     }
                 }
             }
-            if (!tainted && htp_v73_lower_propagates_all_int(node.opcode)) {
-                bool has_input = false;
-                bool all_int   = true;
-                for (const ggml_tensor * inp : node.inputs) {
-                    if (!inp) {
-                        continue;
-                    }
-                    has_input = true;
-                    if (htp_v73_lower_is_int_type(inp->type)) {
-                        continue;
-                    }
-                    if (inp->type != GGML_TYPE_F32) {
-                        all_int = false;
-                        break;
-                    }
-                    const int in_rid = root_map.find(htp_tensor_root(inp));
-                    if (in_rid < 0 || !int_root[(size_t) in_rid]) {
-                        all_int = false;
-                        break;
-                    }
-                }
-                if (has_input && all_int) {
-                    tainted = true;
-                }
-            }
+            tainted = tainted || htp_v73_all_integer_inputs(node, [&](const ggml_tensor * root) {
+                const int rid = root_map.find(root);
+                return rid >= 0 && int_root[(size_t) rid];
+            });
             if (!tainted) {
                 continue;
             }

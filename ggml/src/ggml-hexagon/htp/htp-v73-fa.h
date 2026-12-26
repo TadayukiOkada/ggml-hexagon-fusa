@@ -1,6 +1,8 @@
 #ifndef HTP_V73_FA_H
 #define HTP_V73_FA_H
 
+#include "htp-fa-cache.h"
+
 #if __HVX_ARCH__ == 73
 
 #include <stdbool.h>
@@ -13,11 +15,13 @@
 
 // fork: cache per-(Q block) active_blocks and tile_mask across layers that share the same
 // mask->data within a batch, reusing ctx->fa_mask_flags (auto-invalidated by main.c).
+#define HTP_FA_SHIFT_NONE_WIDE (UINT32_MAX - 1u)
+
 struct htp_v73_fa_cmask_slot {
     uint16_t n_active;
     uint8_t  mask_is_binary;
     uint8_t  scanned;
-    uint32_t reserved;
+    uint32_t shift_off;  // 0: unknown, UINT32_MAX: no shift, HTP_FA_SHIFT_NONE_WIDE: no shift & |mask|>32768, else byte offset from this slot
     // followed by: uint16_t active[n_kv_blocks] (aligned up to 4B)
     // followed by: uint32_t tile_mask[n_kv_blocks * max_rt]
 };
@@ -43,44 +47,14 @@ static inline struct htp_v73_fa_cmask_slot * htp_v73_fa_cmask_slot_get(
     *out_tmask_off  = tmask_off;
     *out_max_rt     = max_rt;
 
-    for (uint32_t e = 0; e < ctx->fa_mask_n; ++e) {
-        if (ctx->fa_mask[e].G == (uint16_t) G &&
-            ctx->fa_mask[e].mask == mask_addr && ctx->fa_mask[e].nb1 == mask_nb1 &&
-            ctx->fa_mask[e].neq1 == neq1 && ctx->fa_mask[e].nek1 == nek1 &&
-            ctx->fa_mask[e].Br == Br && ctx->fa_mask[e].Bc == Bc) {
-            return (struct htp_v73_fa_cmask_slot *) (ctx->fa_mask_flags + ctx->fa_mask[e].off + (size_t) qb * slot_bytes);
+    bool hit;
+    uint8_t * base = htp_fa_cache_get(ctx, mask_addr, mask_nb1, neq1, nek1, Br, Bc, G, entry_bytes, &hit);
+    if (!base) return NULL;
+    if (!hit) {
+        for (uint32_t i = 0; i < n_q_blocks; ++i) {
+            ((struct htp_v73_fa_cmask_slot *) (base + (size_t) i * slot_bytes))->scanned = 0;
         }
     }
-
-    if (entry_bytes > ctx->fa_mask_flags_size) {
-        return NULL;
-    }
-    uint32_t next = 0;
-    if (ctx->fa_mask_n > 0) {
-        const uint32_t last = ctx->fa_mask_n - 1;
-        next = ctx->fa_mask[last].off + ctx->fa_mask[last].bytes;
-    }
-    if (ctx->fa_mask_n >= HTP_FA_MASK_CACHE || next + entry_bytes > ctx->fa_mask_flags_size) {
-        ctx->fa_mask_n = 0;
-        next = 0;
-    }
-
-    uint8_t * base = ctx->fa_mask_flags + next;
-    for (uint32_t i = 0; i < n_q_blocks; ++i) {
-        ((struct htp_v73_fa_cmask_slot *) (base + (size_t) i * slot_bytes))->scanned = 0;
-    }
-
-    const uint32_t e = ctx->fa_mask_n++;
-    ctx->fa_mask[e].mask  = mask_addr;
-    ctx->fa_mask[e].nb1   = mask_nb1;
-    ctx->fa_mask[e].neq1  = neq1;
-    ctx->fa_mask[e].nek1  = nek1;
-    ctx->fa_mask[e].Br    = Br;
-    ctx->fa_mask[e].Bc    = Bc;
-    ctx->fa_mask[e].off   = next;
-    ctx->fa_mask[e].bytes = (uint32_t) entry_bytes;
-    ctx->fa_mask[e].G     = (uint16_t) G;
-
     return (struct htp_v73_fa_cmask_slot *) (base + (size_t) qb * slot_bytes);
 }
 
@@ -117,7 +91,34 @@ static inline void htp_v73_fa_cmask_save(
     }
     slot->n_active       = (uint16_t) n_active;
     slot->mask_is_binary = mask_is_binary ? 1 : 0;
+    slot->shift_off      = 0;
     slot->scanned        = 1;
+}
+
+// Only a block that actually needs centering consumes extra cache space.
+// Append to the owning entry while it is last. Never evict a tile mask
+// just to save shifts. The usual batch and write invalidations cover both.
+static inline void htp_v73_fa_cache_shifts(struct htp_context * ctx, struct htp_v73_fa_cmask_slot * slot,
+                                           const float * shifts, uint32_t count) {
+    if (!ctx->fa_mask_n) return;
+    if (!shifts) {
+        slot->shift_off = UINT32_MAX;
+        return;
+    }
+    const uint32_t last = ctx->fa_mask_n - 1;
+    const uint32_t base = ctx->fa_mask[last].off;
+    const uint32_t next = base + ctx->fa_mask[last].bytes;
+    const size_t bytes = hex_align_up((size_t) count * sizeof(__fp16), 128);
+    if ((uint8_t *) slot < ctx->fa_mask_flags + base || (uint8_t *) slot >= ctx->fa_mask_flags + next ||
+        next + bytes > ctx->fa_mask_flags_size) {
+        return;
+    }
+    // Every shift is either zero or an exact F16 mask maximum.
+    __fp16 * dst = (__fp16 *) (ctx->fa_mask_flags + next);
+    #pragma clang loop vectorize(disable) interleave(disable)
+    for (uint32_t r = 0; r < count; ++r) dst[r] = (__fp16) shifts[r];
+    ctx->fa_mask[last].bytes += bytes;
+    slot->shift_off = (uint32_t) ((ctx->fa_mask_flags + next) - (uint8_t *) slot);
 }
 
 #endif /* __HVX_ARCH__ == 73 */

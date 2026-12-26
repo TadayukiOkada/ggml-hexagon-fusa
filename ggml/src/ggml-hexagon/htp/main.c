@@ -1525,8 +1525,12 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
         const struct htp_tensor * d = octx->dsts[i];
         if (!d) continue;
         for (uint32_t e = 0; e < ctx->fa_mask_n; e++) {
-            const uint32_t m0 = ctx->fa_mask[e].mask, m1 = m0 + ctx->fa_mask[e].nb1 * ctx->fa_mask[e].neq1;
-            if ((uint32_t) d->data < m1 && m0 < (uint32_t) d->data + d->size) {
+            const uint64_t m0 = ctx->fa_mask[e].mask;
+            const uint64_t m1 = m0 + (ctx->fa_mask[e].neq1
+                ? (uint64_t) (ctx->fa_mask[e].neq1 - 1u) * ctx->fa_mask[e].nb1 +
+                  (uint64_t) ctx->fa_mask[e].nek1 * sizeof(__fp16)
+                : 0u);
+            if (d->data < m1 && m0 < d->data + d->size) {
                 ctx->fa_mask_n = 0;
                 break;
             }
@@ -1685,7 +1689,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             pds[i].cycles_start = prof.cycles_start;
             pds[i].cycles_stop = prof.cycles_stop;
             pds[i].yields   = ctx->diag.n_yields - yields_before;  // inside the op, not the one after it
-            pds[i].reserved = 0;
+            pds[i].reserved = octx->fa_mh_profile;
+            octx->fa_mh_profile = 0;
             for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
                 pds[i].pmu[j] = prof.pmu_counters[j];
             }

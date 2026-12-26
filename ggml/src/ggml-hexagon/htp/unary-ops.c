@@ -245,9 +245,10 @@ static void scale_f32(const void * restrict src,
     memcpy(&scale, &op_params[0], sizeof(float));
     memcpy(&bias,  &op_params[1], sizeof(float));
 
-    // fork: qf32 is not exact below v79, and small tensors can be indices
+    // fork: qf32 is not exact below v79, including large index tensors.
     const struct htp_tensor * src0 = uctx->octx->src[0];
-    const bool exact = htp_v73_scale_f32_use_exact((uint64_t) src0->ne[0] * src0->ne[1] * src0->ne[2] * src0->ne[3]);
+    const bool exact = htp_v73_scale_f32_use_exact((uint64_t) src0->ne[0] * src0->ne[1] * src0->ne[2] * src0->ne[3],
+                                                   op_params[HTP_SCALE_PARAM_INDEX] != 0);
 
     for (uint32_t ir = 0; ir < num_rows; ir++) {
         const uint8_t * restrict src_local = (const uint8_t *)src + (ir * src0_row_size_aligned);
