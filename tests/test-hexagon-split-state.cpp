@@ -3,15 +3,26 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "hexagon-split-profile.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace {
 enum class path { concat, tail, shared_tail, qk, gather, state, private_tail, private_qk, qk_v_view, qk_v_split_2stage };
+
+struct run_opts {
+    profile_capture * cap = nullptr;
+    bool check_fusion = false;
+    bool opfusion_on = true;
+    bool plan_only = false;
+};
 
 struct boundary {
     const ggml_tensor * after;
@@ -65,7 +76,7 @@ static int mismatches(ggml_tensor * t, Expected expected) {
 
 // A same-layout view can hide a second reader even without a scheduler split.
 // Leave the producer's storage poisoned so a skipped store is visible.
-static bool check_view(ggml_backend_t htp, ggml_backend_t cpu, bool mm, bool split, int reader) {
+static bool check_view(ggml_backend_t htp, ggml_backend_t cpu, bool mm, bool split, int reader, const run_opts & opts) {
     constexpr int k = 256, n = 64;
     ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     auto * cw = ggml_init(ip);
@@ -102,32 +113,45 @@ static bool check_view(ggml_backend_t htp, ggml_backend_t cpu, bool mm, bool spl
     auto sched = make_scheduler(htp, cpu, split, b);
     std::fprintf(stderr, "CASE_BEGIN view mm=%d reader=%d split=%d\n", mm, reader, split);
     std::fflush(stderr);
+    if (opts.cap) opts.cap->clear();
     const bool ok = run(sched, htp, graph, {y, first, late});
     std::fprintf(stderr, "CASE_END view mm=%d reader=%d split=%d\n", mm, reader, split);
     std::fflush(stderr);
-    int wrong = ok ? mismatches(first, [mm](size_t) { return mm ? 3.0f : 2.0f; }) : -1;
-    if (ok && late) {
+    bool fusion_ok = true;
+    if (ok && opts.check_fusion && opts.cap) {
+        if (!opts.opfusion_on || reader != 0) {
+            fusion_ok = opts.cap->has_unfused(mm ? "MUL_MAT" : "RMS_NORM");
+        } else {
+            fusion_ok = opts.cap->has(mm ? "MUL_MAT+ADD" : "RMS_NORM+MUL");
+        }
+        if (!fusion_ok) {
+            std::fprintf(stderr, "FUSION_MISMATCH view mm=%d reader=%d split=%d opfusion=%d ops=[%s]\n",
+                         mm, reader, split, opts.opfusion_on, opts.cap->summary().c_str());
+        }
+    }
+    int wrong = !ok ? -1 : opts.plan_only ? 0 : mismatches(first, [mm](size_t) { return mm ? 3.0f : 2.0f; });
+    if (ok && !opts.plan_only && late) {
         wrong += mismatches(late, [](size_t) { return 2.0f; });
     }
-    if (ok && reader == 3) {
+    if (ok && !opts.plan_only && reader == 3) {
         wrong += mismatches(view, [](size_t) { return 1.0f; });
     }
-    std::printf("view mm=%d reader=%d split=%d computed=%d callbacks=%d wrong=%d\n",
-                mm, reader, split, ok, b.visits, wrong);
+    std::printf("view mm=%d reader=%d split=%d computed=%d callbacks=%d fusion=%d wrong=%d\n",
+                mm, reader, split, ok, b.visits, fusion_ok, wrong);
     std::fflush(stdout);
     ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(buf);
     ggml_backend_buffer_free(bw);
     ggml_free(ctx);
     ggml_free(cw);
-    return ok && b.visits == int(split) && wrong == 0;
+    return ok && b.visits == int(split) && fusion_ok && wrong == 0;
 }
 
 // After CONCAT the allocator can give x's slot to mid. Moving mid ahead
 // of x would overwrite it before the final scale in the next graph view.
 enum class move_path { direct, copied, shared };
 
-static bool check_move(ggml_backend_t htp, ggml_backend_t cpu, bool split, bool fixed, move_path path) {
+static bool check_move(ggml_backend_t htp, ggml_backend_t cpu, bool split, bool fixed, move_path path, const run_opts & opts) {
     if (path != move_path::direct && path != move_path::copied && path != move_path::shared) {
         std::printf("move=%d fixed=%d reused=0 split=%d computed=0 callbacks=0 wrong=-1\n",
                     int(path), fixed, split);
@@ -174,29 +198,39 @@ static bool check_move(ggml_backend_t htp, ggml_backend_t cpu, bool split, bool 
     auto sched = make_scheduler(htp, cpu, split, b);
     std::fprintf(stderr, "CASE_BEGIN move=%d fixed=%d split=%d\n", int(path), fixed, split);
     std::fflush(stderr);
+    if (opts.cap) opts.cap->clear();
     const bool ok = run(sched, htp, graph, {x, cat, mid, conv, late});
     const bool reused = mid->data == x->data;
     std::fprintf(stderr, "CASE_END move=%d fixed=%d reused=%d split=%d\n", int(path), fixed, reused, split);
     std::fflush(stderr);
-    int wrong = ok ? mismatches(conv, [](size_t i) { return 5 + std::min<size_t>(3, i / d); }) : -1;
-    if (ok) {
+    bool fusion_ok = true;
+    if (ok && opts.check_fusion && opts.cap) {
+        const bool expect_fuse = opts.opfusion_on && (fixed || path == move_path::copied);
+        fusion_ok = expect_fuse ? opts.cap->has("SSM_CONV+CONCAT") : opts.cap->has_unfused("SSM_CONV");
+        if (!fusion_ok) {
+            std::fprintf(stderr, "FUSION_MISMATCH move=%d fixed=%d reused=%d split=%d opfusion=%d ops=[%s]\n",
+                         int(path), fixed, reused, split, opts.opfusion_on, opts.cap->summary().c_str());
+        }
+    }
+    int wrong = !ok ? -1 : opts.plan_only ? 0 : mismatches(conv, [](size_t i) { return 5 + std::min<size_t>(3, i / d); });
+    if (ok && !opts.plan_only) {
         wrong += mismatches(late, [](size_t) { return 6.0f; });
         if (path != move_path::direct) {
             wrong += mismatches(cell, [](size_t) { return 3.0f; });
         }
     }
-    std::printf("move=%d fixed=%d reused=%d split=%d computed=%d callbacks=%d wrong=%d\n",
-                int(path), fixed, reused, split, ok, b.visits, wrong);
+    std::printf("move=%d fixed=%d reused=%d split=%d computed=%d callbacks=%d fusion=%d wrong=%d\n",
+                int(path), fixed, reused, split, ok, b.visits, fusion_ok, wrong);
     std::fflush(stdout);
     ggml_backend_sched_free(sched);
     if (scratch) ggml_backend_buffer_free(scratch);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_free(ci);
-    return ok && reused != fixed && b.visits == int(split) && wrong == 0;
+    return ok && reused != fixed && b.visits == int(split) && fusion_ok && wrong == 0;
 }
 
-static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split, bool mark) {
+static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split, bool mark, const run_opts & opts) {
     constexpr int dims = 512, tokens = 64, history = 3;
     constexpr int hd = 64, heads = 4;
     const bool gdn = test == path::gather || test == path::state;
@@ -292,11 +326,46 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
     auto sched = make_scheduler(htp, cpu, split, b);
     std::fprintf(stderr, "CASE_BEGIN path=%d split=%d mark=%d\n", int(test), split, mark);
     std::fflush(stderr);
+    if (opts.cap) opts.cap->clear();
     const bool ok = run(sched, htp, graph, {shared, result, pre_v, late});
     std::fprintf(stderr, "CASE_END path=%d split=%d mark=%d\n", int(test), split, mark);
     std::fflush(stderr);
+    bool fusion_ok = true;
+    if (ok && opts.check_fusion && opts.cap) {
+        const char * unfused_op = test == path::gather || test == path::state ? "GATED_DELTA_NET" : "SSM_CONV";
+        if (!opts.opfusion_on) {
+            fusion_ok = opts.cap->has_unfused(unfused_op);
+        } else {
+            switch (test) {
+                case path::concat:
+                case path::tail:
+                case path::shared_tail:
+                case path::gather:
+                case path::state:
+                    fusion_ok = opts.cap->has_unfused(unfused_op);
+                    break;
+                case path::private_tail:
+                    fusion_ok = mark ? opts.cap->has_unfused("SSM_CONV") : opts.cap->has("SSM_CONV+CONCAT+CPY");
+                    break;
+                case path::qk:
+                case path::qk_v_split_2stage:
+                    fusion_ok = opts.cap->has("SSM_CONV+CONCAT") && !opts.cap->has("SSM_CONV+CONCAT+RMS_NORM+RMS_NORM");
+                    break;
+                case path::private_qk:
+                case path::qk_v_view:
+                    fusion_ok = mark
+                        ? (opts.cap->has("SSM_CONV+CONCAT") && !opts.cap->has("SSM_CONV+CONCAT+RMS_NORM+RMS_NORM"))
+                        : opts.cap->has("SSM_CONV+CONCAT+RMS_NORM+RMS_NORM");
+                    break;
+            }
+        }
+        if (!fusion_ok) {
+            std::fprintf(stderr, "FUSION_MISMATCH path=%d split=%d mark=%d opfusion=%d ops=[%s]\n",
+                         int(test), split, mark, opts.opfusion_on, opts.cap->summary().c_str());
+        }
+    }
     int wrong = 0;
-    if (ok) {
+    if (ok && !opts.plan_only) {
         auto conv = [](size_t i) { return 5.0f + std::min<int>(3, i / dims); };
         auto joined = [](size_t i) { return i % (history + tokens) < history ? 1.0f : 2.0f; };
         if (gdn) {
@@ -335,19 +404,19 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
             });
         }
     }
-    std::printf("path=%d split=%d mark=%d computed=%d callbacks=%d wrong=%d\n",
-                int(test), split, mark, ok, b.visits, wrong);
+    std::printf("path=%d split=%d mark=%d computed=%d callbacks=%d fusion=%d wrong=%d\n",
+                int(test), split, mark, ok, b.visits, fusion_ok, wrong);
     std::fflush(stdout);
     ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
-    return ok && b.visits == int(split) && wrong == 0;
+    return ok && b.visits == int(split) && fusion_ok && wrong == 0;
 }
 
 // GDN returns scores and a state tail. Sending the tail straight to the cell
 // is safe only when no other reader needs the state in the original result,
 // including via a two-stage view derived from a scores view (before or across a split).
-static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool split) {
+static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool split, const run_opts & opts) {
     constexpr int hd = 64, heads = 4, scores = hd * heads, size = hd * scores;
     auto * ctx = ggml_init({64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
     auto * graph = ggml_new_graph(ctx);
@@ -413,11 +482,28 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     auto sched = make_scheduler(htp, cpu, split, b);
     std::fprintf(stderr, "CASE_BEGIN store=%d split=%d\n", reader, split);
     std::fflush(stderr);
+    if (opts.cap) opts.cap->clear();
     const bool ok = run(sched, htp, graph, {gather, move, out, store, pre_keep, late});
     std::fprintf(stderr, "CASE_END store=%d split=%d\n", reader, split);
     std::fflush(stderr);
+    bool fusion_ok = true;
+    if (ok && opts.check_fusion && opts.cap) {
+        if (!opts.opfusion_on) {
+            fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
+        } else if (reader == 0 || reader == 6) {
+            fusion_ok = split ? opts.cap->has_unfused("GATED_DELTA_NET") : opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
+        } else if (reader == 1 || reader == 2) {
+            fusion_ok = opts.cap->has("GATED_DELTA_NET+CPY") && !opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
+        } else {
+            fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
+        }
+        if (!fusion_ok) {
+            std::fprintf(stderr, "FUSION_MISMATCH store=%d split=%d opfusion=%d ops=[%s]\n",
+                         reader, split, opts.opfusion_on, opts.cap->summary().c_str());
+        }
+    }
     int wrong = 0;
-    if (ok) {
+    if (ok && !opts.plan_only) {
         const bool reads_scores = reader == 0 || reader == 6;
         wrong += mismatches(cell, [](size_t) { return 2.0f; });
         wrong += mismatches(late, [reads_scores](size_t) { return reads_scores ? 0.0f : 4.0f; });
@@ -428,18 +514,38 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
             wrong += mismatches(pre_keep, [](size_t) { return 0.0f; });
         }
     }
-    std::printf("store=%d split=%d computed=%d callbacks=%d wrong=%d\n", reader, split, ok, b.visits, wrong);
+    std::printf("store=%d split=%d computed=%d callbacks=%d fusion=%d wrong=%d\n",
+                reader, split, ok, b.visits, fusion_ok, wrong);
     std::fflush(stdout);
     ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
-    return ok && b.visits == int(split) && wrong == 0;
+    return ok && b.visits == int(split) && fusion_ok && wrong == 0;
 }
 } // namespace
 
 int main(int argc, char ** argv) {
+    const char * dev_name = "HTP0";
+    run_opts opts;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--plan-only") == 0) {
+            opts.plan_only = true;
+        } else {
+            dev_name = argv[i];
+        }
+    }
+    opts.check_fusion = configure_split_profile(opts.plan_only);
+    const char * fuse_env = std::getenv("GGML_HEXAGON_OPFUSION");
+    opts.opfusion_on = !fuse_env || std::atoi(fuse_env) != 0;
+
     ggml_backend_load_all();
-    auto htp = ggml_backend_init_by_name(argc > 1 ? argv[1] : "HTP0", nullptr);
+    profile_capture cap;
+    if (opts.check_fusion) {
+        opts.cap = &cap;
+        ggml_log_get(&cap.prev, &cap.prev_data);
+        ggml_log_set(profile_capture::callback, &cap);
+    }
+    auto htp = ggml_backend_init_by_name(dev_name, nullptr);
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
     if (htp && cpu) {
@@ -457,7 +563,7 @@ int main(int argc, char ** argv) {
             for (int mi = 0; mi < 2; ++mi) {
                 const bool mm = mi != 0;
                 for (int reader = 0; reader < 4; ++reader) {
-                    if (!check_view(htp, cpu, mm, split, reader)) rc = 1;
+                    if (!check_view(htp, cpu, mm, split, reader, opts)) rc = 1;
                 }
             }
             for (int fi = 0; fi < 2; ++fi) {
@@ -473,7 +579,7 @@ int main(int argc, char ** argv) {
                         continue;
                     }
                     seen |= (1u << idx);
-                    if (!check_move(htp, cpu, split, fixed, p)) rc = 1;
+                    if (!check_move(htp, cpu, split, fixed, p, opts)) rc = 1;
                 }
                 if (seen != 0x7u) {
                     std::fprintf(stderr, "ERROR incomplete move_path mask=0x%x fixed=%d split=%d\n",
@@ -484,7 +590,7 @@ int main(int argc, char ** argv) {
         }
         for (int i = 0; i < 9; ++i) {
             for (int si = 0; si < 2; ++si) {
-                if (!check_store(htp, cpu, i, si != 0)) {
+                if (!check_store(htp, cpu, i, si != 0, opts)) {
                     rc = 1;
                 }
             }
@@ -501,7 +607,7 @@ int main(int argc, char ** argv) {
             seen_paths |= (1u << idx);
             for (int si = 0; si < 2; ++si) {
                 for (int mi = 0; mi < 2; ++mi) {
-                    if (!check(htp, cpu, p, si != 0, mi != 0)) {
+                    if (!check(htp, cpu, p, si != 0, mi != 0, opts)) {
                         rc = 1;
                     }
                 }
@@ -511,6 +617,9 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "ERROR incomplete path mask=0x%x\n", seen_paths);
             rc = 1;
         }
+    }
+    if (opts.check_fusion) {
+        ggml_log_set(cap.prev, cap.prev_data);
     }
     if (htp) ggml_backend_free(htp);
     if (cpu) ggml_backend_free(cpu);

@@ -84,6 +84,11 @@ if (NOT CMAKE_CROSSCOMPILING)
             target_link_libraries(test-hexagon-io-trace PRIVATE ggml)
             add_dependencies(test-hexagon-io-trace ggml-hexagon)
             add_test(NAME hexagon-io-trace COMMAND test-hexagon-io-trace)
+            add_test(NAME hexagon-split-state-plan COMMAND test-hexagon-split-state HTP0 --plan-only)
+            add_test(NAME hexagon-split-norm-plan COMMAND test-hexagon-split-norm HTP0 --plan-only)
+            # Exercise the inherited-off case. Both tests must enable profiling themselves.
+            set_tests_properties(hexagon-split-state-plan hexagon-split-norm-plan PROPERTIES
+                ENVIRONMENT "GGML_HEXAGON_PROFILE=0" FAIL_REGULAR_EXPRESSION "Profiling mode 0 ")
         endif()
         add_test(NAME hexagon-repack-failure COMMAND test-hexagon-repack-failure)
     endif()
