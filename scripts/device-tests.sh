@@ -59,6 +59,23 @@ run() { # timeout log tool args...
     timeout -s TERM "$t" "$pkg/run.sh" "$@" < /dev/null > "$log" 2>&1
 }
 
+# FA_SELECT is a preference. Report the kernels that actually ran, including
+# F16 fallbacks in the W8A8 suite. Count profile events, not test cases.
+fa_coverage() {
+    awk -F '[|]' -v suite="$1" '
+        /HTP0 hwinfo:.* hmx 0,/ { no_hmx = 1 }
+        /HTP0 profile-op FLASH_ATTN_EXT[|]/ {
+            if ($6 ~ /^hvx /) hvx++
+            if ($6 ~ /^hmx-f16-/) f16++
+            if ($6 ~ /^hmx-w8a8-/ && $4 ~ / x q8_0 x q8_0 /) w8++
+        }
+        END {
+            printf "%s profile events hvx=%d hmx-f16=%d hmx-w8a8-q8=%d\n", suite, hvx, f16, w8
+            if (suite == "FLASH_ATTN_EXT_HVX" && !hvx) exit 1
+            if (suite == "FLASH_ATTN_EXT_W8A8" && !no_hmx && !w8) exit 1
+        }' "$2"
+}
+
 summary=$out/summary.txt
 echo "package: $(head -1 "$pkg/BUILD_INFO.txt")" | tee "$summary"
 echo "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$summary"
@@ -74,10 +91,11 @@ if [ $ops -eq 1 ]; then
     # below are the runs with another setting
     # LORA_FUSION_UNFUSED: the LORA_FUSION cases with the chains left unfused (GGML_HEXAGON_LORA_UNFUSED),
     # the adapter weights flat on the flat-weight matmuls, as when a fused op does not fit
+    # FLASH_ATTN_EXT_HVX: FLASH_ATTN_EXT finite-mask/bias/ALiBi cases with GGML_HEXAGON_FA_SELECT=1 (HVX kernel)
     # FLASH_ATTN_EXT_W8A8: FLASH_ATTN_EXT with GGML_HEXAGON_FA_SELECT=3 (W8A8 for Q8_0 K/V, not the v73 default)
     # *_FWHT0: the matmuls with GGML_HEXAGON_MM_FWHT=0. The FWHT rotation of the default clips the uniform
     # random test weights, so tests/known-failures.txt allows larger errors there; these runs keep upstream's limit
-    variants="FLASH_ATTN_EXT_W8A8 LORA_FUSION_UNFUSED MUL_MAT_FWHT0 MUL_MAT_ID_FWHT0 MUL_MAT_GLU_FWHT0
+    variants="FLASH_ATTN_EXT_HVX FLASH_ATTN_EXT_W8A8 LORA_FUSION_UNFUSED MUL_MAT_FWHT0 MUL_MAT_ID_FWHT0 MUL_MAT_GLU_FWHT0
         MUL_MAT_ADD_RESIDUAL_FWHT0 NORM_MUL_MAT_FWHT0 MUL_MAT_FUSION_FWHT0 MUL_MAT_ADD_FWHT0 MUL_MAT_ID_SHARED_FWHT0"
     { grep -aoE '^  [A-Za-z_0-9]+\(' "$out/support.log" | tr -d ' ('; printf '%s\n' $variants; } | sort -u > "$out/ops.txt"
     if ! grep -q '^MUL_MAT_FUSION$' "$out/ops.txt"; then
@@ -88,7 +106,9 @@ if [ $ops -eq 1 ]; then
     ops_bad=0
     for op in $(cat "$out/ops.txt"); do
         o=${op%_UNFUSED}; unfused=0; [ "$o" != "$op" ] && unfused=1
-        if [ "$op" = FLASH_ATTN_EXT_W8A8 ]; then
+        if [ "$op" = FLASH_ATTN_EXT_HVX ]; then
+            (export GGML_HEXAGON_FA_SELECT=1 GGML_HEXAGON_PROFILE=1; run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o FLASH_ATTN_EXT -p '(finite_mask|offset_mask|range_mask|wide_finite|extreme_bias|alibi_nonwide)')
+        elif [ "$op" = FLASH_ATTN_EXT_W8A8 ]; then
             # a subshell: POSIX leaves open whether an assignment before a function call outlives it
             (export GGML_HEXAGON_FA_SELECT=3 GGML_HEXAGON_PROFILE=1; run 3600 "$out/test_$op.log" test-backend-ops-hex test -b HTP0 -j 1 -o FLASH_ATTN_EXT)
         elif [ "${op%_FWHT0}" != "$op" ]; then
@@ -98,6 +118,13 @@ if [ $ops -eq 1 ]; then
         fi
         rc=$?
         echo "test $op rc=$rc $(grep -aE '[0-9]+/[0-9]+ tests passed' "$out/test_$op.log" | tail -1 | tr -s ' ')" | tee -a "$summary"
+        if [ "$rc" -eq 0 ] && { [ "$op" = FLASH_ATTN_EXT_W8A8 ] || [ "$op" = FLASH_ATTN_EXT_HVX ]; }; then
+            if ! coverage=$(fa_coverage "$op" "$out/test_$op.log"); then
+                echo "$op did not exercise the requested kernel" | tee -a "$summary"
+                ops_bad=1
+            fi
+            echo "$coverage" | tee -a "$summary"
+        fi
         if [ $rc -ne 0 ]; then
             if [ $rc -lt 0 ] || [ $rc -gt 128 ] || [ $rc -eq 124 ] || [ $rc -eq 126 ] || [ $rc -eq 127 ]; then
                 ops_bad=1
@@ -118,6 +145,7 @@ if [ $long -eq 1 ]; then
     for spec in \
         "cont CONT ne=\[(1024,(768|1152),1,1|32,32,(768|1152),1|128,8,(512,4|4096,1|16384,1))\]" \
         "lmhead MUL_MAT m=(151936|262144)," \
+        "w8a8 MUL_MAT type_a=(q4_0|q8_0),type_b=f32,m=4096,n=512,k=4096," \
         "attn32 MUL_MAT type_a=f32,type_b=f32,m=(512|1024|128),n=(504|1004)," \
         "attnact MUL_MAT type=f32,m=(512|1024)," \
         "softmax SOFT_MAX ne=\[(512,128,16,4|4096,512,16,1|8192,512,16,1)\]" \

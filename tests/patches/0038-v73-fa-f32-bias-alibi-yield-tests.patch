@@ -1,0 +1,296 @@
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 146a1bf..9bdf844 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8279,6 +8279,34 @@ struct test_norm_mul_mat : public test_case {
+     }
+ };
+ 
++// Large K quantized matmul feeding RMS_NORM so backend F16-output lowering is exercised
++// across the v73 VTCM tiling threshold (e.g. K=7680, M=512, N=2017 vs N=2048).
++struct test_mul_mat_norm_f16_out : public test_case {
++    const ggml_type type;
++    const int64_t k;
++    const int64_t m;
++    const int64_t n;
++
++    std::string vars() override { return VARS_TO_STR4(type, k, m, n) + ",f16_out=1"; }
++    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_FUSION"; }
++    bool run_whole_graph() override { return true; }
++    double max_nmse_err() override { return 5e-4; }
++
++    test_mul_mat_norm_f16_out(ggml_type type, int64_t k, int64_t m, int64_t n)
++        : type(type), k(k), m(m), n(n) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, m);
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++        ggml_set_name(w, "w");
++        ggml_set_name(x, "x");
++        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
++        ggml_tensor * out = ggml_rms_norm(ctx, mm, 1e-6f);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // post-norm with the residual added and the rows scaled by one value (gemma's per-layer output scale),
+ // run as one graph: backends may fuse the chain
+ struct test_rms_norm_add_scale : public test_case {
+@@ -12014,6 +12042,98 @@ struct test_flash_attn_ext_wide_finite : public test_flash_attn_ext {
+     }
+ };
+ 
++// Unaligned KV lengths (e.g. 65, 513) with wide finite masks (|mask| > 32768).
++struct test_flash_attn_ext_wide_finite_nk : public test_flash_attn_ext {
++    const float neg_mask;
++    const float pos_mask;
++    test_flash_attn_ext_wide_finite_nk(int64_t g, int64_t kv_len, float neg_mask, float pos_mask = 0.f, ggml_type type_KV = GGML_TYPE_F16)
++        : test_flash_attn_ext(128, 128, 1, {g, 1}, kv_len, 4, true, false, 0.f, 0.f,
++                              GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false),
++          neg_mask(neg_mask), pos_mask(pos_mask) {}
++    std::string vars() override {
++        return test_flash_attn_ext::vars() + ",wide_finite_nk=1,neg_mask=" + std::to_string((int) neg_mask) +
++               ",pos_mask=" + std::to_string((int) pos_mask);
++    }
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext::initialize_tensors(ctx);
++        ggml_tensor * qt = ggml_get_tensor(ctx, "q");
++        std::vector<float> q(ggml_nelements(qt));
++        for (int64_t h = 0; h < nr23[0]; ++h) {
++            for (int64_t r = 0; r < nb; ++r) {
++                const float qv = (r & 1) ? 74.f : 64.f;
++                std::fill_n(q.data() + (h*nb + r)*hsk, hsk, qv);
++            }
++        }
++        ggml_backend_tensor_set(qt, q.data(), 0, q.size()*sizeof(q[0]));
++        std::vector<float> k(kv*hsk), v(kv*hsv);
++        std::vector<ggml_fp16_t> m(kv*nb);
++        const int64_t mid = kv / 2;
++        for (int64_t i = 0; i < kv; ++i) {
++            const bool hi = i >= mid;
++            std::fill_n(k.data() + i*hsk, hsk, hi ? 50.f : pos_mask > 0 ? -50.f : 0.f);
++            std::fill_n(v.data() + i*hsv, hsv, hi ? 1.f : 0.25f);
++            const bool hidden = pos_mask > 0 && i >= kv - 13;
++            const ggml_fp16_t mv = ggml_fp32_to_fp16(hidden ? -INFINITY : hi ? neg_mask : pos_mask);
++            for (int64_t j = 0; j < nb; ++j) {
++                m[j*kv + i] = mv;
++            }
++        }
++        for (auto & kv_data : {std::make_pair("k", &k), std::make_pair("v", &v)}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, kv_data.first);
++            std::vector<uint8_t> packed(ggml_nbytes(t));
++            ggml_quantize_chunk(t->type, kv_data.second->data(), packed.data(), 0, kv, t->ne[0], nullptr);
++            ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
++        }
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), m.data(), 0, m.size()*sizeof(m[0]));
++    }
++};
++
++// Non-wide mask (-19776) with an F16-exact non-power-of-two ALiBi slope (n_head=2 -> head 0 slope 7/8 = 0.875,
++// head 1 slope 49/64 = 0.765625): QK1 = 17312 (exact in F16, Q8_0, and HMX log2e F16 = 24976), QK0 = 4.
++// Rounding mask*slope (-17304) to F16 (-17312) before adding QK turns true score +8.0 (+4 over QK0)
++// into 0.0 (-4 below QK0) and reverses the winning key on HVX.
++struct test_flash_attn_ext_alibi_nonwide : public test_flash_attn_ext {
++    explicit test_flash_attn_ext_alibi_nonwide(ggml_type type_KV = GGML_TYPE_F16)
++        : test_flash_attn_ext(64, 64, 1, {2, 1}, 128, 4, true, false, -2.0f * log2f(0.875f), 0.f,
++                              GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false) {}
++    std::string vars() override { return test_flash_attn_ext::vars() + ",alibi_nonwide=1"; }
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext::initialize_tensors(ctx);
++        init_tensor_uniform(ggml_get_tensor(ctx, "q"), 16.f, 16.f);
++        std::vector<float> k(kv*hsk, 0.f), v(kv*hsv);
++        std::vector<ggml_fp16_t> m(kv*nb);
++        for (int64_t i = 0; i < kv; ++i) {
++            const bool hi = i >= 64;
++            float * kr = k.data() + i*hsk;
++            for (int blk = 0; blk < 2; ++blk) {
++                float * b = kr + blk * 32;
++                if (hi) {
++                    // d=2.0, qs=[127, 66*22, 65*9] -> block sum 4328, row sum 8656 -> QK1 = 17312.0 exact
++                    b[0] = 254.f;
++                    std::fill_n(b + 1, 22, 132.f);
++                    std::fill_n(b + 23, 9, 130.f);
++                } else {
++                    // d=1/128, qs=[127, 1, 0*30] -> block sum 1.0, row sum 2.0 -> QK0 = 4.0 exact
++                    b[0] = 127.f / 128.f;
++                    b[1] = 1.f / 128.f;
++                }
++            }
++            std::fill_n(v.data() + i*hsv, hsv, hi ? 1.f : 0.f);
++            const ggml_fp16_t mv = ggml_fp32_to_fp16(hi ? -19776.f : 0.f);
++            for (int64_t j = 0; j < nb; ++j) {
++                m[j*kv + i] = mv;
++            }
++        }
++        for (auto & kv_data : {std::make_pair("k", &k), std::make_pair("v", &v)}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, kv_data.first);
++            std::vector<uint8_t> packed(ggml_nbytes(t));
++            ggml_quantize_chunk(t->type, kv_data.second->data(), packed.data(), 0, kv, t->ne[0], nullptr);
++            ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
++        }
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), m.data(), 0, m.size()*sizeof(m[0]));
++    }
++};
++
+ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
+     const int64_t n_swa;
+     const int64_t pos_shift;
+@@ -12556,6 +12676,93 @@ struct test_fa_sink_normalization : public test_flash_attn_ext {
+     }
+ };
+ 
++// Extreme F32 indexed bias cases:
++// mode 0: F32 bias 40044.0 cancelling F16 mask -40032.0 (narrowing bias to F16 reverses the winner).
++// mode 1: floor saturation (< -65472 in log2 domain) across single and multi-KV blocks.
++// mode 2: ceiling saturation (> +65504 in log2 domain) across single and multi-KV blocks.
++// modes 3/4: a large common offset erases an 8-point gap in F16 without saturating.
++struct test_flash_attn_ext_bias_extreme : public test_flash_attn_ext_bias_indexed {
++    const int mode;
++    test_flash_attn_ext_bias_extreme(int mode, int64_t gqa, ggml_type type_KV, bool sinks = false)
++        : test_flash_attn_ext_bias_indexed(128, 1, gqa, mode == 0 ? 512 : 1024, 4, 1, mode == 0 ? 2 : 3,
++                                           false, sinks, type_KV, 0.0f, false, false, 0),
++          mode(mode) {}
++    std::string vars() override {
++        return test_flash_attn_ext_bias_indexed::vars() + ",extreme_bias=" + std::to_string(mode);
++    }
++    void initialize_tensors(ggml_context * ctx) override {
++        test_flash_attn_ext_bias_indexed::initialize_tensors(ctx);
++        std::vector<float> k(kv*hs, 0.f), v(kv*hs, 0.f);
++        std::vector<ggml_fp16_t> m(kv*nb);
++        std::vector<int32_t> idx(kv*nb, 0);
++        std::vector<float> bias(n_bins*nh*gqa*nb, 0.f);
++
++        if (mode == 0) {
++            init_tensor_uniform(ggml_get_tensor(ctx, "q"), 1.f, 1.f);
++            const float k0 = 4.0f / sqrtf((float) hs);
++            for (int64_t i = 0; i < kv; ++i) {
++                const bool hi = i >= kv / 2;
++                std::fill_n(k.data() + i*hs, hs, hi ? 0.f : k0);
++                std::fill_n(v.data() + i*hs, hs, hi ? 1.f : 0.f);
++                for (int64_t j = 0; j < nb; ++j) {
++                    m[j*kv + i]   = ggml_fp32_to_fp16(hi ? -40032.f : 0.f);
++                    idx[j*kv + i] = hi ? 1 : 0;
++                }
++            }
++            for (int64_t j = 0; j < nb; ++j) {
++                for (int64_t h = 0; h < nh*gqa; ++h) {
++                    bias[(j*nh*gqa + h)*n_bins + 0] = 0.f;
++                    bias[(j*nh*gqa + h)*n_bins + 1] = 40044.f;
++                }
++            }
++        } else {
++            init_tensor_uniform(ggml_get_tensor(ctx, "q"), 0.f, 0.f);
++            const float base = mode == 1 ? -50000.f : mode == 2 ? 50000.f : mode == 3 ? 40017.f : -40009.f;
++            for (int64_t i = 0; i < kv; ++i) {
++                const bool v_hi = (i < 256) || (i >= 512 && i < 768);
++                std::fill_n(v.data() + i*hs, hs, v_hi ? 1.f : 0.f);
++                // j=0: single-block saturation; j=1: block 1 beats block 0;
++                // j=2: block 0 beats block 1; j=3: hidden block 0 then saturated block 1.
++                for (int64_t j = 0; j < nb; ++j) {
++                    float mv = -INFINITY;
++                    int32_t bi = 0;
++                    if (j == 0 && i < 512) {
++                        mv = 0.f; bi = i < 256 ? 0 : 1;
++                    } else if (j == 1 && i >= 256 && i < 768) {
++                        mv = 0.f; bi = i < 512 ? 2 : 0;
++                    } else if (j == 2 && (i < 256 || i >= 768)) {
++                        mv = 0.f; bi = i < 256 ? 0 : 2;
++                    } else if (j == 3 && i >= 512) {
++                        mv = 0.f; bi = i < 768 ? 0 : 1;
++                    }
++                    m[j*kv + i]   = ggml_fp32_to_fp16(mv);
++                    idx[j*kv + i] = bi;
++                }
++            }
++            for (int64_t j = 0; j < nb; ++j) {
++                for (int64_t h = 0; h < nh*gqa; ++h) {
++                    bias[(j*nh*gqa + h)*n_bins + 0] = base;
++                    bias[(j*nh*gqa + h)*n_bins + 1] = base - 8.f;
++                    bias[(j*nh*gqa + h)*n_bins + 2] = base - 4.f;
++                }
++            }
++            if (sinks) {
++                std::vector<float> sd(nh*gqa, base + 0.5f);
++                ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), sd.data(), 0, sd.size()*sizeof(float));
++            }
++        }
++        for (auto & kv_data : {std::make_pair("k", &k), std::make_pair("v", &v)}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, kv_data.first);
++            std::vector<uint8_t> packed(ggml_nbytes(t));
++            ggml_quantize_chunk(t->type, kv_data.second->data(), packed.data(), 0, kv, t->ne[0], nullptr);
++            ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
++        }
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), m.data(), 0, m.size()*sizeof(m[0]));
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "bias_idxs"), idx.data(), 0, idx.size()*sizeof(idx[0]));
++        ggml_backend_tensor_set(ggml_get_tensor(ctx, "bias"), bias.data(), 0, bias.size()*sizeof(bias[0]));
++    }
++};
++
+ // GGML_OP_CROSS_ENTROPY_LOSS
+ struct test_cross_entropy_loss : public test_case {
+     const ggml_type type;
+@@ -14122,12 +14329,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_long_ops() {
+     test_cases.emplace_back(new test_cont(GGML_TYPE_F16, { 128, 8, 512, 4 }, false, { 1, 2, 0, 3 }));
+     test_cases.emplace_back(new test_cont(GGML_TYPE_F16, { 128, 8, 4096, 1 }, false, { 1, 2, 0, 3 }));
+ 
+-    // output projection over a whole ubatch (perplexity, embeddings)
++    // output projection over a whole ubatch (perplexity, embeddings) and single-token vocab decode (MV round split)
+     for (int64_t n_tokens : { 256, 512 }) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 151936, n_tokens, 1024, { 1, 1 }, { 1, 1 }));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 151936, n_tokens, 2048, { 1, 1 }, { 1, 1 }));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 262144, n_tokens, 1536, { 1, 1 }, { 1, 1 }));
+     }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 262144, 1, 1536, { 1, 1 }, { 1, 1 }));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 262144, 1, 1536, { 1, 1 }, { 1, 1 }));
++    // W8A8 quantized prefill (input prep + HMX rounds yield points)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 4096, 512, 4096, { 1, 1 }, { 1, 1 }));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 512, 4096, { 1, 1 }, { 1, 1 }));
+ 
+     // prefill attention against a long KV cache: head 128 with 16/8 heads, head 64 with 32/8 heads
+     for (int64_t kv : { 512, 4096, 8192, 16384 }) {
+@@ -18077,8 +18289,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_flash_attn_ext_wide_finite(g, -60000.f));
+         for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+             test_cases.emplace_back(new test_flash_attn_ext_wide_finite(g, -40000.f, 40000.f, type_KV));
++            for (int64_t kv_len : {65, 513}) {
++                test_cases.emplace_back(new test_flash_attn_ext_wide_finite_nk(g, kv_len, -40000.f, 40000.f, type_KV));
++            }
++            for (int mode : {0, 1, 2, 3, 4}) {
++                test_cases.emplace_back(new test_flash_attn_ext_bias_extreme(mode, g, type_KV, false));
++            }
+         }
+     }
++    test_cases.emplace_back(new test_flash_attn_ext_bias_extreme(1, 4, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_ext_bias_extreme(3, 4, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_ext_alibi_nonwide(GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+ 
+     // sparse mask with large batch size
+@@ -18817,6 +19038,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+     test_cases.emplace_back(new test_norm_mul_mat(GGML_TYPE_IQ2_XXS, 1024, 1056, 70, 3, false)); // the norm and the IQ2_XXS table in VTCM
++    // Two-projection norm+matmul pairs with 128-multiple M (mm_pair_worker) and non-128-multiple M guard
++    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
++        for (int64_t n : {1, 70}) {
++            test_cases.emplace_back(new test_norm_mul_mat(type, 1536, 1024, n, 2, false));
++        }
++    }
++    test_cases.emplace_back(new test_norm_mul_mat(GGML_TYPE_Q4_0, 1536, 1056, 1, 2, false));
++    // Large-K Q4_0 matmul feeding RMS_NORM across v73 F16-output VTCM tiling boundary
++    for (int64_t m : {2017, 2048}) {
++        test_cases.emplace_back(new test_mul_mat_norm_f16_out(GGML_TYPE_Q4_0, 7680, m, 512));
++    }
+ 
+     // LoRA fusion: single MUL_MAT+LoRA across base/LoRA dtypes, ranks, batch sizes, outputs, scales
+     for (ggml_type type_w : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F16}) {
+@@ -18938,6 +19168,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_rms_norm_rope(256, 1, 33, mode, false));
+         test_cases.emplace_back(new test_rms_norm_rope(512, 8, 7, mode, true));
+     }
++    test_cases.emplace_back(new test_rms_norm_rope(128, 16, 512, GGML_ROPE_TYPE_NEOX, false));
++    test_cases.emplace_back(new test_rms_norm_rope(128, 4, 512, GGML_ROPE_TYPE_NEOX, false));
+ 
+     return test_cases;
+ }
