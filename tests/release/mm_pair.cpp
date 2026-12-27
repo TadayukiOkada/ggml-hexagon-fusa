@@ -156,6 +156,28 @@ int main() {
                 skip(d[0].type, HTP_TYPE_F32);
                 skip(mm.vtcm_dst_size_per_hvx, n - 1);
                 skip(mm.vtcm_src0_size_per_hvx, static_cast<size_t>(depth) * stride - 1);
+
+                // One condition at a time: every other field stays consistent and the scratch is ample.
+                auto reject = [&](auto change) {
+                    const htp_tensor w0 = w[0], w1 = w[1], d0 = d[0], d1 = d[1], x = act;
+                    const htp_mm_context saved = mm;
+                    mm.vtcm_src0_size_per_hvx = mm.vtcm_dst_size_per_hvx = 1u << 30;
+                    assert(htp_v73_mm_pair_eligible(&mm, &p));
+                    change();
+                    assert(!htp_v73_mm_pair_eligible(&mm, &p));
+                    w[0] = w0; w[1] = w1; d[0] = d0; d[1] = d1; act = x; mm = saved;
+                };
+                for (unsigned bad_k : {960u, 1056u, 2112u}) {
+                    reject([&] { act.ne[0] = w[0].ne[0] = w[1].ne[0] = bad_k; });
+                }
+                for (unsigned tail : {32u, 64u}) {  // a partial stripe would lose its last columns
+                    reject([&] { w[0].ne[1] = w[1].ne[1] = d[0].ne[0] = d[1].ne[0] = n + tail; });
+                }
+                reject([&] { w[1].ne[0] = k + 64; });
+                reject([&] { d[1].ne[0] = n + 128; });
+                reject([&] { d[1].type = HTP_TYPE_F32; });
+                static float scale;
+                reject([&] { mm.vtcm_scales[1] = &scale; });
             }
         }
     }
