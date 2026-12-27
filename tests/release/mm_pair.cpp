@@ -1,5 +1,6 @@
 // Host test of the v73 gate/up DMA schedule across prefetch depths. Each tile carries its
 // first column index in place of the weights, so a swapped or overwritten slot is visible.
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -13,7 +14,13 @@ typedef short __fp16;
 
 using dma_addr_t = uint64_t;
 struct dma_data { void * dst; dma_addr_t src; };
-struct dma_queue { std::deque<dma_data> pending; uint32_t max_depth = 16; };
+struct dma_queue {
+    unsigned depth, tiles, worker;
+    uint8_t * slots;
+    const htp_tensor * outputs;
+    unsigned pushed = 0, popped = 0;
+    std::deque<dma_data> pending{};
+};
 struct htp_thread_t { dma_queue * dma_q; void * trace; };
 struct context { struct { unsigned count; } mdev; };
 struct htp_ops_context { context * ctx; unsigned n_hvx; const void * kernel_params; htp_tensor * src[2]; htp_tensor * dsts[2]; };
@@ -28,30 +35,43 @@ struct htp_mm_context {
 };
 
 static constexpr int hvx_tiled_store_row_f16_none = 0;
-static constexpr dma_addr_t base = 1ULL << 33;
+// Separate mappings: neither projection has to follow the other in memory.
+static constexpr dma_addr_t bases[] = {1ULL << 33, 1ULL << 35};
 static unsigned g_k = 1536;
 static unsigned g_bytes = 1536 * 18;
 
 static dma_data dma_make_data(void * dst, dma_addr_t src) { return {dst, src}; }
 static void dma_queue_push(dma_queue * q, dma_data t, unsigned ds, unsigned ss, unsigned size, unsigned rows) {
     assert(ds == g_bytes && ss == g_bytes && size == g_bytes && rows == 1);
-    assert(q->pending.size() < q->max_depth);
+    assert(q->pending.size() < q->depth);
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(t.dst) - reinterpret_cast<uintptr_t>(q->slots);
+    assert(offset % g_bytes == 0 && offset / g_bytes < q->depth);
     for (const auto & p : q->pending) {
         assert(p.dst != t.dst);
     }
-    assert(t.src >= base && (t.src - base) % g_bytes == 0);
-    const uint32_t col = static_cast<uint32_t>((t.src - base) / g_bytes * 32);
+    // Each worker consumes its own contiguous stripe from each weight.
+    const unsigned projection = q->pushed / q->tiles;
+    const unsigned tile = q->worker * q->tiles + q->pushed % q->tiles;
+    assert(projection < 2 && t.src == bases[projection] + dma_addr_t(tile) * g_bytes);
+    ++q->pushed;
+    const uint32_t col = (projection * 4 * q->tiles + tile) * 32;
     memcpy(t.dst, &col, sizeof(col));
     q->pending.push_back(t);
 }
 static dma_data dma_queue_pop(dma_queue * q) {
-    assert(!q->pending.empty());
+    // The queue must stay full across the gate/up boundary until the final drain.
+    assert(q->popped < 2 * q->tiles);
+    assert(q->pending.size() == std::min(q->depth, 2 * q->tiles - q->popped));
+    ++q->popped;
     const auto t = q->pending.front();
     q->pending.pop_front();
     return t;
 }
 static void dma_sync_write(dma_queue * q, dma_addr_t dst, const void * src, size_t len) {
-    assert(q->pending.empty());
+    assert(q->pending.empty() && q->popped == 2 * q->tiles);
+    assert(len == q->tiles * 32 * sizeof(uint16_t));
+    const size_t offset = q->worker * len;
+    assert(dst == q->outputs[0].data + offset || dst == q->outputs[1].data + offset);
     memcpy(reinterpret_cast<void *>(dst), src, len);
 }
 static void dot(uint32_t width, void * dst, const void * w, const void *, unsigned valid, const void * scale, int) {
@@ -69,15 +89,19 @@ static void dot(uint32_t width, void * dst, const void * w, const void *, unsign
 #include "htp/htp-v73-mm-pair.h"
 
 int main() {
-    for (unsigned k : {1024u, 1536u, 2048u}) {
+    constexpr unsigned gap = 79;
+    constexpr uint16_t sentinel = 0xbabe;
+    for (unsigned k = 1024; k <= 2048; k += 64) {
         g_k = k;
         g_bytes = static_cast<unsigned>(htp_mm_hvx_tiled_raw_bytes_per_col_tile(HTP_TYPE_Q4_0, k));
         const unsigned stride = static_cast<unsigned>(hex_align_up(g_bytes, 128));
         assert(stride == g_bytes);
         for (unsigned depth : {2u, 4u, 8u, 16u}) {
-            for (unsigned n : {128u, 384u, 3584u, 6144u, 7680u, 12288u}) {
+            // Include a short queue, both sides of the depth boundaries and real FFN widths.
+            for (unsigned n : {128u, 256u, 384u, 512u, 640u, 896u, 1024u, 1152u, 1920u, 2048u,
+                               2176u, 3584u, 6144u, 7680u, 12288u}) {
                 std::vector<uint8_t> weights(4ull * depth * stride), output(4ull * n);
-                std::vector<uint16_t> result(2ull * n);
+                std::vector<uint16_t> result(2ull * n + gap, sentinel);
                 htp_tensor w[2] = {}, d[2] = {}, act = {};
                 act.type = HTP_TYPE_F16;
                 act.ne[0] = k;
@@ -85,10 +109,10 @@ int main() {
                     w[i].type = HTP_TYPE_Q4_0;
                     w[i].ne[0] = k;
                     w[i].ne[1] = n;
-                    w[i].data = base + static_cast<dma_addr_t>(i) * (n / 32) * g_bytes;
+                    w[i].data = bases[i];
                     d[i].type = HTP_TYPE_F16;
                     d[i].ne[0] = n;
-                    d[i].data = reinterpret_cast<uintptr_t>(result.data() + static_cast<size_t>(i) * n);
+                    d[i].data = reinterpret_cast<uintptr_t>(result.data() + i * (n + gap));
                 }
                 htp_mm_kernel_params p = {};
                 p.n_weights = 2;
@@ -99,16 +123,16 @@ int main() {
                 htp_mm_context mm = {&op, &act, 1, {}, weights.data(), output.data(), nullptr,
                                      static_cast<size_t>(depth) * stride, n, {dot, dot}};
                 assert(htp_v73_mm_pair_eligible(&mm, &p));
-                dma_queue q;
-                q.max_depth = depth;
-                htp_thread_t th = {&q, nullptr};
                 for (unsigned i = 0; i < 4; ++i) {
+                    dma_queue q{depth, n / (4 * 32), i, weights.data() + i * depth * stride, d};
+                    htp_thread_t th = {&q, nullptr};
                     htp_v73_mm_pair_worker(&th, 4, i, &mm);
+                    assert(q.pending.empty() && q.popped == 2 * q.tiles);
                 }
-                assert(q.pending.empty());
                 for (unsigned i = 0; i < 2 * n; ++i) {
-                    assert(result[i] == static_cast<uint16_t>((i + 1) & 0xFFFFu));
+                    assert(result[i + (i >= n ? gap : 0)] == i + 1);
                 }
+                for (unsigned i = n; i < n + gap; ++i) assert(result[i] == sentinel);
 
                 auto skip = [&](auto & field, auto invalid) {
                     const auto saved = field;
@@ -119,6 +143,9 @@ int main() {
                 skip(op.n_hvx, 2);
                 skip(ctx.mdev.count, 2);
                 skip(p.n_weights, 3);
+                skip(p.norm_w_idx, 0);
+                skip(mm.act_nrows, 2);
+                skip(act.type, HTP_TYPE_F32);
                 skip(p.n_prefetch, 1);
                 skip(p.n_prefetch, 3);
                 skip(p.n_prefetch, 32);
