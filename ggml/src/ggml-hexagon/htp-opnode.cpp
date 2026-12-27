@@ -228,7 +228,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         } else if (type == HTP_FA_KERNEL_HVX) {
             path = "hvx";
         }
-        snprintf(str, max_size, "%s nhvx %u vtcm %u", path, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+        snprintf(str, max_size, "%s nhvx %u vtcm %u plan_bc %u plan_blocks %u", path,
+                 (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size,
+                 (unsigned int) kparams->Bc, (unsigned int) kparams->n_kv_blocks);
     } else if (htp_op_is_unary(node.opcode)) {
         const auto * kparams = node.kparams<htp_unary_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->col_tile ? "wide-row" : "row-block",

@@ -27,43 +27,8 @@ option(LLAMA_BUILD_EXAMPLES "llama: build examples"             OFF)
 
 add_subdirectory(${LLAMA_DIR} llama.cpp)
 
-# v0.9.0 has FP8 tensor/CPU kernels but omits it from the common CLI's KV whitelist.
-# Opt in for evaluation, without editing the pinned submodule. All four cache-type
-# options (target/draft, K/V) use this same whitelist. No model/graph code is patched.
-option(GGML_HEXAGON_EXPERIMENTAL_FP8_KV "Expose f8_e4m3 in llama.cpp's KV cache CLI" OFF)
-if(GGML_HEXAGON_EXPERIMENTAL_FP8_KV)
-    file(READ ${LLAMA_DIR}/common/arg.cpp _arg)
-    set(_old "const std::vector<ggml_type> kv_cache_types = {\n")
-    string(FIND "${_arg}" "${_old}" _pos)
-    if(_pos LESS 0)
-        message(FATAL_ERROR "FP8 KV: upstream CLI whitelist changed; review the adapter")
-    endif()
-    string(REPLACE "${_old}" "${_old}    GGML_TYPE_F8_E4M3,\n" _arg "${_arg}")
-    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/arg-fp8-kv.cpp.tmp "${_arg}")
-    configure_file(${CMAKE_CURRENT_BINARY_DIR}/arg-fp8-kv.cpp.tmp ${CMAKE_CURRENT_BINARY_DIR}/arg-fp8-kv.cpp COPYONLY)
-    file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/arg-fp8-kv.cpp.tmp)
-    get_target_property(_common_sources llama-common SOURCES)
-    list(FILTER _common_sources EXCLUDE REGEX "(^|/)arg\\.cpp$")
-    set_property(TARGET llama-common PROPERTY SOURCES ${_common_sources} ${CMAKE_CURRENT_BINARY_DIR}/arg-fp8-kv.cpp)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LLAMA_DIR}/common/arg.cpp)
-    # llama-bench has its own parser rather than common/arg.cpp.
-    if(TARGET llama-bench-impl)
-        file(READ ${LLAMA_DIR}/tools/llama-bench/llama-bench.cpp _bench)
-        set(_old_bench "static ggml_type ggml_type_from_name(const std::string & s) {\n")
-        string(FIND "${_bench}" "${_old_bench}" _pos_bench)
-        if(_pos_bench LESS 0)
-            message(FATAL_ERROR "FP8 KV: upstream benchmark type parser changed; review the adapter")
-        endif()
-        string(REPLACE "${_old_bench}" "${_old_bench}    if (s == \"f8_e4m3\") return GGML_TYPE_F8_E4M3;\n" _bench "${_bench}")
-        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bench-fp8-kv.cpp.tmp "${_bench}")
-        configure_file(${CMAKE_CURRENT_BINARY_DIR}/bench-fp8-kv.cpp.tmp ${CMAKE_CURRENT_BINARY_DIR}/bench-fp8-kv.cpp COPYONLY)
-        file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/bench-fp8-kv.cpp.tmp)
-        get_target_property(_bench_sources llama-bench-impl SOURCES)
-        list(FILTER _bench_sources EXCLUDE REGEX "(^|/)llama-bench\\.cpp$")
-        set_property(TARGET llama-bench-impl PROPERTY SOURCES ${_bench_sources} ${CMAKE_CURRENT_BINARY_DIR}/bench-fp8-kv.cpp)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LLAMA_DIR}/tools/llama-bench/llama-bench.cpp)
-    endif()
-endif()
+# The pinned common KV parser already accepts f8_e4m3, including in llama-bench.
+option(GGML_HEXAGON_EXPERIMENTAL_FP8_KV "Deprecated compatibility option (FP8 KV is available upstream)" OFF)
 
 # The vendored backend CMakeLists calls ggml_add_backend_library() as it would
 # inside ggml/src. Redefine it for a backend that lives outside the ggml tree:
@@ -81,17 +46,17 @@ function(ggml_add_backend_library backend)
     add_dependencies(ggml ${backend})
     install(TARGETS ${backend} LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-    # g++ before 13 has no _Float16 in C++; __fp16 is the same IEEE half.
+    # g++ before 13 has no _Float16 in C++, and g++ has no __fp16 on x86: both are the same IEEE half.
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("int main() { return sizeof(_Float16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FLOAT16)
-    if (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16)
-        check_cxx_source_compiles("int main() { return sizeof(__fp16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FP16)
-        if (GGML_HEXAGON_HAVE_CXX_FP16)
-            target_compile_definitions(${backend} PRIVATE _Float16=__fp16)
-        else()
-            # size-only fallback: __fp16 appears only inside sizeof in host-included DSP headers
-            target_compile_definitions(${backend} PRIVATE _Float16=uint16_t __fp16=uint16_t)
-        endif()
+    check_cxx_source_compiles("int main() { return sizeof(__fp16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FP16)
+    if (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16 AND NOT GGML_HEXAGON_HAVE_CXX_FP16)
+        # size-only fallback: __fp16 appears only inside sizeof in host-included DSP headers
+        target_compile_definitions(${backend} PRIVATE _Float16=uint16_t __fp16=uint16_t)
+    elseif (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16)
+        target_compile_definitions(${backend} PRIVATE _Float16=__fp16)
+    elseif (NOT GGML_HEXAGON_HAVE_CXX_FP16)
+        target_compile_definitions(${backend} PRIVATE __fp16=_Float16)
     endif()
 endfunction()
 
@@ -112,12 +77,33 @@ include(GNUInstallDirs)
 add_subdirectory(ggml/src/ggml-hexagon)
 
 if (GGML_HEXAGON_FUSA)
+    # test_prompt and test_gen request only the last logits row. A full ubatch
+    # reservation can exhaust aligned 32-bit IOVA ranges on large vocabularies.
+    if(TARGET llama-bench-impl AND GGML_HEXAGON_HTP_ARCHS STREQUAL "v73")
+        set(_bench_src "${LLAMA_DIR}/tools/llama-bench/llama-bench.cpp")
+        file(READ "${_bench_src}" _bench)
+        set(_anchor "cparams.embeddings      = embeddings;")
+        string(FIND "${_bench}" "${_anchor}" _pos)
+        string(FIND "${_bench}" "${_anchor}" _last_pos REVERSE)
+        if(_pos LESS 0 OR NOT _pos EQUAL _last_pos OR _bench MATCHES "cparams[.]n_outputs_max[ ]*=")
+            message(FATAL_ERROR "llama-bench output reservation changed; review the v73 adapter")
+        endif()
+        string(REPLACE "${_anchor}" "${_anchor}\n        if (!embeddings) { cparams.n_outputs_max = 1; }" _bench "${_bench}")
+        set(_adapted "${CMAKE_CURRENT_BINARY_DIR}/bench-adapted.cpp")
+        file(CONFIGURE OUTPUT "${_adapted}" CONTENT "@_bench@" @ONLY)
+        get_target_property(_bench_sources llama-bench-impl SOURCES)
+        list(FILTER _bench_sources EXCLUDE REGEX "(^|/)llama-bench\\.cpp$")
+        set_property(TARGET llama-bench-impl PROPERTY SOURCES ${_bench_sources} "${_adapted}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_bench_src}")
+    endif()
+
     # Leave ops that would hold the DSP past half of a 50 ms self-test period without a
     # yield point to the CPU (GGML_HEXAGON_OP_BUDGET_MS overrides at run time, 0 = off).
     target_compile_definitions(ggml-hexagon PRIVATE GGML_HEXAGON_OP_BUDGET_MS_DEFAULT=25)
 endif()
 
 if (LLAMA_BUILD_TESTS)
+    enable_testing()
     add_subdirectory(tests)
 endif()
 

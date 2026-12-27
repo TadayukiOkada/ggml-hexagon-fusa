@@ -312,7 +312,16 @@ static void hmx_f16_transfer_act_gathered_worker(const htp_thread_t * th, unsign
     }
 }
 
+#if __HVX_ARCH__ == 73
+#include "htp-v73-q4.h"
+#endif
+
 static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_type, bool is_tiled) {
+#if __HVX_ARCH__ == 73
+    if (is_tiled && weight_type == HTP_TYPE_Q4_0) {
+        return htp_v73_dequant_q4_0;
+    }
+#endif
     switch (weight_type) {
         case HTP_TYPE_Q4_0:    return dequantize_tiled_weight_to_fp16_task_q4_0;
         case HTP_TYPE_IQ4_NL:

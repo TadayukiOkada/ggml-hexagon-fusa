@@ -90,7 +90,8 @@ static double htp_mm_flop_per_ms(int kernel_type) {
 // over. A src0 computed in the graph (keys or values of attention) is asked about before it is
 // allocated, so it is estimated without data. test-backend-ops asks before allocating its
 // inputs, so it does not see this check.
-static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op,
+                                      const struct htp_mm_kernel_params * mm) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
@@ -105,7 +106,9 @@ static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, 
     // The kernel the op runs with: as at graph compute, after its rows are collapsed. A Hadamard
     // MUL_MAT is another op.
     int kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
-    if (htp_op_remap(op) == HTP_OP_MUL_MAT) {
+    if (mm) {
+        kernel_type = mm->kernel_type;
+    } else if (htp_op_remap(op) == HTP_OP_MUL_MAT) {
         htp_opnode node(HTP_OP_MUL_MAT, op);
         if (htp_kparams_solve(sess, node)) {
             kernel_type = node.kparams<htp_mm_kernel_params>()->kernel_type;
@@ -372,7 +375,8 @@ bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, 
     return true;
 }
 
-bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+static bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op,
+                                 const struct htp_mm_kernel_params * mm) {
     if (opt_op_budget_ms <= 0) {
         return true;
     }
@@ -385,7 +389,7 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
         case GGML_OP_TOP_K:
             return htp_budget_check(sess, op, htp_estimate_sort_ms(op->src[0], op, op->ne[0], n_threads));
         case GGML_OP_MUL_MAT:
-            return htp_mul_mat_within_budget(sess, op);
+            return htp_mul_mat_within_budget(sess, op, mm);
         case GGML_OP_MUL_MAT_ID:
             return htp_mul_mat_id_within_budget(sess, op);
         case GGML_OP_GATED_DELTA_NET:
@@ -434,4 +438,17 @@ bool htp_op_within_budget(const struct ggml_hexagon_session * sess, const struct
         default:
             return true;
     }
+}
+
+const char * htp_kparams_reject_reason(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+    const htp_op_code opcode = htp_op_remap(op);
+    if (opcode == HTP_OP_INVALID) {
+        return "unsupported_op";
+    }
+    htp_mm_kernel_params params;
+    auto * mm = opt_op_budget_ms > 0 && htp_mm_can_reuse_kernel(opcode, op) ? &params : nullptr;
+    if (!htp_kparams_solve(sess, op, mm)) {
+        return "unknown";
+    }
+    return htp_op_within_budget(sess, op, mm) ? nullptr : "op_budget";
 }

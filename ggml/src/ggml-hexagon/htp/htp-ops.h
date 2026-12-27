@@ -145,6 +145,7 @@ enum htp_op_code {
 #define HTP_OP_MAX_INPUTS      12    // 10 (GGML_MAX_SRCS) + 2 for fused multi-LoRA
 #define HTP_OP_MAX_OUTPUTS     4
 #define HTP_OP_MAX_PARAMS      16    // aka GGML_MAX_OP_PARAMS
+#define HTP_SCALE_PARAM_INDEX  2     // fork: after scale and bias, on the private HTP op only
 #define HTP_OP_MAX_KERN_PARAMS 32
 
 #define HTP_OP_MAX_BUFS        64
@@ -294,7 +295,7 @@ struct htp_prof_desc {
     uint32_t cycles_stop;            // Stop cycle counter
     uint32_t pmu[HTP_PROF_PMU_NCNT]; // PMU counters
     uint32_t yields;                 // Times the op gave VTCM/HMX away on request (htp_vtcm_yield)
-    uint32_t reserved;               // Keeps the size a multiple of 8
+    uint32_t reserved;               // Packed multi-head FA layout (htp-fa-profile.h), zero otherwise
 };
 
 struct htp_opbatch_req {

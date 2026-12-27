@@ -44,3 +44,43 @@ target_link_libraries(test-hexagon-mm-rows PRIVATE ggml)
 # (run on the target).
 add_executable(test-hexagon-lower test-hexagon-lower.cpp)
 target_link_libraries(test-hexagon-lower PRIVATE ggml)
+
+# The scheduler splits ARANGE, SCALE and the final integer cast across two devices.
+add_executable(test-hexagon-index-split test-hexagon-index-split.cpp)
+target_link_libraries(test-hexagon-index-split PRIVATE ggml)
+
+# Asynchronous profiles must retain the shape of each submitted graph.
+add_executable(test-hexagon-profile test-hexagon-profile.cpp)
+target_link_libraries(test-hexagon-profile PRIVATE ggml)
+
+# Splitting a graph at a projection must preserve a shared normalization result.
+add_executable(test-hexagon-split-norm test-hexagon-split-norm.cpp)
+target_link_libraries(test-hexagon-split-norm PRIVATE ggml)
+
+# State and convolution outputs must survive a graph-view boundary.
+add_executable(test-hexagon-split-state test-hexagon-split-state.cpp)
+target_link_libraries(test-hexagon-split-state PRIVATE ggml)
+
+# Compare the host packers directly without requiring a DSP session.
+set(_hexagon_src ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-hexagon)
+add_executable(test-hexagon-repack test-hexagon-repack.cpp ${_hexagon_src}/htp-repack.cpp)
+target_include_directories(test-hexagon-repack PRIVATE ${_hexagon_src} ${LLAMA_DIR}/ggml/src)
+find_package(Threads REQUIRED)
+target_compile_features(test-hexagon-repack PRIVATE cxx_std_17)
+target_link_libraries(test-hexagon-repack PRIVATE ggml-base Threads::Threads)
+
+if (NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME hexagon-repack COMMAND test-hexagon-repack)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Interpose only in the native test executable, never in the backend.
+        add_executable(test-hexagon-repack-failure test-hexagon-repack-failure.cpp ${_hexagon_src}/htp-repack.cpp)
+        target_include_directories(test-hexagon-repack-failure PRIVATE ${_hexagon_src} ${LLAMA_DIR}/ggml/src)
+        target_compile_features(test-hexagon-repack-failure PRIVATE cxx_std_17)
+        target_link_libraries(test-hexagon-repack-failure PRIVATE ggml ggml-base Threads::Threads ${CMAKE_DL_LIBS})
+        if (GGML_HEXAGON_STUB)
+            target_compile_definitions(test-hexagon-repack-failure PRIVATE GGML_HEXAGON_STUB)
+            add_dependencies(test-hexagon-repack-failure ggml-hexagon)
+        endif()
+        add_test(NAME hexagon-repack-failure COMMAND test-hexagon-repack-failure)
+    endif()
+endif()

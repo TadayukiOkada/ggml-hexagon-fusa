@@ -3,6 +3,7 @@
 #include "htp-kparams.h"
 #include "htp-repack.h"
 #include "ggml-impl.h"
+#include "htp-fusa-fusion.h"
 
 #include <algorithm>
 #include <cstring>
@@ -565,7 +566,8 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     const int64_t D         = S_v * S_v * H;
     const int64_t n_written = std::min<int64_t>(n_tokens, K);
 
-    if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||
+    if (!ggml_hexagon_tensor_is_fuseable(gdn_out) ||
+        cpy_src->op != GGML_OP_VIEW || cpy_src->src[0] != gdn_out ||
         cpy_src->view_offs != tail_off || !ggml_is_contiguous(cpy_src)) {
         return false;
     }
@@ -1043,6 +1045,7 @@ static uint32_t htp_count_mm_uses(const struct ggml_cgraph * graph, int i) {
 }
 
 void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
+    const auto shared_views = htp_shared_view_roots(graph);
     for (int i = 0; i < graph->n_nodes; i++) {
         ggml_tensor * node = graph->nodes[i];
         ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE);
@@ -1053,7 +1056,11 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
              op == GGML_OP_MUL      || op == GGML_OP_DIV   || op == GGML_OP_MUL_MAT_ID ||
              op == GGML_OP_SSM_CONV ||
              (op == GGML_OP_MUL_MAT && !htp_is_hadamard(node))) &&
-            ggml_node_has_n_uses(graph, i, 1)) {
+            ggml_node_has_n_uses(graph, i, 1) && !shared_views.get(node)) {
+            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
+        }
+
+        if (op == GGML_OP_GATED_DELTA_NET && htp_fusion_enabled(HTP_FUSE_GDN_CPY) && htp_gdn_private_tail(graph, i)) {
             ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_FUSEABLE);
         }
 
@@ -1908,7 +1915,12 @@ static bool htp_post_fuse_is_safe(
     return !htp_has_intervening_write(nodes, p + 1, c, nodes.size(), protected_tensors, n_protected);
 }
 
-static bool htp_fuse_gdn_state_moved(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes, size_t & c, htp_root_use_map & root_uses) {
+static bool htp_fuse_gdn_state_moved(
+        const struct ggml_hexagon_session * sess,
+        const htp_ptr_map & graph_uses,
+        std::vector<struct htp_opnode> & nodes,
+        size_t & c,
+        htp_root_use_map & root_uses) {
     const htp_opnode & g = nodes[c];
     const ggml_tensor * v = g.inputs[2];
     const ggml_tensor * s = g.inputs[5];
@@ -1943,6 +1955,9 @@ static bool htp_fuse_gdn_state_moved(const struct ggml_hexagon_session * sess, s
         return false;
     }
     const ggml_tensor * tmp = moved->view_src;
+    if (graph_uses.get(tmp, 0) != 1 || !htp_single_view_path(graph_uses, moved, tmp)) {
+        return false;
+    }
 
     // the gather that wrote the temporary
     size_t p = m;
@@ -2034,7 +2049,11 @@ static bool htp_fuse_gdn_state_moved(const struct ggml_hexagon_session * sess, s
     return true;
 }
 
-static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes, htp_root_use_map & root_uses) {
+static void htp_fuse_gdn_state(
+        const struct ggml_hexagon_session * sess,
+        const htp_ptr_map & graph_uses,
+        std::vector<struct htp_opnode> & nodes,
+        htp_root_use_map & root_uses) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_GATED_DELTA_NET || nodes[c].inputs.size() != 6 ||
             nodes[c].fused.size() >= HTP_OP_MAX_FUSED) {
@@ -2063,13 +2082,16 @@ static void htp_fuse_gdn_state(const struct ggml_hexagon_session * sess, std::ve
             // fork: llama.cpp 7b74cb92d reads recurrent states from their cells. When they are not in place
             // (a new sequence: the zeroed state), the gather writes a temporary and a CPY moves it into the cell
             // that the GDN then reads, so the state input is no longer the GET_ROWS output.
-            htp_fuse_gdn_state_moved(sess, nodes, c, root_uses);
+            htp_fuse_gdn_state_moved(sess, graph_uses, nodes, c, root_uses);
             continue;
         }
 
         const ggml_tensor * gr_src0 = nodes[p].src0();
         const ggml_tensor * gr_src1 = nodes[p].src1();
         const int64_t n_seqs = v->ne[3];
+        if (graph_uses.get(base_s, 0) != 1 || !htp_single_view_path(graph_uses, s, base_s)) {
+            continue;
+        }
         if (htp_tensors_overlap(nodes[c].outputs[0], gr_src0) || htp_tensors_overlap(nodes[c].outputs[0], gr_src1)) {
             continue;
         }
@@ -2141,6 +2163,7 @@ static inline bool htp_op_is_collective(htp_op_code opcode) {
 // so producer p, optional cpy q, and consumer c can fuse without memory-alias hazards.
 static bool htp_can_hoist_intervening(
     const std::vector<struct htp_opnode> & nodes,
+    const htp_ptr_map & graph_uses,
     size_t ins,
     size_t p,
     size_t c,
@@ -2230,8 +2253,14 @@ static bool htp_can_hoist_intervening(
                 if (ggml_is_view(out_m) || (out_m->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                     return false;
                 }
+                // fork: account for the original graph edges, including
+                // single-reader views consumed entirely within M.
+                int local = 0;
                 for (size_t k = 0; k < nodes.size(); ++k) {
                     if (k > p && k < c && k != skip_q) {
+                        if (k > m) {
+                            local += htp_private_reads(graph_uses, nodes[k].node, out_m);
+                        }
                         continue;
                     }
                     for (const ggml_tensor * in_k : nodes[k].inputs) {
@@ -2239,6 +2268,9 @@ static bool htp_can_hoist_intervening(
                             return false;
                         }
                     }
+                }
+                if (!local || local != graph_uses.get(out_m)) {
+                    return false;
                 }
             }
         }
@@ -2249,6 +2281,7 @@ static bool htp_can_hoist_intervening(
 
 static size_t htp_find_hoist_point(
     const std::vector<struct htp_opnode> & nodes,
+    const htp_ptr_map & graph_uses,
     size_t p,
     size_t c,
     size_t skip_q,
@@ -2281,7 +2314,7 @@ static size_t htp_find_hoist_point(
             ins = prod;
         }
     }
-    if (ins == p || !htp_can_hoist_intervening(nodes, ins, p, c, skip_q, cand_inputs, n_cand_inputs, conv_x, cpy_dst)) {
+    if (ins == p || !htp_can_hoist_intervening(nodes, graph_uses, ins, p, c, skip_q, cand_inputs, n_cand_inputs, conv_x, cpy_dst)) {
         return p;
     }
     return ins;
@@ -2328,7 +2361,10 @@ static void htp_apply_concat_ssm_conv(
     }
 }
 
-static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, std::vector<struct htp_opnode> & nodes) {
+static void htp_fuse_concat_ssm_conv(
+        const struct ggml_hexagon_session * sess,
+        const htp_ptr_map & graph_uses,
+        std::vector<struct htp_opnode> & nodes) {
     for (size_t c = 0; c < nodes.size(); ++c) {
         if (nodes[c].opcode != HTP_OP_SSM_CONV || nodes[c].inputs.size() != 2 ||
             nodes[c].fused.size() >= HTP_OP_MAX_FUSED) {
@@ -2381,7 +2417,8 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
                 }
             }
         }
-        if (n_other > 1) {
+        // fork: one convolution, plus at most one path to the state copy.
+        if (n_other > 1 || graph_uses.get(conv_x, 0) != 1 + (int) n_other) {
             continue;
         }
 
@@ -2396,7 +2433,7 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
             const ggml_tensor * cpy_src = nodes[q].src0();
             cpy_dst = nodes[q].dst();
             const size_t conv_x_es = ggml_type_size(conv_x->type);
-            if (cpy_src->op != GGML_OP_VIEW ||
+            if (cpy_src->op != GGML_OP_VIEW || !htp_single_view_path(graph_uses, cpy_src, conv_x) ||
                 !htp_same_tensor_data(cpy_src->view_src, conv_x) ||
                 cpy_src->ne[0] != S || cpy_src->ne[1] != d_inner || cpy_src->ne[2] != n_s || cpy_src->ne[3] != 1 ||
                 cpy_src->nb[0] != conv_x_es || cpy_src->nb[1] != conv_x->nb[1] ||
@@ -2436,7 +2473,7 @@ static void htp_fuse_concat_ssm_conv(const struct ggml_hexagon_session * sess, s
         size_t hoist_ins = p;
         if (htp_has_intervening_write(nodes, p + 1, c, skip_q, protected_t, 5)) {
             const ggml_tensor * cand_inputs[] = { cat_state, cat_x, conv_weight };
-            hoist_ins = htp_find_hoist_point(nodes, p, c, skip_q, cand_inputs, 3, conv_x, has_cpy ? cpy_dst : nullptr);
+            hoist_ins = htp_find_hoist_point(nodes, graph_uses, p, c, skip_q, cand_inputs, 3, conv_x, has_cpy ? cpy_dst : nullptr);
             if (hoist_ins == p) {
                 continue;
             }
@@ -2646,18 +2683,11 @@ static void htp_fuse_rms_norm_mul_mm(
             continue;
         }
 
-        // Verify no graph-level view/reshape outside nodes[c] reads norm_out or its unwrapped chain.
-        if (htp_graph_tensor_uses(graph_uses, act) != htp_opnode_tensor_uses(nodes[c], act)) {
-            continue;
-        }
-        bool chain_exclusive = true;
-        for (const ggml_tensor * cur_v = act; cur_v != norm_out; cur_v = cur_v->view_src) {
-            if (!cur_v->view_src || htp_graph_tensor_uses(graph_uses, cur_v->view_src) != 1) {
-                chain_exclusive = false;
-                break;
-            }
-        }
-        if (!chain_exclusive) {
+        // fork: several fused projections may read the last view. The
+        // intermediate views must each have exactly one reader.
+        const int readers = htp_opnode_tensor_uses(nodes[c], act);
+        if (!readers || htp_graph_tensor_uses(graph_uses, norm_out) != (act == norm_out ? readers : 1) ||
+            !htp_single_view_path(graph_uses, act, norm_out, readers)) {
             continue;
         }
 
@@ -2988,17 +3018,30 @@ static bool htp_ssm_conv_view_in_v_range(
     if (v->op != GGML_OP_VIEW || v->view_src != conv_dst || v->type != conv_dst->type) {
         return false;
     }
+    if (ggml_is_empty(v)) {
+        return v->view_offs >= k_end_bytes && v->view_offs <= conv_dst->nb[1];
+    }
     const size_t es = ggml_type_size(conv_dst->type);
-    if (v->view_offs < k_end_bytes || v->nb[0] < es) {
+    if (v->view_offs < k_end_bytes || v->view_offs >= conv_dst->nb[1] || v->nb[0] < es) {
         return false;
     }
-    size_t intra_span = 0;
+    size_t rem = conv_dst->nb[1] - v->view_offs;
+    if (es > rem) {
+        return false;
+    }
+    rem -= es;
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
         if (v->ne[d] <= 1) {
             continue;
         }
         if (v->nb[d] < conv_dst->nb[1]) {
-            intra_span += (size_t) (v->ne[d] - 1) * v->nb[d];
+            if (v->nb[d] > 0) {
+                const size_t steps = (size_t) (v->ne[d] - 1);
+                if (steps > rem / v->nb[d]) {
+                    return false;
+                }
+                rem -= steps * v->nb[d];
+            }
         } else if (n_t > 1 && v->nb[d] == conv_dst->nb[1]) {
             if (v->ne[d] > n_t) {
                 return false;
@@ -3011,7 +3054,7 @@ static bool htp_ssm_conv_view_in_v_range(
             return false;
         }
     }
-    return v->view_offs + intra_span + es <= conv_dst->nb[1];
+    return true;
 }
 
 static bool htp_opnode_owns_tensor(const htp_opnode & node, const ggml_tensor * t) {
@@ -3156,10 +3199,40 @@ static void htp_fuse_ssm_conv_l2_norm(
         }
 
         // Graph-level check: every other user of conv_dst must be a view strictly in [k_end, d_inner)
+        // fork: when multiple tokens/sequences exist, a later graph split could derive a 2nd-stage
+        // view from an allowed V-range view that crosses into a later row's omitted Q/K range.
+        // Track unresolved uses of V-range views just like htp_gdn_private_tail.
         const size_t k_end_bytes = (size_t) k_end * es;
+        const bool   multi_row   = (n_t > 1 || n_s > 1);
+        int remaining = htp_graph_tensor_uses(graph_uses, conv_dst);
+        htp_ptr_map derived;
+        int unresolved = 0;
         bool safe = true;
         for (int gi = 0; gi < graph->n_nodes && safe; ++gi) {
             const ggml_tensor * gn = graph->nodes[gi];
+            // fork: a consumer outside this graph view might read the Q/K range.
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * s = gn->src[j];
+                if (!s) {
+                    continue;
+                }
+                if (s == conv_dst) {
+                    --remaining;
+                } else if (multi_row) {
+                    const int rem = derived.find(s);
+                    if (rem >= 0) {
+                        if (rem == 0) {
+                            safe = false;
+                            break;
+                        }
+                        derived.add(s, -1);
+                        --unresolved;
+                    }
+                }
+            }
+            if (!safe) {
+                break;
+            }
             if (gn == q_view || gn == k_view ||
                 htp_opnode_owns_tensor(nodes[p], gn) ||
                 htp_opnode_owns_tensor(nodes[q_idx], gn) ||
@@ -3169,6 +3242,12 @@ static void htp_fuse_ssm_conv_l2_norm(
             if (gn->view_src == conv_dst) {
                 if (!htp_ssm_conv_view_in_v_range(gn, conv_dst, k_end_bytes, n_t, n_s)) {
                     safe = false;
+                } else if (multi_row) {
+                    const int uses = htp_graph_tensor_uses(graph_uses, gn);
+                    if (uses > 0) {
+                        derived.add(gn, uses);
+                        unresolved += uses;
+                    }
                 }
                 continue;
             }
@@ -3180,7 +3259,7 @@ static void htp_fuse_ssm_conv_l2_norm(
                 }
             }
         }
-        if (!safe) {
+        if (!safe || remaining != 0 || unresolved != 0) {
             continue;
         }
 
@@ -3261,15 +3340,12 @@ static void htp_fuse_ssm_conv_l2_norm(
 
 void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<struct htp_opnode> & nodes) {
     htp_ptr_map graph_uses;
-    if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM) || htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM)) {
+    if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM) || htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM) ||
+        htp_fusion_enabled(HTP_FUSE_GDN_STATE) || htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
         graph_uses.init(std::max<size_t>((size_t) graph->n_nodes * 2, 64));
         for (int i = 0; i < graph->n_nodes; ++i) {
-            const ggml_tensor * n = graph->nodes[i];
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                if (n->src[j]) {
-                    graph_uses.add(n->src[j], 1);
-                }
-            }
+            // fork: a later graph view can still need this result after an eval callback.
+            graph_uses.add(graph->nodes[i], ggml_node_get_use_count(graph, i));
         }
     }
 
@@ -3291,10 +3367,10 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
         htp_fuse_rms_norm_mul_mm(sess, graph_uses, nodes, root_uses);
     }
     if (htp_fusion_enabled(HTP_FUSE_GDN_STATE)) {
-        htp_fuse_gdn_state(sess, nodes, root_uses);
+        htp_fuse_gdn_state(sess, graph_uses, nodes, root_uses);
     }
     if (htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
-        htp_fuse_concat_ssm_conv(sess, nodes);
+        htp_fuse_concat_ssm_conv(sess, graph_uses, nodes);
     }
     if (htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM)) {
         htp_fuse_ssm_conv_l2_norm(sess, graph, graph_uses, nodes);

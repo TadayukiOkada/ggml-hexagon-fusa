@@ -13,10 +13,12 @@ set(HEXAGON_HOST_SOURCES
     htp-opnode.h
     htp-fusion.cpp
     htp-fusion.h
+    htp-fusa-fusion.h
     htp-lower.cpp
     htp-lower.h
     htp-repack.cpp
     htp-repack.h
+    htp-fusa-repack.h
     htp-drv.h
     ../../include/ggml-hexagon.h)
 

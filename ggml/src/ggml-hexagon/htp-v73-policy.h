@@ -2,6 +2,7 @@
 
 #include "htp/flash-attn-ops.h"
 #include "htp/matmul-ops.h"
+#include "htp/htp-v73-w8a8-layout.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -247,6 +248,29 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
     return 0;
 }
 
+// Wide one-row projections already stream tens of KiB per weight tile.
+// Bound the prefetch footprint independently of the number of output columns.
+static inline uint32_t htp_v73_mv_prefetch(int arch, uint32_t n_hvx, int rows, int k, int64_t cols,
+                                           int type, bool plain) {
+    if (arch == 73 && n_hvx == 4 && rows == 1 && cols > 65536 && plain && k <= 2048) {
+        if (k >= 1024 && (type == HTP_TYPE_Q6_K || type == HTP_TYPE_Q8_0)) {
+            return 2;
+        }
+        // At K=768, four Q8_0 tiles match the throughput of eight and save 408 KiB.
+        if (k >= 768 && type == HTP_TYPE_Q8_0) {
+            return 4;
+        }
+    }
+    return rows > HTP_MM_HMX_MIN_NROWS ? 2 : HTP_MM_MAX_PREFETCH;
+}
+
+// Packed Q4_0 gate/up tiles of this width already move 18-36 KiB per DMA.
+// Two buffers let the next transfer overlap the dot product without reserving 16 tiles.
+static inline uint32_t htp_v73_mm_nx_prefetch(int arch, uint32_t n_hvx, int rows, int k, bool q4_pair) {
+    const bool compact = arch == 73 && n_hvx == 4 && rows == 1 && q4_pair && k >= 1024 && k <= 2048 && k % 64 == 0;
+    return rows > HTP_MM_HMX_MIN_NROWS || compact ? 2 : HTP_MM_MAX_PREFETCH;
+}
+
 // fork: v73 HMX 2D matmul small-M pipeline policy.
 // Returns true when v73 overrides upstream's m > 32 gate to enable HMX 2D pipelining
 // for 5 <= m <= 32 (HTP_MM_HMX_MIN_NROWS < m <= 32). Non-v73 generations return false.
@@ -258,6 +282,7 @@ struct htp_v73_mm_hmx_solve_in {
     int      arch;
     bool     is_matmul_id;
     bool     is_glu;
+    bool     is_nx;
     bool     is_batched;
     bool     is_tiled;
     bool     has_norm;
@@ -268,6 +293,7 @@ struct htp_v73_mm_hmx_solve_in {
     uint8_t  f16_kernel_type;
     int      wtype;
     int      ne00_padded;
+    int      ne01;        // output width of the weight, before padding to whole tiles
     int      ne01_padded;
     int      ne11;
     int      ne11_padded;
@@ -294,6 +320,58 @@ struct htp_v73_mm_hmx_solve_out {
     size_t  vtcm_size;
     size_t  vtcm_bias_size;
 };
+
+// On v73, amortize the weight conversion and output dispatches over wider
+// chunks for full prefill blocks. Keep at least two chunks and whole HVX
+// teams. NX shares the width across potentially very different projections:
+// the first weight alone is not enough to cost the others.
+static inline void htp_v73_mm_widen_q4(const htp_v73_mm_hmx_solve_in * in,
+                                       htp_v73_mm_hmx_solve_out * out, size_t res_in) {
+    if (in->arch != 73 || !out->pipeline || out->kernel_type != HTP_MM_KERNEL_HMX_W8A8_2D ||
+        in->wtype != HTP_TYPE_Q4_0 || !in->is_tiled || in->n_hvx != 4 || in->mdev_count > 1 ||
+        in->is_nx || in->is_matmul_id || in->is_batched || in->res_out_elem_size != 2 ||
+        (in->ne11 != 256 && in->ne11 != 512) || out->m_chunk != (size_t) in->ne11 ||
+        in->ne00_padded % 256 != 0 || in->ne01_padded % 256 != 0) {
+        return;
+    }
+
+    if (in->ne00_padded > 4096) {
+        // Replace 21 full tiles and a tail with 16 full tiles, only if one
+        // output staging buffer and the activation scratch both fit. The DSP shares the
+        // buffer on the same condition, with the width before padding.
+        if (in->ne00_padded == 7680 && in->ne01 == 2048 && in->ne11 == 512 &&
+            out->n_chunk == 96 && out->act_hvx_selected == 4 && !in->is_glu &&
+            !out->vtcm_bias_size && !res_in && !in->scale_size && !in->norm_size) {
+            struct htp_mm_hmx_vtcm_layout L;
+            htp_mm_hmx_vtcm_layout_build_ex_scaled(&L, out->kernel_type, in->wtype, in->ne00_padded,
+                    out->m_chunk, 128, 1, true, out->act_hvx_selected, in->aligned_tile_size,
+                    0, 0, 0, in->res_out_elem_size, 0);
+            if (htp_v73_w8a8_share_output(&L, in->ne00_padded, out->act_hvx_selected) &&
+                L.total_bytes <= in->vtcm_budget) {
+                out->n_chunk   = 128;
+                out->vtcm_size = L.total_bytes;
+            }
+        }
+        return;
+    }
+
+    const size_t team = in->n_hvx * HTP_MM_HMX_TILE_N_COLS;
+    const size_t cols = in->ne01_padded;
+    for (size_t nc = (std::min)(size_t(512), cols / 2); nc >= team && nc > out->n_chunk; nc -= team) {
+        if (cols % nc != 0) {
+            continue;
+        }
+        const size_t bytes = htp_mm_hmx_get_2d_vtcm_size_core(
+            out->kernel_type, in->wtype, in->ne00_padded, out->m_chunk, nc, true, out->act_hvx_selected,
+            in->aligned_tile_size, out->vtcm_bias_size, res_in, in->res_out_elem_size, in->is_glu,
+            in->scale_size, in->norm_size);
+        if (bytes <= in->vtcm_budget) {
+            out->n_chunk = nc;
+            out->vtcm_size = bytes;
+            break;
+        }
+    }
+}
 
 // fork: shared production HMX solve selector used by htp-kparams.cpp and host tests.
 // Preserves upstream_pipeline for grouped F16 batched solves, and on v73 small-M
@@ -362,6 +440,7 @@ static inline bool htp_v73_mm_hmx_solve(
             out->kernel_type    = ktype;
             out->pipeline       = try_pipe;
             out->vtcm_bias_size = eff_bias_size;
+            htp_v73_mm_widen_q4(in, out, eff_res_in);
         }
         return ok;
     };

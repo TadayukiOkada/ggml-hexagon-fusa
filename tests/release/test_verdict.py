@@ -198,6 +198,15 @@ class VerdictTest(unittest.TestCase):
             self.assertEqual(self.run_verdict("--ops", self.ops_dir(rows, mm_rows=mm_rows)), want, self.output)
         self.assertIn("no mm-rows result", self.output)
 
+    def test_ops_split_result(self):
+        ops = ["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed"]
+        names = ["split-state", "split-norm", "index-split", "profile", "repack"]
+        full = [f"split {n} rc=0" for n in names]
+        for split, want in ((full, PASS), ([], PASS), (full[:4] + ["split repack rc=1"], FAIL), (full[:1], FAIL),
+                            (full[:1] * 5, FAIL), (full + full[:1], FAIL)):
+            d = self.ops_dir(ops + split)
+            self.assertEqual(self.run_verdict("--ops", d), want, self.output)
+
     def test_ops_metadata_fail(self):
         d = self.ops_dir(["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed", "metadata rc=1 grew"])
         self.assertEqual(self.run_verdict("--ops", d), FAIL, self.output)
@@ -411,6 +420,25 @@ class VerdictTest(unittest.TestCase):
 
     LOG = "dom=cdsp\nlat_us min 9 p50 17 p90 600 p99 8000 max {mx} | >5ms 2 >50ms 0 failed {failed}\n"
 
+    def test_contention(self):
+        path = os.path.join(self.d, "contention.log")
+        op = self.OP_PROFILE.format(op="FLASH_ATTN_EXT", usec=80000)
+        self.assertEqual(self.run_verdict("--contention", path), FAIL, self.output)
+        self.assertIn(path, self.output)
+        write(path, "HTP0 profile-resource broken\n" + op)
+        self.assertEqual(self.run_verdict("--contention", path), FAIL, self.output)
+        self.assertIn("malformed profile-resource", self.output)
+        self.assertNotIn("no profile-op", self.output)
+        record = ("ggml-hex: HTP0 profile-resource session response-max-us 26000 requests 1 "
+                  "pending-us 0 hold-max-us 80000 releases 1\n")
+        write(path, op + record)
+        self.assertEqual(self.run_verdict("--contention", path), FAIL, self.output)
+        self.assertIn("response-max-us 26000", self.output)
+        self.assertEqual(self.run_verdict("--contention", path, "--probe-ms", "27"), PASS, self.output)
+        write(path, op)
+        self.assertEqual(self.run_verdict("--contention", path), FAIL, self.output)
+        self.assertIn("unmeasured", self.output)
+
     def test_probe_pass(self):
         d = self.probe("asr_0", [10, 200, 12000], self.LOG.format(mx=12000, failed=0))
         self.probe("asr_1", [10, 20])
@@ -451,7 +479,8 @@ class VerdictTest(unittest.TestCase):
         j = os.path.join(self.d, "v.json")
         self.run_verdict("--ops", d, "--json", j)
         import json
-        data = json.load(open(j))
+        with open(j) as f:
+            data = json.load(f)
         self.assertEqual(data["verdict"], "PASS")
         self.assertTrue(any(f["check"] == "ops" for f in data["findings"]))
 

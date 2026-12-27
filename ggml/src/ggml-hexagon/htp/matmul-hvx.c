@@ -403,6 +403,10 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
     }
 }
 
+#if __HVX_ARCH__ == 73
+#include "htp-v73-mm-pair.h"
+#endif
+
 static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_mm_context * mmctx = data;
     struct htp_ops_context * octx = mmctx->octx;
@@ -421,6 +425,10 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
     struct htp_thread_trace * tr = th->trace;
     const uint32_t n_prefetch = kparams->n_prefetch;
     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
+
+#if __HVX_ARCH__ == 73
+    if (htp_v73_mm_pair(th, nth, ith, mmctx, kparams)) return;
+#endif
 
     for (uint32_t widx = 0; widx < n_weights; widx++) {
         const struct htp_tensor * restrict src_w = octx->src[widx];
@@ -1896,6 +1904,10 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
     }
 }
 
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+#include "htp-fusa-mv.h"
+#endif
+
 int hvx_mm_matmul(struct htp_ops_context * octx) {
     htp_matmul_tensors_preamble;
 
@@ -2042,9 +2054,16 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
                            ? (uint32_t) kparams->m_chunk : act_nrows;
     const uint32_t m_layout_rows = m_chunk;
 
+    // fusa: the same decision bounds both scratch allocation and dispatch.
+    uint32_t mv_limit = 0;
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+    if (matmul_task_func == hvx_mv_2d_tiled) {
+        mv_limit = htp_fusa_mv_limit(mmctx, kparams, quant_task_func);
+    }
+#endif
     struct htp_mm_hvx_vtcm_layout L;
     htp_mm_hvx_vtcm_layout_build_ex(&L, kparams->kernel_type, src0->type, ne10, m_layout_rows, octx->n_hvx,
-                                    dst_row_size, src0_row_size, act_elem_size, bias ? bias->nb[1] : 0,
+                                    mv_limit ? mv_limit * sizeof(float) : dst_row_size, src0_row_size, act_elem_size, bias ? bias->nb[1] : 0,
                                     (size_t) kparams->vtcm_scale_size, mmctx->preop.vtcm_norm_bytes,
                                     mmctx->preop.aux_elem_size, kparams->n_prefetch, false, false,
                                     kparams->few_rows_group);
@@ -2162,6 +2181,12 @@ int hvx_mm_matmul(struct htp_ops_context * octx) {
             hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
         }
 
+#if __HVX_ARCH__ == 73 && defined(HTP_YIELD_IN_OPS)
+        if (mv_limit) {
+            htp_fusa_mv_rounds(mmctx, kparams, quant_task_func, mv_limit);
+            return HTP_STATUS_OK;
+        }
+#endif
         work_queue_run(octx->ctx->hvx_queue, matmul_task_func, mmctx, octx->n_hvx);
     }
 

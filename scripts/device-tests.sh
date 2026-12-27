@@ -3,7 +3,7 @@
 # POSIX sh, so it also runs under busybox. Logs go to <out dir>; nothing is killed
 # with SIGKILL (a killed session can leave the DSP holding its resources).
 #
-# usage: scripts/device-tests.sh <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--bench MODEL.gguf]...
+# usage: scripts/device-tests.sh <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--split] [--bench MODEL.gguf]...
 #
 #   --leak    test-hexagon-metadata on HTP0: graphs allocated again and again with views of a
 #             weight, of a cache and scratch views must not grow the backend's tensor metadata
@@ -13,6 +13,8 @@
 #             decoding verifies draft tokens in such batches); short ops, fine on any firmware
 #   --lower   test-hexagon-lower on HTP0 (both fast modes): random small graphs whose lowering to
 #             F16 must be the same with the fork's fast transactions as with upstream's loops; short ops
+#   --split   the graph-split tests on HTP0 (test-hexagon-split-state, -split-norm, -index-split), the
+#             profile label test and the host weight conversion (test-hexagon-repack); short ops
 #   --ops     test-backend-ops-hex against the CPU, one process per op, on HTP0, with
 #             GGML_HEXAGON_PROFILE=1: run scripts/op-budget.py --fail on test_*.log from a
 #             device without the self-test before running --ops on functional-safety firmware
@@ -30,14 +32,14 @@
 # self-test only.
 set -u
 
-pkg=$(cd "${1:?usage: $0 <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--bench MODEL]...}" && pwd)
-out=${2:?usage: $0 <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--bench MODEL]...}
+pkg=$(cd "${1:?usage: $0 <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--split] [--bench MODEL]...}" && pwd)
+out=${2:?usage: $0 <package dir> <out dir> [--ops] [--long] [--leak] [--rows] [--lower] [--split] [--bench MODEL]...}
 shift 2
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 pause=${TEST_PAUSE:-20}
 
-ops=0; long=0; leak=0; rows=0; lower=0; models=""
+ops=0; long=0; leak=0; rows=0; lower=0; split=0; models=""
 while [ $# -gt 0 ]; do
     case $1 in
         --ops) ops=1 ;;
@@ -45,6 +47,7 @@ while [ $# -gt 0 ]; do
         --leak) leak=1 ;;
         --rows) rows=1 ;;
         --lower) lower=1 ;;
+        --split) split=1 ;;
         --bench) shift; models="$models ${1:?--bench needs a model}" ;;
         *) echo "device-tests: unknown option $1" >&2; exit 2 ;;
     esac
@@ -158,6 +161,16 @@ if [ $lower -eq 1 ]; then
         run 600 "$out/lower_$mode.log" test-hexagon-lower HTP0 300 $mode
         rc=$?
         echo "lower mode $mode rc=$rc $(tail -1 "$out/lower_$mode.log")" | tee -a "$summary"
+        [ $rc -ne 0 ] && sleep "$pause"
+    done
+fi
+
+if [ $split -eq 1 ]; then
+    for test in split-state split-norm index-split profile repack; do
+        # test-hexagon-profile reads the profile lines; the others log their fused ops
+        GGML_HEXAGON_PROFILE=1 run 600 "$out/split_$test.log" "test-hexagon-$test" HTP0
+        rc=$?
+        echo "split $test rc=$rc" | tee -a "$summary"
         [ $rc -ne 0 ] && sleep "$pause"
     done
 fi

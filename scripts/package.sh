@@ -86,7 +86,7 @@ else
     for f in "$build"/bin/*; do
         name=$(basename "$f")
         case $name in
-            test-*) [[ $name == test-backend-ops || $name == test-backend-ops-hex || $name == test-hexagon-metadata || $name == test-hexagon-mm-rows || $name == test-hexagon-lower ]] || continue ;;
+            test-*) [[ $name == test-backend-ops || $name == test-backend-ops-hex || $name == test-hexagon-metadata || $name == test-hexagon-mm-rows || $name == test-hexagon-lower || $name == test-hexagon-split-state || $name == test-hexagon-split-norm || $name == test-hexagon-index-split || $name == test-hexagon-profile || $name == test-hexagon-repack ]] || continue ;;
         esac
         [ -f "$f" ] || continue
         cp -L "$f" "$out/$name"

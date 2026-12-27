@@ -5,8 +5,8 @@
                   have exactly one result row with a pass count; every failing case must match
                   tests/known-failures.txt (op, case regex, largest error); an op that fails without
                   a list of failing cases (crash, timeout, signal) fails. The --rows result
-                  (test-hexagon-mm-rows) must be there and pass; --leak in the same summary must
-                  pass. An empty or partial summary fails. The op times of test_*.log
+                  (test-hexagon-mm-rows) must be there and pass; --leak and --split in the same summary
+                  must pass. An empty or partial summary fails. The op times of test_*.log
                   (GGML_HEXAGON_PROFILE) must stay within the op budget (scripts/op-budget.py --fail),
                   except the groups in tests/known-over-budget.txt (--known-budget).
   --long DIR      device-tests.sh --long output: every long step rc=0 with a log that has profile
@@ -23,6 +23,8 @@
                   stops the DSP at 50 ms); its .log, when present, must report no failure. No CSV
                   at all fails.
   --probe F       older summary lines "probe <name> <n> samples, max=<us> us, timeouts=<n>".
+  --contention F  profile log of a contention run. Require served requests and check response and
+                  pending age against --probe-ms as well as the ordinary op budget.
   --accept F      reviewed differences: lines "<regex> <reason>"; a REVIEW finding that a regex
                   matches becomes "accepted" (printed with the reason). Only for decisions a reviewer
                   recorded for this release; a FAIL is never accepted. Unused lines are reported.
@@ -32,7 +34,7 @@ Exit 0 PASS, 3 REVIEW, 1 FAIL. Prints one line per finding.
 
 usage: scripts/verdict.py [--ops DIR] [--long DIR] [--compare F]... [--probe-dir D]... [--probe F]...
                           [--known tests/known-failures.txt] [--known-budget tests/known-over-budget.txt]
-                          [--speed-drop 0.03] [--probe-ms 25]
+                          [--speed-drop 0.03] [--probe-ms 25] [--contention F]...
                           [--json OUT]
 """
 
@@ -44,10 +46,14 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RC = re.compile(r"\brc=(-?\d+)\b")
+
+# device-tests.sh --split
+SPLIT_TESTS = ("split-state", "split-norm", "index-split", "profile", "repack")
 
 # Result lines of one compare-packages.sh step, per package version run (old and new, or new
 # only), plus lines for the new package only.
@@ -75,9 +81,14 @@ FWHT_OPS = ("MUL_MAT", "MUL_MAT_ID", "MUL_MAT_GLU", "MUL_MAT_ADD_RESIDUAL", "NOR
             "MUL_MAT_ID_SHARED")
 
 
+def read_lines(path, errors="replace"):
+    with open(path, errors=errors) as f:
+        yield from f
+
+
 def load_known(path):
     known = []
-    for line in open(path):
+    for line in read_lines(path, errors="strict"):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -90,7 +101,7 @@ def load_known(path):
 def failing_cases(log):
     """(listed failing cases or None, {case: error}); the largest error of a case that checks several nodes,
     inf when any of them has a mismatch without a number (NaN, sentinel bytes)."""
-    text = ANSI.sub("", open(log, errors="replace").read())
+    text = ANSI.sub("", Path(log).read_text(errors="replace"))
     errs = {}
     for m in re.finditer(r"^\[[A-Za-z0-9_]+\] (.*?)\s+([A-Za-z0-9_]+\(.*\)): FAIL$", text, re.M):
         nodes = re.split(r"\s+\[[A-Za-z0-9_]+\] ", m.group(1))
@@ -147,9 +158,9 @@ def check_ops(d, known, out, known_budget=()):
     if not os.path.isfile(summary):
         out.fail(f"ops: no {summary}")
         return
-    rows = [l.rstrip("\n") for l in open(summary, errors="replace") if l.startswith(("test ", "metadata ", "mm-rows "))]
+    rows = [l.rstrip("\n") for l in read_lines(summary) if l.startswith(("test ", "metadata ", "mm-rows ", "split "))]
     ops_txt = os.path.join(d, "ops.txt")
-    expected = [l.strip() for l in open(ops_txt)] if os.path.isfile(ops_txt) else []
+    expected = [l.strip() for l in read_lines(ops_txt)] if os.path.isfile(ops_txt) else []
     expected = [o for o in expected if o]
     if not expected:
         out.fail(f"ops: no supported ops listed in {ops_txt} (support run failed?)")
@@ -158,9 +169,12 @@ def check_ops(d, known, out, known_budget=()):
         out.fail("ops: no mm-rows result (device-tests.sh --rows)")
     elif len(mm_rows) > 1:
         out.fail(f"ops: {len(mm_rows)} mm-rows results (mixed runs in one directory?)")
+    split = [row.split()[1] for row in rows if row.startswith("split ")]
+    if split and sorted(split) != sorted(SPLIT_TESTS):
+        out.fail(f"ops: graph-split results {' '.join(split)}, expected {' '.join(SPLIT_TESTS)} once each")
     seen = {}
     for row in rows:
-        if row.startswith(("metadata ", "mm-rows ")):
+        if row.startswith(("metadata ", "mm-rows ", "split ")):
             if rc_of(row) != 0 or (row.startswith("mm-rows ") and not re.search(r"\bPASS\b", row)):
                 out.fail(f"ops: {row.strip()}")
             continue
@@ -210,7 +224,7 @@ def read_known_budget(path):
     """tests/known-over-budget.txt: <OP or OP:tag> <regex> <reason> -> op-budget.py --exempt specs"""
     specs = []
     if path and os.path.isfile(path):
-        for line in open(path, errors="replace"):
+        for line in read_lines(path):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -221,21 +235,26 @@ def read_known_budget(path):
     return specs
 
 
-def check_budget(logs, what, out, exempt=()):
+def check_budget(logs, what, out, exempt=(), response_ms=None):
     """scripts/op-budget.py --fail on profile logs; no profile lines fails"""
     if not logs:
         out.fail(f"{what}: no logs for the op budget")
         return
     args = [a for e in exempt for a in ("--exempt", e)]
+    if response_ms is not None:
+        args.extend(["--response-budget-ms", str(response_ms)])
     r = subprocess.run([sys.executable, os.path.join(HERE, "op-budget.py"), "--fail", "--top", "0", *args, *logs],
                        capture_output=True, text=True)
     if r.returncode == 2:
         out.fail(f"{what}: no profile-op lines in {len(logs)} logs (run with GGML_HEXAGON_PROFILE=1)")
         return
     if r.returncode:
+        if not r.stdout.strip() and r.stderr.strip():
+            out.fail(f"{what}: {r.stderr.strip().splitlines()[-1]}")
         for line in r.stdout.splitlines():
             if line.startswith("!!"):
-                out.fail(f"{what}: over the op budget: {' '.join(line[2:].split())}")
+                reason = "budget check" if response_ms is not None else "over the op budget"
+                out.fail(f"{what}: {reason}: {' '.join(line[2:].split())}")
     (out.fail if r.returncode else out.note)(f"{what}: op-budget.py --fail rc={r.returncode} on {len(logs)} logs")
 
 
@@ -250,13 +269,13 @@ def long_unsupported_only(text):
 
 def check_long(d, out, known=()):
     summary = os.path.join(d, "summary.txt")
-    steps = [l for l in open(summary, errors="replace") if l.startswith("long ")] if os.path.isfile(summary) else []
+    steps = [l for l in read_lines(summary) if l.startswith("long ")] if os.path.isfile(summary) else []
     if not steps:
         out.fail(f"long: no long results in {summary}")
     for line in steps:
         name, rc = line.split()[1], rc_of(line)
         log = os.path.join(d, f"long_{name}.log")
-        text = ANSI.sub("", open(log, errors="replace").read()) if os.path.isfile(log) else ""
+        text = ANSI.sub("", Path(log).read_text(errors="replace")) if os.path.isfile(log) else ""
         if rc == 1 and long_unsupported_only(text):
             out.note(f"long: {name}: no op ran on the HTP (left to the CPU by the op budget)")
             continue
@@ -293,7 +312,7 @@ def check_compare(path, drop, out):
     if not os.path.isfile(path):
         out.fail(f"compare: no {path}")
         return
-    lines = [l.rstrip("\n") for l in open(path, errors="replace")]
+    lines = [l.rstrip("\n") for l in read_lines(path)]
     two = any(re.match(r"old: \S", l) for l in lines)
     steps = {}
     cur = None
@@ -384,7 +403,9 @@ def check_probe_dir(d, limit_ms, out):
     for c in csvs:
         name = os.path.relpath(c, d)[:-len(".csv")]
         lat = []
-        for line in open(c, errors="replace").readlines()[1:]:
+        lines = read_lines(c)
+        next(lines, None)
+        for line in lines:
             parts = line.strip().split(",")
             try:
                 lat.append(int(parts[1]))
@@ -399,7 +420,7 @@ def check_probe_dir(d, limit_ms, out):
         if mx >= limit_ms * 1000:
             out.fail(f"probe: {name}: max {mx / 1000:.1f} ms >= {limit_ms:g} ms")
         if os.path.isfile(c + ".log"):
-            m = PROBE_LOG.search(open(c + ".log", errors="replace").read())
+            m = PROBE_LOG.search(Path(c + ".log").read_text(errors="replace"))
             if not m:
                 out.fail(f"probe: {name}: log without a latency summary (probe did not finish?)")
             elif int(m.group(5)) or int(m.group(4)):
@@ -410,7 +431,7 @@ def check_probe_dir(d, limit_ms, out):
 
 def check_probe(path, limit_ms, out):
     n = 0
-    for line in open(path):
+    for line in read_lines(path):
         m = re.match(r"probe (\S+):? (?:(\d+) samples, )?.*max=(-?\d+) ?us(?:, timeouts=(\d+))?", line)
         if not m:
             continue
@@ -461,6 +482,7 @@ def main(argv=None):
     ap.add_argument("--compare", action="append", default=[])
     ap.add_argument("--probe-dir", action="append", default=[])
     ap.add_argument("--probe", action="append", default=[])
+    ap.add_argument("--contention", action="append", default=[])
     ap.add_argument("--known", default=os.path.join(HERE, "..", "tests", "known-failures.txt"))
     ap.add_argument("--known-budget", default=os.path.join(HERE, "..", "tests", "known-over-budget.txt"))
     ap.add_argument("--speed-drop", type=float, default=0.03)
@@ -468,15 +490,17 @@ def main(argv=None):
     ap.add_argument("--accept")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
+    if not 0 < a.probe_ms < math.inf:
+        ap.error("--probe-ms must be finite and positive")
     accept = []
     if a.accept:
-        for line in open(a.accept):
+        for line in read_lines(a.accept, errors="strict"):
             line = line.strip()
             if line and not line.startswith("#"):
                 pattern, _, reason = line.partition(" ")
                 accept.append([re.compile(pattern), reason.strip() or "accepted", 0])
     out = Out(accept)
-    if not (a.ops or a.long or a.compare or a.probe_dir or a.probe):
+    if not (a.ops or a.long or a.compare or a.probe_dir or a.probe or a.contention):
         out.fail("nothing to check")
     if a.ops:
         check_ops(a.ops, load_known(a.known), out, read_known_budget(a.known_budget))
@@ -488,6 +512,8 @@ def main(argv=None):
         check_probe_dir(d, a.probe_ms, out)
     for f in a.probe:
         check_probe(f, a.probe_ms, out)
+    for f in a.contention:
+        check_budget([f], "contention", out, response_ms=a.probe_ms)
     for pattern, reason, hits in out.accept:
         if not hits:
             out.note(f"accept: {pattern.pattern} matched nothing ({reason})")

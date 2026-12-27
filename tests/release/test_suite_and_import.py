@@ -76,6 +76,7 @@ if [ "$tool" = "test-hexagon-mm-rows" ]; then
     echo "PASS"
     exit 0
 fi
+if [ "$tool" = "test-hexagon-split-norm" ] && [ "{mode}" = "split_fail" ]; then exit 1; fi
 if [ "$tool" = "test-hexagon-metadata" ]; then
     echo "OK, 64 graphs on HTP0"
     exit 0
@@ -167,7 +168,7 @@ exit 0
         kit = os.path.join(self.d, "kit")
         os.makedirs(kit, exist_ok=True)
         env = dict(os.environ, TEST_PAUSE="0")
-        for mode, rc in (("pass", 0), ("rows_fail", 1)):
+        for mode, rc, rows_rc in (("pass", 0, 0), ("rows_fail", 1, 1), ("split_fail", 1, 0)):
             pkg = os.path.join(self.d, "pkg_" + mode)
             out = os.path.join(self.d, "res_" + mode)
             self._make_fake_pkg(pkg, mode=mode)
@@ -177,7 +178,10 @@ exit 0
             )
             self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
             with open(os.path.join(out, "ops", "summary.txt"), encoding="utf-8") as f:
-                self.assertIn(f"mm-rows rc={rc}", f.read())
+                summary = f.read()
+            self.assertIn(f"mm-rows rc={rows_rc}", summary)
+            self.assertEqual(summary.count("\nsplit "), 5, summary)
+            self.assertIn(f"split split-norm rc={int(mode == 'split_fail')}", summary)
             with open(os.path.join(out, "steps.txt"), encoding="utf-8") as f:
                 steps = f.read()
             self.assertEqual("STOP ops: " in steps, rc != 0, steps)

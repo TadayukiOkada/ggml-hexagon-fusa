@@ -1158,6 +1158,10 @@ void htp_unpack_tensor_lowered_f16(void * dst, const struct ggml_tensor * t, siz
 }
 
 void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml_cgraph * graph, std::vector<htp_opnode> & nodes) {
+    // fork: all architectures need the F16 guard. Only pre-v79 needs exact SCALE.
+    if (opt_arch < 79 || opt_oplower > 0) {
+        htp_v73_mark_index_scales(nodes, opt_arch < 79);
+    }
     if (opt_oplower <= 0) {
         for (htp_opnode & node : nodes) {
             htp_lower_opnode(sess, node);

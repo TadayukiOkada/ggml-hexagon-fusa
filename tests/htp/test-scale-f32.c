@@ -1,11 +1,12 @@
-// F32 small-tensor exact SCALE on v73 (htp-v73-scale.h).
+// F32 exact SCALE for small tensors and indices on v73 (htp-v73-scale.h).
 // Verifies threshold routing, zero-length sentinel safety, signed-zero preservation
 // (matching ggml-cpu when bias == +-0.0f), nonfinite values, subnormals, non-contraction
-// (separate rounding vs FMA), and exact integer rollback ramps up to 512 elements.
+// (separate rounding vs FMA), and exact integer rollback ramps across the 512-element boundary.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <qurt_hvx.h>
 
 #include "htp-v73-scale.h"
 
@@ -55,16 +56,17 @@ static int check_nan(const char * tag, int idx, float got) {
 }
 
 int main(void) {
+    if (qurt_hvx_lock(QURT_HVX_MODE_128B) != 0) return 1;
     int fails = 0;
 
     // 1. Routing threshold on pre-v79
-    if (!htp_v73_scale_f32_use_exact(0) ||
-        !htp_v73_scale_f32_use_exact(1) ||
-        !htp_v73_scale_f32_use_exact(512) ||
-        htp_v73_scale_f32_use_exact(513)) {
-        printf("FAIL threshold: exact(0)=%d exact(1)=%d exact(512)=%d exact(513)=%d\n",
-               htp_v73_scale_f32_use_exact(0), htp_v73_scale_f32_use_exact(1),
-               htp_v73_scale_f32_use_exact(512), htp_v73_scale_f32_use_exact(513));
+    if (!htp_v73_scale_f32_use_exact(0, false) ||
+        !htp_v73_scale_f32_use_exact(1, false) ||
+        !htp_v73_scale_f32_use_exact(512, false) ||
+        htp_v73_scale_f32_use_exact(513, false) ||
+        !htp_v73_scale_f32_use_exact(513, true) ||
+        !htp_v73_scale_f32_use_exact(2048, true)) {
+        printf("FAIL threshold or index routing\n");
         return 1;
     }
 
@@ -157,11 +159,11 @@ int main(void) {
     scale_fn(fma_out, fma_in, 1, u2f(0x3f800001u), u2f(0xbf800002u));
     fails += check_bits("no_fma", 0, fma_out[0], 0x00000000u);
 
-    // 7. Exact integer rollback ramps up to 512 elements
-    static float ramp_in[512];
-    static float ramp_out[512];
-    const int lens[4] = { 1, 16, 33, 512 };
-    for (int l = 0; l < 4; ++l) {
+    // 7. Exact integer rollback ramps, including non-vector-aligned lengths.
+    static float ramp_in[2048] __attribute__((aligned(128)));
+    static float ramp_out[2048] __attribute__((aligned(128)));
+    const int lens[] = { 1, 16, 33, 511, 512, 513, 1024, 2048 };
+    for (size_t l = 0; l < sizeof(lens) / sizeof(lens[0]); ++l) {
         const int n = lens[l];
         for (int i = 0; i < n; ++i) ramp_in[i] = (float) i;
         scale_fn(ramp_out, ramp_in, n, -1.0f, (float) (n - 1));
@@ -176,10 +178,41 @@ int main(void) {
         }
     }
 
+    scale_fn(ramp_out, ramp_in, 513, -2.f, 1024.f);
+    for (int i = 0; i < 513; ++i) {
+        fails += check_bits("stride2", i, ramp_out[i], f2u((float) (1024 - 2*i)));
+    }
+
+    // 8. Require the vector path for the common case and bit-exact fallback
+    // for a fractional, nonfinite or out-of-range lane anywhere in the row.
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int i = 0; i < 97; ++i) ramp_in[i] = (float) (i - 48);
+        ramp_in[11] = 8388608.f;
+        ramp_in[12] = -8388608.f;
+        float b = sign * 8388608.f;
+        if (htp_v73_scale_integer_prefix(ramp_out, ramp_in, 97, sign, b) != 96) return 4;
+        for (int i = 0; i < 96; ++i) {
+            int value = (int) ramp_in[i] * sign + (int) b;
+            fails += check_bits("integer", i, ramp_out[i], f2u((float) value));
+        }
+    }
+    const float bad[] = {0.5f, -31.75f, 8388609.f, -8388609.f, -0.f, INFINITY, -INFINITY, NAN};
+    for (int t = 0; t < 16; ++t) {
+        for (int i = 0; i < 97; ++i) ramp_in[i] = (float) i;
+        // Exercise the cheap first-element check and the full vector check.
+        const int j = t < 8 ? 0 : 1 + (t - 8) * 13;
+        ramp_in[j] = bad[t % 8];
+        if (htp_v73_scale_integer_prefix(ramp_out, ramp_in, 97, -1.f, 7.f)) return 5;
+        scale_fn(ramp_out, ramp_in, 97, -1.f, 7.f);
+        for (int i = 0; i < 97; ++i) {
+            if (i == j && isnan(ramp_in[i])) fails += check_nan("mixed", i, ramp_out[i]);
+            else fails += check_bits("mixed", i, ramp_out[i], f2u(7.f - ramp_in[i]));
+        }
+    }
     if (fails) {
         printf("FAIL scale-f32: %d mismatches\n", fails);
         return 1;
     }
-    printf("PASS scale-f32: threshold zero_len signed_zero nonfinite subnormal no_fma rollback(1..512)\n");
+    printf("PASS scale-f32: threshold zero_len signed_zero nonfinite subnormal no_fma rollback(1..2048) integer mixed\n");
     return 0;
 }

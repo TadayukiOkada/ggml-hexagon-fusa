@@ -263,8 +263,14 @@ static inline HVX_Vector hvx_vec_exp2_neg_f16(HVX_Vector x_v) {
 
     // Combine polynomial (mantissa) with integer part (exponent): result = y * 2^k
     y                          = Q6_Vhf_equals_Vqf16(y);
+#if __HVX_ARCH__ == 73
+    // fork: the polynomial stays positive for clamped nonpositive inputs.
+    // Shift its F16 exponent into place and add k in one instruction.
+    HVX_Vector y_exp           = Q6_Vh_vasracc_VhVhR(k_v, y, 10);
+#else
     HVX_Vector y_exp           = Q6_Vuh_vlsr_VuhR(Q6_Vh_vasl_VhR(y, 1), 11);
     y_exp                      = Q6_Vh_vadd_VhVh(k_v, y_exp);
+#endif
     HVX_VectorPred q_underflow = Q6_Q_vcmp_gt_VhVh(zero_v, y_exp);
     y                          = Q6_Vh_vaslacc_VhVhR(y, k_v, 10);
     return Q6_V_vmux_QVV(q_underflow, zero_v, y);

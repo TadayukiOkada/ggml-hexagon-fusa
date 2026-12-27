@@ -31,7 +31,9 @@ extern "C" {
 #define HMX_FA_DMA_CACHE_SIZE  4
 
 
-#define HTP_FA_M_INITIAL_VAL  -10000.0f
+// fork: the lowest visible half score. Hidden lanes use -65504, one ULP
+// below this, so even an empty first block contributes exp2(-32) == 0 in F16.
+#define HTP_FA_M_INITIAL_VAL  -65472.0f
 
 enum htp_fa_kernel_type {
     HTP_FA_KERNEL_UNSUPPORTED = 0,

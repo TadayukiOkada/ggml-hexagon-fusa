@@ -10,6 +10,9 @@ The yields column is how often the ops of a group gave VTCM/HMX away inside
 the op because another client asked ("-" for logs from builds that do not
 report it): it shows that a release inside an op really happened in that run.
 --min-yields OP=N (with --fail) requires at least N of them in the ops named OP.
+--response-budget-ms MS checks profile-resource snapshots in contention runs.
+Every profiled device in each log must have served a request. Hold time alone
+does not imply a waiting peer.
 --exempt OP=REGEX (repeatable) marks the groups of OP (or OP:tag) whose "dims  types" match REGEX
 with xx and leaves them out of --fail: known over-budget groups that do not occur in real graphs
 (tests/known-over-budget.txt, read by scripts/verdict.py --ops).
@@ -32,7 +35,13 @@ from collections import defaultdict
 LINE = re.compile(
     r"(?P<dev>HTP\d+(?::\d+)?) profile-op (?P<op>[A-Z_0-9+]+)\|(?P<fields>.*)\|usec (?P<usec>\d+) cycles (?P<cycles>\d+)"
 )
-YIELDS = re.compile(r" yields (\d+)\s*$")
+YIELDS = re.compile(r" yields (\d+)(?=\s|$)")
+# Records of concurrent sessions can end up on one line.
+RECORD = re.compile(r"(?=HTP\d+(?::\d+)? profile-(?:op|resource)\b)")
+RESOURCE = re.compile(
+    r"(?P<dev>HTP\d+(?::\d+)?) profile-resource session response-max-us (?P<response>\d+) "
+    r"requests (?P<requests>\d+) pending-us (?P<pending>\d+) hold-max-us \d+ releases \d+\b"
+)
 
 
 # Ops that release VTCM/HMX on request inside the op in builds with GGML_HEXAGON_HTP_YIELD_IN_CPY
@@ -58,19 +67,53 @@ YIELDING = ["CONT", "CPY", "FENCE_WAIT", "FLASH_ATTN_EXT", "IM2COL", "CONV_2D_DW
             "NORM", "RMS_NORM", "RMS_NORM_MUL", "RMS_NORM_MUL_ADD", "L2_NORM", "TRI"]
 
 
-def parse(stream, groups, yields):
-    for line in stream:
-        m = LINE.search(line)
+def parse(stream, groups, yields, resources=None, path="stdin"):
+    ok = True
+    records = ((number, line, rec) for number, line in enumerate(stream, 1) for rec in RECORD.split(line))
+    for number, line, rec in records:
+        if resources is not None and "profile-resource" in rec:
+            r = RESOURCE.match(rec)
+            if not r or rec.count("profile-resource") != 1:
+                print(f"!! {path}:{number}: malformed profile-resource line")
+                ok = False
+            # Session counters are repeated at every batch. Pending age can later drop to zero.
+            if r:
+                dev = r["dev"]
+                prior = resources.get(dev, (0, 0, 0))
+                values = (int(r["requests"]), int(r["response"]), int(r["pending"]))
+                resources[dev] = tuple(map(max, prior, values))
+            continue
+        m = LINE.match(rec)
+        if not m and resources is not None and "profile-op " in rec and "profile-resource" in line:
+            print(f"!! {path}:{number}: malformed profile-op record next to a profile-resource record")
+            ok = False
         if not m or m["op"] == "OPBATCH":
             continue
+        if resources is not None:
+            resources.setdefault(m["dev"], (0, 0, 0))
         fields = m["fields"].split("|")
         dims = fields[1] if len(fields) > 1 else ""
         types = fields[2] if len(fields) > 2 else ""
         key = (m["dev"], m["op"], dims, types, tag(m["op"], fields, dims))
         groups[key].append(int(m["usec"]))
-        y = YIELDS.search(line)
+        y = YIELDS.search(rec, m.end())
         if y:
             yields[key] += int(y[1])
+    return ok
+
+
+def check_responses(path, resources, limit_ms):
+    if not resources:
+        print(f"!! {path}: unmeasured (no resource profiles)")
+        return False
+    ok = True
+    for dev, (requests, response, pending) in sorted(resources.items()):
+        over = max(response, pending) >= limit_ms * 1000
+        status = "over budget" if over else "unmeasured" if not requests else "ok"
+        flag = "!!" if over or not requests else "  "
+        print(f"{flag} {path} {dev}: {status}, requests {requests}, response-max-us {response}, pending-max-us {pending}")
+        ok = ok and not over and requests > 0
+    return ok
 
 
 def tag(op, fields, dims):
@@ -97,17 +140,21 @@ def main():
     ap.add_argument("logs", nargs="*")
     ap.add_argument("--budget-ms", type=float, default=25.0,
                     help="per-op budget in ms (default 25, half of a 50 ms self-test period)")
+    ap.add_argument("--response-budget-ms", type=float, metavar="MS",
+                    help="check release response and pending age in contention logs, require served requests")
     ap.add_argument("--top", type=int, default=30, help="rows to print, longest max first (0 = all)")
     ap.add_argument("--yielding", default=",".join(YIELDING),
                     help="ops that yield inside the op, marked ~~ and not counted for --fail "
                          "(default: those that do with GGML_HEXAGON_HTP_YIELD_IN_CPY, _IN_OPS and _BETWEEN_OPS)")
     ap.add_argument("--fail", action="store_true",
-                    help="exit with 1 when any other op exceeds the budget or a --min-yields is not met")
+                    help="exit with 1 for an op or response budget failure or unmet --min-yields")
     ap.add_argument("--min-yields", action="append", default=[], metavar="OP=N",
                     help="expect at least N yields inside the ops named OP, or OP:tag (repeatable)")
     ap.add_argument("--exempt", action="append", default=[], metavar="OP=REGEX",
                     help="leave groups of OP (or OP:tag) whose 'dims  types' match REGEX out of --fail (repeatable)")
     args = ap.parse_args()
+    if args.response_budget_ms is not None and not (0 < args.response_budget_ms < math.inf):
+        ap.error("--response-budget-ms must be finite and positive")
 
     exempt = []
     for spec in args.exempt:
@@ -135,14 +182,30 @@ def main():
 
     groups = defaultdict(list)
     yields = defaultdict(int)  # only groups whose lines report yields
+    responses_ok = True
+    read_error = False
+
+    def read_log(stream, path):
+        resources = {} if args.response_budget_ms is not None else None
+        ok = parse(stream, groups, yields, resources, path)
+        if resources is not None:
+            ok &= check_responses(path, resources, args.response_budget_ms)
+        return ok
+
     if args.logs:
         for path in args.logs:
-            with open(path, errors="replace") as f:
-                parse(f, groups, yields)
+            try:
+                with open(path, errors="replace") as f:
+                    responses_ok &= read_log(f, path)
+            except OSError as exc:
+                print(f"!! {path}: {exc.strerror}")
+                read_error = True
     else:
-        parse(sys.stdin, groups, yields)
+        responses_ok = read_log(sys.stdin, "stdin")
 
     if not groups:
+        if read_error or (not responses_ok and args.fail):
+            return 1
         print("op-budget: no profile-op lines (run with GGML_HEXAGON_PROFILE=1)", file=sys.stderr)
         return 2
 
@@ -182,7 +245,7 @@ def main():
         ok = got >= count
         short = short or not ok
         print(f"{'ok' if ok else 'MISSING'}: {got} yields inside {name} (at least {count} expected)")
-    return 1 if args.fail and (over or short) else 0
+    return 1 if read_error or (args.fail and (over or short or not responses_ok)) else 0
 
 
 if __name__ == "__main__":

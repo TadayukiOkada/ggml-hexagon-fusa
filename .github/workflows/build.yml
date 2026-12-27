@@ -56,6 +56,19 @@ jobs:
           name: ggml-hexagon-fusa-${{ matrix.target }}
           path: pkg
 
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - name: Build the host tests without the Hexagon SDK
+        run: |
+          cmake -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HEXAGON_STUB=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON
+          cmake --build build-host -j $(nproc) --target test-hexagon-repack test-hexagon-repack-failure
+      - name: Weight conversion and allocation failures
+        run: ctest --test-dir build-host -R '^hexagon-repack' --no-tests=error --output-on-failure
+
   sensevoice-cpu:
     runs-on: ubuntu-24.04
     steps:

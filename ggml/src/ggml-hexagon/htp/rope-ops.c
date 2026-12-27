@@ -878,6 +878,10 @@ static inline void rope_init_token_cache(const struct htp_rope_context * rctx, u
     }
 }
 
+#if __HVX_ARCH__ == 73
+#include "htp-v73-rope-task.h"
+#endif
+
 static void rope_cs_precomp_task(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     const struct htp_rope_context * rctx = (const struct htp_rope_context *) data;
     struct htp_thread_trace * tr         = th->trace;
@@ -1286,6 +1290,15 @@ static int execute_op_rope(struct htp_ops_context * octx) {
     const uint32_t ne2 = dst->ne[2];
     const uint32_t ne3 = dst->ne[3];
 
+#if __HVX_ARCH__ == 73
+    if (octx->qk_rows) {
+        qk_rope_run(&rctx, (float *) rctx.freq_factors, n_hvx);
+        if (pos_buf != octx->ctx->ddr_spad_base) {
+            free(pos_buf);
+        }
+        return err;
+    }
+#endif
     uint32_t cs_i2_base  = 0;
     uint32_t cs_i2_count = ne2;
     if (ne3 == 1) {

@@ -1,6 +1,9 @@
 // --- INT HMX W8A8 SM kernels ---
 
 #include "hmx-w8a8-utils.h"
+#if __HVX_ARCH__ == 73
+#include "htp-v73-swiglu.h"
+#endif
 
 typedef void (*int_rescale_superblock_fn_t)(
         const uint8_t * restrict src_base,
@@ -375,6 +378,11 @@ static inline HVX_Vector hmx_w8a8_scan_max_f16_scales(
     return Q6_Vhf_vmax_VhfVhf(v_max0, v_max1);
 }
 
+#if __HVX_ARCH__ == 73
+#include "htp-v73-q4-w8a8.h"
+#include "htp-v73-act.h"
+#endif
+
 static inline void rescale_q4_0_tile_step(
         const uint8_t * restrict tile_src,
         HVX_Vector * restrict tile_dst,
@@ -389,7 +397,11 @@ static inline void rescale_q4_0_tile_step(
         HVX_Vector vq_s = Q6_V_vxor_VV(hvx_vmem(tile_src + i * 128), sign_88);
         HVX_Vector v_lo = Q6_V_vand_VV(Q6_Vh_vasl_VhR(vq_s, 4), mask_f0);
         HVX_Vector v_hi = Q6_V_vand_VV(vq_s, mask_f0);
+#if __HVX_ARCH__ == 73
+        htp_v73_q4_rescale_pair_wb(v_lo, v_hi, v_m_b4, tile_dst, i, v_sum_w, v_l1_w);
+#else
         hmx_w8a8_rescale_pair_wb(v_lo, v_hi, v_m_b4, tile_dst, i, v_sum_w, v_l1_w);
+#endif
     }
 }
 
@@ -652,6 +664,9 @@ static __attribute__((noinline)) void rescale_q4_0_fwht32_weight_subblock_range(
     *l1_w_out   = v_l1_w;
 }
 
+// fork: specialize the final FWHT rounding only for v73 Q8_0 weights.
+#include "htp-v73-q8.h"
+
 static __attribute__((noinline)) void rescale_q8_0_tile_step_fwht32(
         const uint8_t * restrict tile_src,
         HVX_Vector * restrict tile_dst,
@@ -666,7 +681,7 @@ static __attribute__((noinline)) void rescale_q8_0_tile_step_fwht32(
         HVX_Vector vq1 = hvx_vmem(tile_src + (2 * i + 1) * 128);
         hmx_w8a8_rescale_pair_wb_ex(vq0, vq1, v_m_b4, tile_dst, i, v_sum_w, v_l1_w, fwht_lo, fwht_hi, true);
     }
-    hmx_w8a8_fwht32_s345_store(fwht_lo, fwht_hi, tile_dst, v_sum_w, v_l1_w, 6);
+    htp_q8_0_fwht32_store(fwht_lo, fwht_hi, tile_dst, v_sum_w, v_l1_w);
 }
 
 static __attribute__((always_inline)) inline void rescale_q8_0_tile_step(
@@ -685,7 +700,7 @@ static __attribute__((always_inline)) inline void rescale_q8_0_tile_step(
         hmx_w8a8_rescale_pair_wb_ex(vq0, vq1, v_m_b4, tile_dst, i, v_sum_w, v_l1_w, fwht_lo, fwht_hi, use_fwht);
     }
     if (use_fwht) {
-        hmx_w8a8_fwht32_s345_store(fwht_lo, fwht_hi, tile_dst, v_sum_w, v_l1_w, 6);
+        htp_q8_0_fwht32_store(fwht_lo, fwht_hi, tile_dst, v_sum_w, v_l1_w);
     }
 }
 
@@ -1951,18 +1966,28 @@ static inline void quantize_f16_quad_step_to_u8_sm(
         HVX_Vector y1 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp1), v_inv1_qf));
         HVX_Vector y2 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp2), v_inv2_qf));
         HVX_Vector y3 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(vp3), v_inv3_qf));
+#if __HVX_ARCH__ == 73
+        (void) v_min_u8;
+        (void) v_max_u8;
+        ((HVX_Vector *) (tile_row_base + (size_t) (kt + 0) * HTP_MM_HMX_TILE_SIZE))[rg] = htp_v73_pack_activations(y0, y1, y2, y3);
+#else
         HVX_Vector vh01 = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vpacke_VwVw(y1, y0), v_min_u8), v_max_u8);
         HVX_Vector vh23 = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vpacke_VwVw(y3, y2), v_min_u8), v_max_u8);
         ((HVX_Vector *) (tile_row_base + (size_t) (kt + 0) * HTP_MM_HMX_TILE_SIZE))[rg] = Q6_Vb_vpacke_VhVh(vh23, vh01);
+#endif
     }
     {
         HVX_Vector y0 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp0), v_inv0_qf));
         HVX_Vector y1 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp1), v_inv1_qf));
         HVX_Vector y2 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp2), v_inv2_qf));
         HVX_Vector y3 = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(vp3), v_inv3_qf));
+#if __HVX_ARCH__ == 73
+        ((HVX_Vector *) (tile_row_base + (size_t) (kt + 1) * HTP_MM_HMX_TILE_SIZE))[rg] = htp_v73_pack_activations(y0, y1, y2, y3);
+#else
         HVX_Vector vh01 = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vpacke_VwVw(y1, y0), v_min_u8), v_max_u8);
         HVX_Vector vh23 = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vpacke_VwVw(y3, y2), v_min_u8), v_max_u8);
         ((HVX_Vector *) (tile_row_base + (size_t) (kt + 1) * HTP_MM_HMX_TILE_SIZE))[rg] = Q6_Vb_vpacke_VhVh(vh23, vh01);
+#endif
     }
 #endif
 }
@@ -2240,6 +2265,11 @@ static __attribute__((noinline)) void quantize_act_superblock_quad_f16_to_u8_sm_
     vmax_hf2 = Q6_Vhf_vmax_VhfVhf(vmax_hf2, Q6_V_vror_VR(vmax_hf2, 64));
     vmax_hf3 = Q6_Vhf_vmax_VhfVhf(vmax_hf3, Q6_V_vror_VR(vmax_hf3, 64));
 
+#if __HVX_ARCH__ == 73
+    HVX_Vector v_inv0_qf, v_inv1_qf, v_inv2_qf, v_inv3_qf;
+    htp_v73_quant_scales_f16(vmax_hf0, vmax_hf1, vmax_hf2, vmax_hf3, valid_rows, d_a_out,
+                             &v_inv0_qf, &v_inv1_qf, &v_inv2_qf, &v_inv3_qf);
+#else
     HVX_Vector vmax0 = (valid_rows > 0) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf0), v_one_f16)))) : Q6_V_vzero();
     HVX_Vector vmax1 = (valid_rows > 1) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf1), v_one_f16)))) : Q6_V_vzero();
     HVX_Vector vmax2 = (valid_rows > 2) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf2), v_one_f16)))) : Q6_V_vzero();
@@ -2262,6 +2292,7 @@ static __attribute__((noinline)) void quantize_act_superblock_quad_f16_to_u8_sm_
     HVX_Vector v_inv1_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax1, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax1), v_127), Q6_V_vzero()));
     HVX_Vector v_inv2_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax2, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax2), v_127), Q6_V_vzero()));
     HVX_Vector v_inv3_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax3, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax3), v_127), Q6_V_vzero()));
+#endif
 
     const HVX_Vector v_min_u8  = Q6_Vh_vsplat_R(1);
     const HVX_Vector v_max_u8  = Q6_Vh_vsplat_R(255);
@@ -2336,6 +2367,11 @@ static __attribute__((noinline)) void quantize_act_superblock_quad_f16_to_u8_sm(
     vmax_hf2 = Q6_Vhf_vmax_VhfVhf(vmax_hf2, Q6_V_vror_VR(vmax_hf2, 64));
     vmax_hf3 = Q6_Vhf_vmax_VhfVhf(vmax_hf3, Q6_V_vror_VR(vmax_hf3, 64));
 
+#if __HVX_ARCH__ == 73
+    HVX_Vector v_inv0_qf, v_inv1_qf, v_inv2_qf, v_inv3_qf;
+    htp_v73_quant_scales_f16(vmax_hf0, vmax_hf1, vmax_hf2, vmax_hf3, valid_rows, d_a_out,
+                             &v_inv0_qf, &v_inv1_qf, &v_inv2_qf, &v_inv3_qf);
+#else
     HVX_Vector vmax0 = (valid_rows > 0) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf0), v_one_f16)))) : Q6_V_vzero();
     HVX_Vector vmax1 = (valid_rows > 1) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf1), v_one_f16)))) : Q6_V_vzero();
     HVX_Vector vmax2 = (valid_rows > 2) ? hvx_vec_reduce_max_f32(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vmax_hf2), v_one_f16)))) : Q6_V_vzero();
@@ -2358,6 +2394,7 @@ static __attribute__((noinline)) void quantize_act_superblock_quad_f16_to_u8_sm(
     HVX_Vector v_inv1_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax1, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax1), v_127), Q6_V_vzero()));
     HVX_Vector v_inv2_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax2, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax2), v_127), Q6_V_vzero()));
     HVX_Vector v_inv3_qf = hvx_vec_f32_to_qf32(Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vmax3, v_eps), hvx_vec_mul_f32_f32(hvx_vec_inverse_f32(vmax3), v_127), Q6_V_vzero()));
+#endif
 
     const HVX_Vector v_min_u8  = Q6_Vh_vsplat_R(1);
     const HVX_Vector v_max_u8  = Q6_Vh_vsplat_R(255);
@@ -4172,7 +4209,12 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX
         r_base = r_end;                                                                                                        \
     }                                                                                                                          \
 }                                                                                                                              \
-static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_ng_##SFX##_##STORE_MODE(          \
+    DEFINE_W8A8_NG(transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_ng_##SFX##_##STORE_MODE, 0,                           \
+                   DST_T, ALIGN_MASK, STEP_NG, SFX, STORE_MODE)                                                                \
+    DEFINE_W8A8_CHUNKED(DST_SFX, DST_T, ALIGN_MASK, STEP_CHUNKED, SFX, STORE_MODE)
+
+#define DEFINE_W8A8_NG(NAME, FIXED, DST_T, ALIGN_MASK, STEP_NG, SFX, STORE_MODE)                                                \
+static __attribute__((noinline)) void NAME(          \
         void * restrict dst_ptr,                                                                                               \
         const void * restrict bias,                                                                                            \
         const void * restrict vtcm_src_void,                                                                                   \
@@ -4184,11 +4226,12 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX
         uint32_t c_first,                                                                                                      \
         uint32_t c_len,                                                                                                        \
         uint32_t total_n_cols,                                                                                                 \
-        uint32_t n_groups,                                                                                                     \
+        uint32_t groups,                                                                                                       \
         uint32_t dst_stride,                                                                                                   \
         uint32_t bias_stride,                                                                                                  \
         uint32_t dst_cols,                                                                                                     \
         size_t bias_elem_size) {                                                                                               \
+    const uint32_t n_groups = (FIXED) ? (FIXED) : groups;                                                                      \
     DST_T * restrict dst              = (DST_T *) dst_ptr;                                                                     \
     const uint8_t * restrict vtcm_src = (const uint8_t *) vtcm_src_void;                                                       \
     const size_t total_col_tiles      = hmx_ceil_div(total_n_cols, 32);                                                        \
@@ -4201,7 +4244,7 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX
     const size_t limit_c_aligned      = (limit_c & (ALIGN_MASK));                                                              \
     const size_t bias_row_bytes       = (size_t) bias_stride * bias_elem_size;                                                 \
     const float * dw_base             = vtcm_weight_scales + c0_first * (size_t) n_groups * 32;                                \
-    uint32_t da_buf[16][32] __attribute__((aligned(128)));                                                                     \
+    uint32_t da_buf[(FIXED) ? (FIXED) : 16][32] __attribute__((aligned(128)));                                                                     \
     for (size_t r_base = 0; r_base < n_rows; ) {                                                                               \
         const size_t r_idx_base = start_row + r_base;                                                                          \
         const size_t r_blk      = r_idx_base >> 5;                                                                             \
@@ -4222,7 +4265,20 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX
         }                                                                                                                      \
         r_base = r_end;                                                                                                        \
     }                                                                                                                          \
-}                                                                                                                              \
+}
+
+#if __HVX_ARCH__ == 73
+// Full quads and complete 64-column pairs, selected before dispatch.
+#define HTP_V73_FULL_QUAD(SFX, STORE_MODE)       \
+    (void) bias_row_base;                        \
+    (void) bias_row_bytes;                       \
+    W8A8_COL_FULL_QUAD_NG_FP16(SFX, STORE_MODE)
+DEFINE_W8A8_NG(htp_down_output_3, 3, __fp16, ~63u, HTP_V73_FULL_QUAD, none, nt)
+DEFINE_W8A8_NG(htp_down_output_4, 4, __fp16, ~63u, HTP_V73_FULL_QUAD, none, nt)
+#undef HTP_V73_FULL_QUAD
+#endif
+
+#define DEFINE_W8A8_CHUNKED(DST_SFX, DST_T, ALIGN_MASK, STEP_CHUNKED, SFX, STORE_MODE)                                        \
 static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_to_##DST_SFX##_col_chunk_chunked_##SFX##_##STORE_MODE(     \
         void * restrict dst_ptr,                                                                                               \
         const void * restrict bias,                                                                                            \
@@ -4958,6 +5014,15 @@ static __attribute__((noinline)) void transfer_output_chunk_w8a8_sm_glu_fp16_blk
                 const size_t    off0 = (c >> 5) * 2 * HTP_MM_HMX_TILE_SIZE;
                 const uint8_t * g_lo = g_blk + off0;
                 const uint8_t * u_lo = u_blk + off0;
+#if __HVX_ARCH__ == 73
+                // fork: pack both halves directly only for full 32 x 64 strips.
+                if (st->v73_swiglu && r_step == 32u) {
+                    htp_v73_swiglu_pack(g_lo, dw_g_base + c, da0, g_f16_buf);
+                    htp_v73_swiglu_pack(u_lo, dw_u_base + c, da0, u_f16_buf);
+                    htp_v73_swiglu_store(dst + r_base * dst_stride + c, dst_stride, g_f16_buf, u_f16_buf);
+                    continue;
+                }
+#endif
                 w8a8_sm_eval_1g_tile_qf32(g_lo, dw_g_base + c, da0, lo_qf_buf, n_quads);
                 w8a8_sm_eval_1g_tile_pack_f16(g_lo + 2 * HTP_MM_HMX_TILE_SIZE, dw_g_base + c + 32, da0, lo_qf_buf, g_f16_buf, 1, n_quads);
                 w8a8_sm_eval_1g_tile_qf32(u_lo, dw_u_base + c, da0, lo_qf_buf, n_quads);

@@ -27,12 +27,16 @@
 #include "htp-ctx.h"
 #include "htp-ops.h"
 #include "htp-vtcm.h"
+#include "htp-fusa-request.h"
 #include "htp_iface.h"
 #include "work-queue.h"
 #include "htp-trace.h"
 #include "allreduce-ops.h"
 #include "dsv4-hc-ops.h"
 #include "htp-fence.h"
+#if __HVX_ARCH__ == 73
+#include "htp-v73-norm-rope.h"
+#endif
 
 #define DMA_PROXY_CAPACITY     64
 #define DMA_PROXY_STACK_SIZE   16384
@@ -293,11 +297,11 @@ static void vtcm_acquire(struct htp_context * ctx) {
     if (!atomic_load(&ctx->vtcm_valid)) {
         uint32_t t0 = (uint32_t) HAP_perf_get_time_us();
         ctx->diag.acquire_us = t0 ? t0 : 1;
-        if (ctx->profiler) atomic_store(&ctx->resource_request_us, 0);
         // Clear before asking, not after: a release request can come as soon as the resources
         // are granted, and clearing it afterwards lost it, so the holder kept them until its
         // batch ran out (about 0.5 s for a 512-token prefill) while the requester waited.
         atomic_store(&ctx->vtcm_needs_release, false);
+        if (ctx->profiler) htp_request_arm(&ctx->resource_request, ctx->vtcm_epoch);
         // The resource manager takes the caller's thread priority as the request priority. Ask at
         // the lowered priority the resources are held with (below), so that two sessions on one
         // CDSP do not take them from each other at every op boundary: a client above both (the
@@ -339,16 +343,14 @@ static void vtcm_release(struct htp_context * ctx) {
         atomic_store(&ctx->vtcm_valid, false);
         atomic_store(&ctx->vtcm_needs_release, false);
         HAP_compute_res_release_cached(ctx->vtcm_rctx);
-        if (ctx->profiler && ctx->resource_acquired_us) {
+        if (ctx->profiler) {
+            const uint64_t request = atomic_exchange(&ctx->resource_request, 0);
             const uint64_t now = HAP_perf_get_time_us();
             const uint64_t span = now - ctx->resource_acquired_us;
             const uint32_t bounded = span > UINT32_MAX ? UINT32_MAX : (uint32_t) span;
             if (bounded > ctx->resource_hold_max_us) ctx->resource_hold_max_us = bounded;
-            const uint32_t request = atomic_exchange(&ctx->resource_request_us, 0);
-            if (request) {
-                // Low-word subtraction handles clock wrap for bounded request
-                // delays. The callback writes through a native 32-bit atomic.
-                const uint32_t delay = (uint32_t) now - request;
+            if (request & HTP_REQUEST_PENDING) {
+                const uint32_t delay = htp_request_age(request, (uint32_t) now);
                 if (delay > ctx->resource_response_max_us) ctx->resource_response_max_us = delay;
                 ctx->resource_requests_served++;
             }
@@ -360,11 +362,9 @@ static void vtcm_release(struct htp_context * ctx) {
 
 static int vtcm_release_callback(unsigned int rctx, void * state) {
     struct htp_context * ctx = (struct htp_context *) state;
-    if (ctx->profiler && atomic_load(&ctx->vtcm_valid)) {
-        unsigned int expected = 0;
-        unsigned int now = (uint32_t) HAP_perf_get_time_us();
-        if (!now) now = 1;
-        atomic_compare_exchange_strong(&ctx->resource_request_us, &expected, now);
+    if (ctx->profiler) {
+        const uint64_t ticket = atomic_load(&ctx->resource_request);
+        htp_request_record(&ctx->resource_request, ticket, (uint32_t) HAP_perf_get_time_us());
     }
     atomic_store(&ctx->vtcm_needs_release, true);
     ctx->diag.n_release_cb++;
@@ -1525,8 +1525,12 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
         const struct htp_tensor * d = octx->dsts[i];
         if (!d) continue;
         for (uint32_t e = 0; e < ctx->fa_mask_n; e++) {
-            const uint32_t m0 = ctx->fa_mask[e].mask, m1 = m0 + ctx->fa_mask[e].nb1 * ctx->fa_mask[e].neq1;
-            if ((uint32_t) d->data < m1 && m0 < (uint32_t) d->data + d->size) {
+            const uint64_t m0 = ctx->fa_mask[e].mask;
+            const uint64_t m1 = m0 + (ctx->fa_mask[e].neq1
+                ? (uint64_t) (ctx->fa_mask[e].neq1 - 1u) * ctx->fa_mask[e].nb1 +
+                  (uint64_t) ctx->fa_mask[e].nek1 * sizeof(__fp16)
+                : 0u);
+            if (d->data < m1 && m0 < d->data + d->size) {
                 ctx->fa_mask_n = 0;
                 break;
             }
@@ -1673,7 +1677,18 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         ctx->diag.opcode = ops[i].opcode;
         diag_phase(ctx, HTP_DIAG_OP);
 
+#if __HVX_ARCH__ == 73
+        if (ops[i].opcode == HTP_OP_RMS_NORM_MUL && i + 1 < n_ops) {
+            const size_t bytes = ctx->mdev.count > 1 ? 0 : htp_v73_qk_bytes(&ops[i], tens, n_tens, ctx->vtcm_size);
+            octx->qk_rows = bytes ? ctx->vtcm_base + ctx->vtcm_size - bytes : NULL;
+        }
+#endif
         op_status = proc_op_req(octx, bufs, n_bufs, tens, i, &ops[i]);
+#if __HVX_ARCH__ == 73
+        if (ops[i].opcode == HTP_OP_ROPE || op_status != HTP_STATUS_OK) {
+            octx->qk_rows = NULL;
+        }
+#endif
 
         profile_stop(ctx->profiler, &prof);
 
@@ -1685,7 +1700,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
             pds[i].cycles_start = prof.cycles_start;
             pds[i].cycles_stop = prof.cycles_stop;
             pds[i].yields   = ctx->diag.n_yields - yields_before;  // inside the op, not the one after it
-            pds[i].reserved = 0;
+            pds[i].reserved = octx->fa_mh_profile;
+            octx->fa_mh_profile = 0;
             for (int j = 0; j < HEX_NUM_PMU_COUNTERS; j++) {
                 pds[i].pmu[j] = prof.pmu_counters[j];
             }
@@ -1693,6 +1709,11 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
 #ifdef HTP_YIELD_BETWEEN_OPS
         if (i + 1 < n_ops) {
+#if __HVX_ARCH__ == 73
+            if (octx->qk_rows && !htp_v73_qk_can_yield(octx)) {
+                continue;
+            }
+#endif
             htp_vtcm_yield(ctx);
         }
 #endif
@@ -1729,6 +1750,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     rsp.cycles_start = batch_prof.cycles_start;
     rsp.cycles_stop  = batch_prof.cycles_stop;
     if (ctx->profiler) {
+        // Sample the request first: a callback after 'now' would wrap pending_us to nearly UINT32_MAX.
+        const uint64_t request = atomic_load(&ctx->resource_request);
         const uint64_t now = HAP_perf_get_time_us();
         uint64_t open_span = ctx->resource_acquired_us ? now - ctx->resource_acquired_us : 0;
         if (open_span > UINT32_MAX) open_span = UINT32_MAX;
@@ -1737,8 +1760,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         rsp.resource_response_max_us = ctx->resource_response_max_us;
         rsp.resource_requests_served = ctx->resource_requests_served;
         rsp.resource_releases = ctx->resource_releases;
-        const uint32_t request = atomic_load(&ctx->resource_request_us);
-        rsp.resource_pending_us = request ? (uint32_t) now - request : 0;
+        rsp.resource_pending_us = htp_request_age(request, (uint32_t) now);
     }
 
     if (ctx->profiler == HTP_PROF_TRACE) {
