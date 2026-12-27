@@ -66,7 +66,16 @@ if [ "$tool" = "test-backend-ops-hex" ]; then
         echo "9/10 tests passed"
         exit 1
     fi
-    echo "ggml-hex: HTP0 profile-op $op|1 -> 1|f32 -> f32|x|usec 10 cycles 1"
+    if [ "$op" = "FLASH_ATTN_EXT" ]; then
+        kernel=hvx
+        if [ "${{GGML_HEXAGON_FA_SELECT-}}" = "3" ]; then
+            kernel=hmx-w8a8-pipe
+            [ "{mode}" != "fa_fallback" ] || kernel=hmx-f16-pipe
+        fi
+        echo "ggml-hex: HTP0 profile-op $op|q x k x v|1 -> 1|f32 x q8_0 x q8_0 -> f32|x|$kernel nhvx 4|usec 10 cycles 1"
+    else
+        echo "ggml-hex: HTP0 profile-op $op|1 -> 1|f32 -> f32|x|usec 10 cycles 1"
+    fi
     echo "10/10 tests passed"
     echo "2/2 backends passed"
     exit 0
@@ -95,6 +104,17 @@ exit 0
         write(os.path.join(tdir, "known-failures.txt"), "")
         write(os.path.join(tdir, "known-over-budget.txt"), "")
         return sdir
+
+    def test_device_tests_rejects_missing_w8a8_coverage(self):
+        pkg = os.path.join(self.d, "pkg")
+        self._make_fake_pkg(pkg, mode="fa_fallback")
+        result = subprocess.run(
+            ["sh", os.path.join(SCRIPTS, "device-tests.sh"), pkg, os.path.join(self.d, "out"), "--ops"],
+            env=dict(os.environ, TEST_PAUSE="0"), capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FLASH_ATTN_EXT_W8A8 did not exercise the requested kernel", result.stdout)
+        self.assertIn("hmx-f16=1 hmx-w8a8-q8=0", result.stdout)
 
     def test_device_tests_ops_detects_crash_and_accepts_unsupported(self):
         pkg_ok = os.path.join(self.d, "pkg_ok")

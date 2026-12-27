@@ -3,9 +3,13 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "hexagon-split-profile.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -23,7 +27,8 @@ static bool split_after(ggml_tensor * t, bool ask, void * data) {
     return true;
 }
 
-static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int count, int split, bool nested = false) {
+static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int count, int split,
+                  bool nested, profile_capture & cap, bool check_fusion, bool opfusion_on, bool plan_only) {
     constexpr int k = 256, m = 512, n = 70;
     ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * cw = ggml_init(ip);
@@ -66,14 +71,35 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int co
     if (split) {
         ggml_backend_sched_set_eval_callback(sched, split_after, &b);
     }
+    cap.clear();
     bool ok = ggml_backend_sched_alloc_graph(sched, graph);
     for (auto * t : outputs) {
         ok = ok && ggml_backend_sched_get_tensor_backend(sched, t) == htp;
     }
     ok = ok && ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
+    ggml_backend_sched_synchronize(sched);
+    bool fusion_ok = true;
+    if (ok && check_fusion) {
+        if (!opfusion_on) {
+            fusion_ok = cap.has_unfused("MUL_MAT");
+        } else if (count == 1) {
+            fusion_ok = cap.has(nested ? "MUL_MAT+RMS_NORM+MUL+SWIGLU" : "MUL_MAT+RMS_NORM+MUL");
+        } else if (split == 0 || split == count) {
+            fusion_ok = nested
+                ? (cap.has("RMS_NORM+MUL+SWIGLU") && !cap.has("MUL_MAT+RMS_NORM+MUL+SWIGLU"))
+                : (cap.has("MUL_MAT_NX") && !cap.has("RMS_NORM+MUL"));
+        } else {
+            fusion_ok = cap.has(nested ? "RMS_NORM+MUL+SWIGLU" : "RMS_NORM+MUL") &&
+                        !cap.has("MUL_MAT+RMS_NORM+MUL") && !cap.has("MUL_MAT+RMS_NORM+MUL+SWIGLU");
+        }
+        if (!fusion_ok) {
+            std::fprintf(stderr, "FUSION_MISMATCH type=%s projections=%d split=%d nested=%d opfusion=%d ops=[%s]\n",
+                         ggml_type_name(type), count, split, nested, opfusion_on, cap.summary().c_str());
+        }
+    }
     std::vector<float> y(m*n);
     int wrong = 0;
-    if (ok) {
+    if (ok && !plan_only) {
         // Each row projects 2 (optionally gated by SiLU(1)) onto weights summing to 1.
         const float expected = nested ? 2.0f / (1.0f + std::exp(-1.0f)) : 2.0f;
         for (auto * t : outputs) {
@@ -83,20 +109,38 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int co
             }
         }
     }
-    printf("type=%s projections=%d split=%d nested=%d computed=%d callbacks=%d wrong=%d\n",
-           ggml_type_name(type), count, split, nested, ok, b.visits, wrong);
+    printf("type=%s projections=%d split=%d nested=%d computed=%d callbacks=%d fusion=%d wrong=%d\n",
+           ggml_type_name(type), count, split, nested, ok, b.visits, fusion_ok, wrong);
     ggml_backend_sched_free(sched);
     ggml_backend_buffer_free(ba);
     ggml_backend_buffer_free(bw);
     ggml_free(ctx);
     ggml_free(cw);
-    return ok && b.visits == (split != 0) && wrong == 0;
+    return ok && b.visits == (split != 0) && fusion_ok && wrong == 0;
 }
 } // namespace
 
 int main(int argc, char ** argv) {
+    const char * dev_name = "HTP0";
+    bool plan_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--plan-only") == 0) {
+            plan_only = true;
+        } else {
+            dev_name = argv[i];
+        }
+    }
+    const bool check_fusion = configure_split_profile(plan_only);
+    const char * fuse_env = std::getenv("GGML_HEXAGON_OPFUSION");
+    const bool opfusion_on = !fuse_env || std::atoi(fuse_env) != 0;
+
     ggml_backend_load_all();
-    ggml_backend_t htp = ggml_backend_init_by_name(argc > 1 ? argv[1] : "HTP0", nullptr);
+    profile_capture cap;
+    if (check_fusion) {
+        ggml_log_get(&cap.prev, &cap.prev_data);
+        ggml_log_set(profile_capture::callback, &cap);
+    }
+    ggml_backend_t htp = ggml_backend_init_by_name(dev_name, nullptr);
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
     if (htp && cpu) {
@@ -104,15 +148,18 @@ int main(int argc, char ** argv) {
         for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
             for (int count : { 1, 2, 3 }) {
                 for (int split = 0; split <= count; ++split) {
-                    if (!check(htp, cpu, type, count, split)) {
+                    if (!check(htp, cpu, type, count, split, false, cap, check_fusion, opfusion_on, plan_only)) {
                         rc = 1;
                     }
-                    if (count <= 2 && !check(htp, cpu, type, count, split, true)) {
+                    if (count <= 2 && !check(htp, cpu, type, count, split, true, cap, check_fusion, opfusion_on, plan_only)) {
                         rc = 1;
                     }
                 }
             }
         }
+    }
+    if (check_fusion) {
+        ggml_log_set(cap.prev, cap.prev_data);
     }
     if (htp) ggml_backend_free(htp);
     if (cpu) ggml_backend_free(cpu);

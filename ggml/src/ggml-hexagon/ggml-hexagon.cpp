@@ -1483,6 +1483,7 @@ struct ggml_hexagon_opbatch {
 
     std::vector<htp_opnode>    ops;       // htp_opnode of ops
     std::vector<std::string>   profile_labels;
+    std::vector<std::string>   trace_ops; // fork: op labels captured at sync_op_desc for hex_io_trace
     std::vector<htp_buf_desc>  h_bufs;    // htp buffer descriptors
     std::vector<htp_tensor>    h_tens;    // htp tensor descriptors
     std::vector<htp_op_desc>   h_ops;     // htp op descriptors
@@ -1541,6 +1542,9 @@ struct ggml_hexagon_opbatch {
         ops.resize(n_ops_max);
         if (opt_profile) {
             profile_labels.resize(n_ops_max);
+        }
+        if (hex_io_trace.enabled()) {
+            trace_ops.resize(n_ops_max);
         }
 
         h_bufs.resize(n_bufs_max);
@@ -1783,6 +1787,13 @@ struct ggml_hexagon_opbatch {
         // Capture alongside the descriptor, including when fusion rewrites it.
         if (opt_profile) {
             profile_labels[n] = htp_format_op(node, HTP_OPFMT_PROF);
+        }
+        if (hex_io_trace.enabled() && n < trace_ops.size()) {
+            char buf[64];
+            const ggml_tensor * t = node.node;
+            std::snprintf(buf, sizeof(buf), "%s:%lld", t ? ggml_op_desc(t) : "?",
+                          t ? (long long) ggml_nelements(t) : 0LL);
+            trace_ops[n] = buf;
         }
     }
 
@@ -2376,9 +2387,13 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
         size_t o = 0;
         ops[0] = 0;
         for (unsigned i = 0; i < op_batch->n_ops && o + 48 < sizeof(ops); i++) {
-            const ggml_tensor * t = op_batch->ops[i].node;
-            o += snprintf(ops + o, sizeof(ops) - o, "%s%s:%lld", i ? " " : "", t ? ggml_op_desc(t) : "?",
-                          t ? (long long) ggml_nelements(t) : 0LL);
+            const char * s = (i < op_batch->trace_ops.size() && !op_batch->trace_ops[i].empty())
+                                 ? op_batch->trace_ops[i].c_str() : "?:0";
+            const int w = snprintf(ops + o, sizeof(ops) - o, "%s%s", i ? " " : "", s);
+            if (w < 0 || (size_t) w >= sizeof(ops) - o) {
+                break;
+            }
+            o += (size_t) w;
         }
         hex_io_trace.record("batch_submit", c_name(), ",\"batch_seq\":%" PRIu64 ",\"queued_ops\":%u,\"descriptor_bytes\":%u,\"ops\":\"%s\"",
                             seq, (unsigned) op_batch->n_ops, (unsigned) dbuf.size, ops);

@@ -5,9 +5,19 @@
 #include "rope-ops.h"
 #include "unary-ops.h"
 
+#define HTP_V73_QK_TOKENS 512u
+
 static inline bool htp_v73_qk_disjoint(const struct htp_tensor * a, const struct htp_tensor * b) {
     return a->data + a->size <= b->data || b->data + b->size <= a->data;
 }
+
+// Keep the short-circuit checks at the call site. The v73 compiler generates a
+// different process_ops layout even for an always_inline function. Use only
+// side-effect-free arguments, with i pointing to a valid op in this batch.
+#define HTP_V73_QK_MAYBE_PAIR(ops, i, n_ops, t, nt)                         \
+    ((ops)[i].opcode == HTP_OP_RMS_NORM_MUL && (i) + 1 < (n_ops) &&         \
+     (ops)[(i) + 1].opcode == HTP_OP_ROPE && (ops)[i].dst[0] < (nt) &&      \
+     (t)[(ops)[i].dst[0]].ne[2] == HTP_V73_QK_TOKENS)
 
 // Two adjacent operations in a single batch. ROPE must read the actual
 // result tensor and replace every byte in place. Other ROPE operands
@@ -28,7 +38,7 @@ static __attribute__((noinline)) size_t htp_v73_qk_bytes(const struct htp_op_des
     const uint32_t width = y->ne[0], heads = y->ne[1], tokens = y->ne[2];
 
     // Four workers, whole tokens and full 32-row DMA chunks per worker.
-    if (width != 128 || (heads != 4 && heads != 16) || tokens != 512 ||
+    if (width != 128 || (heads != 4 && heads != 16) || tokens != HTP_V73_QK_TOKENS ||
         y->ne[3] != 1 || b->params[1] != (int) width ||
         y->type != HTP_TYPE_F16 || z->type != HTP_TYPE_F16 || y->data != z->data ||
         y->nb[0] != 2 || y->nb[1] != 2 * width || y->nb[2] != 2 * width * heads ||

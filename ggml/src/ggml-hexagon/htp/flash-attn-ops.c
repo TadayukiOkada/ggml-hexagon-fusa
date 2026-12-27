@@ -1398,6 +1398,73 @@ static __attribute__((noinline)) void fa_hvx_merge_and_store_row_f16(
     }
 }
 
+static __attribute__((noinline)) void fa_hvx_scores_sfm_f32(
+        HVX_Vector              scores_f16,
+        const __fp16 * restrict m_base,
+        uint32_t                block_size,
+        uint16_t                slope_bits,
+        float                   shift,
+        const bool              has_bias,
+        HVX_VectorPair          v_bias,
+        float * restrict        io_m,
+        float * restrict        io_s,
+        HVX_Vector * restrict   out_P,
+        float * restrict        out_ms) {
+    const HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(block_size * sizeof(__fp16));
+    const HVX_Vector     vinf        = Q6_Vh_vsplat_R(0xFC00);
+    const HVX_Vector     m_vals_f16  = *(const HVX_UVector *) m_base;
+    const HVX_VectorPred is_inf      = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
+    const HVX_VectorPred q_valid     = Q6_Q_and_QQn(q_tail_keep, is_inf);
+    const HVX_Vector     v_valid_f16 = Q6_V_vmux_QVV(q_valid, Q6_Vh_vsplat_R(1), Q6_V_vzero());
+    if (Q6_R_vextract_VR(hvx_vec_reduce_max_i32(v_valid_f16), 0) == 0) {
+        *out_P  = Q6_V_vzero();
+        *out_ms = 1.0f;
+        return;
+    }
+
+    const HVX_Vector     v_slope = Q6_Vh_vsplat_R(slope_bits);
+    const HVX_VectorPair m_f32   = htp_fa_mask_f32(m_vals_f16, shift, has_bias, v_bias, true, v_slope);
+    const HVX_VectorPair sc_f32  = htp_fa_add_score_f32_pair(scores_f16, m_f32, false);
+    HVX_VectorPred       q_lo, q_hi;
+    htp_fa_unpack_keep_pred(q_valid, &q_lo, &q_hi);
+
+    const HVX_Vector v_floor = hvx_vec_splat_f32(-3.0e38f);
+    const HVX_Vector max_lo  = Q6_V_vmux_QVV(q_lo, Q6_V_lo_W(sc_f32), v_floor);
+    const HVX_Vector max_hi  = Q6_V_vmux_QVV(q_hi, Q6_V_hi_W(sc_f32), v_floor);
+    const HVX_Vector v_max   = hvx_vec_reduce_max_f32(Q6_Vsf_vmax_VsfVsf(max_lo, max_hi));
+    const HVX_Vector v_log2e = hvx_vec_splat_f32(1.4426950408889634f);
+
+    HVX_Vector m_new;
+    float      ms;
+    if (*io_s == 0.0f) {
+        m_new = v_max;
+        ms    = 1.0f;
+    } else {
+        const HVX_Vector m_prev   = hvx_vec_splat_f32(*io_m);
+        m_new                     = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
+        const HVX_Vector diff_b2  = HVX_OP_MUL_F32(HVX_OP_SUB_F32(m_prev, m_new), v_log2e);
+        const HVX_Vector diff_f16 = htp_fa_rescale_diff(diff_b2, diff_b2);
+        const HVX_Vector ms_f16   = hvx_vec_exp2_neg_f16(diff_f16);
+        ms                        = hvx_vec_get_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16)));
+    }
+
+    const HVX_Vector lo      = Q6_V_vmux_QVV(q_lo, Q6_V_lo_W(sc_f32), m_new);
+    const HVX_Vector hi      = Q6_V_vmux_QVV(q_hi, Q6_V_hi_W(sc_f32), m_new);
+    const HVX_Vector d_lo    = HVX_OP_MUL_F32(HVX_OP_SUB_F32(lo, m_new), v_log2e);
+    const HVX_Vector d_hi    = HVX_OP_MUL_F32(HVX_OP_SUB_F32(hi, m_new), v_log2e);
+    const HVX_Vector v_sm_b2 = htp_fa_rescale_diff(d_lo, d_hi);
+    HVX_Vector       P       = Q6_V_vmux_QVV(q_valid, hvx_vec_exp2_neg_f16(v_sm_b2), Q6_V_vzero());
+
+    const HVX_VectorPair P_pair    = hvx_vec_f16_to_f32(P);
+    const HVX_Vector     p_sum_vec = hvx_vec_reduce_sum_f32(HVX_OP_ADD_F32(Q6_V_lo_W(P_pair), Q6_V_hi_W(P_pair)));
+    const float          p_sum     = hvx_vec_get_f32(p_sum_vec);
+
+    *io_m   = hvx_vec_get_f32(m_new);
+    *io_s   = (*io_s) * ms + p_sum;
+    *out_P  = P;
+    *out_ms = ms;
+}
+
 static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
         const struct htp_fa_context * factx,
         HVX_Vector                    scores_f16,
@@ -1406,7 +1473,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
         uint16_t                      slope_bits,
         float                         shift,
         const bool                    has_bias,
-        HVX_Vector                    v_bias,
+        HVX_VectorPair                v_bias,
         float * restrict              io_m,
         float * restrict              io_s,
         HVX_Vector * restrict         out_P,
@@ -1414,6 +1481,11 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
     if (factx->has_softcap) {
         scores_f16 = htp_v73_tanh_f16(scores_f16);
         scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
+    }
+
+    if (m_base && (shift || has_bias || factx->octx->fa_wide_mask || slope_bits != 0x3c00)) {
+        fa_hvx_scores_sfm_f32(scores_f16, m_base, block_size, slope_bits, shift, has_bias, v_bias, io_m, io_s, out_P, out_ms);
+        return;
     }
 
     const HVX_Vector     v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
@@ -1426,11 +1498,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
         const HVX_VectorPred is_inf     = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
         q_valid                         = Q6_Q_and_QQn(q_tail_keep, is_inf);
         const HVX_Vector v_slope        = Q6_Vh_vsplat_R(slope_bits);
-        if (shift || has_bias || factx->octx->fa_wide_mask) {
-            scores_f16 = htp_fa_add_score_f32(scores_f16, htp_fa_mask_f32(m_vals_f16, shift, has_bias, v_bias, true, v_slope), false);
-        } else {
-            scores_f16 = htp_fa_add_score(scores_f16, hvx_vec_mul_f16_f16(m_vals_f16, v_slope));
-        }
+        scores_f16 = htp_fa_add_score(scores_f16, hvx_vec_mul_f16_f16(m_vals_f16, v_slope));
         scores_f16 = Q6_V_vmux_QVV(q_valid, scores_f16, v_neg_inf);
     } else {
         scores_f16 = Q6_V_vmux_QVV(q_tail_keep, scores_f16, v_neg_inf);
@@ -1475,7 +1543,7 @@ static __attribute__((noinline)) void fa_hvx_scores_sfm(
         float * restrict              io_s,
         HVX_Vector * restrict         out_P,
         float * restrict              out_ms) {
-    fa_hvx_scores_sfm_impl(factx, scores_f16, m_base, block_size, slope_bits, shift, false, Q6_V_vzero(), io_m, io_s, out_P, out_ms);
+    fa_hvx_scores_sfm_impl(factx, scores_f16, m_base, block_size, slope_bits, shift, false, htp_fa_zero_pair(), io_m, io_s, out_P, out_ms);
 }
 
 static __attribute__((noinline)) void fa_hvx_scores_sfm_bias(
@@ -1485,7 +1553,7 @@ static __attribute__((noinline)) void fa_hvx_scores_sfm_bias(
         uint32_t                      block_size,
         uint16_t                      slope_bits,
         float                         shift,
-        HVX_Vector                    v_bias,
+        HVX_VectorPair                v_bias,
         float * restrict              io_m,
         float * restrict              io_s,
         HVX_Vector * restrict         out_P,
@@ -1520,7 +1588,7 @@ static inline void fa_hvx_scores_sfm_head(
         fa_bias_gather64_f16(scr, bias_row, mu, ix);
     }
     hvx_gather_sync(scr);
-    const HVX_Vector v_bias = fa_bias_load(scr, 0, bias_mode == HTP_FA_BIAS_F32);
+    const HVX_VectorPair v_bias = fa_bias_load_f32(scr, 0, bias_mode == HTP_FA_BIAS_F32);
     fa_hvx_scores_sfm_bias(factx, scores_f16, m_base, block_size, slope_bits, shift, v_bias, io_m, io_s, out_P, out_ms);
 }
 
@@ -1910,7 +1978,10 @@ static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl
                 const float s = factx->spad_sinks[h] - (octx->fa_shifts ?
                     htp_fa_shift(octx, iq1, h, iq3) * (float) factx->ddr->slopes[h] : 0.0f);
 
-                if (s > M) {
+                if (S == 0.0f) {
+                    S = 1.0f;
+                    scale_out = 0.0f;
+                } else if (s > M) {
                     const float ms = fa_hvx_exp_scalar(M - s);
                     S = S * ms + 1.0f;
                     scale_out = ms;
@@ -3153,6 +3224,14 @@ static inline float fa_row_shift(const fa_softmax_args_t * args, uint32_t r) {
                         args->kv_head * args->G + r % args->G, args->ib3);
 }
 
+static inline const __fp16 * fa_mask_row_ptr(
+        const struct hmx_fa_context * factx, const fa_softmax_args_t * args,
+        uint32_t r, bool mask_broadcast, bool is_g1) {
+    if (r >= args->n_rows_g) return NULL;
+    const size_t row = mask_broadcast ? (is_g1 ? r : fastdiv(r, &factx->div_G)) : r;
+    return args->mask_vtcm + row * args->mask_vtcm_row_stride;
+}
+
 // Indexed bias for a softmax row pair.
 // Each 64-wide kv chunk is gathered one active chunk ahead (<= 4 gathers per burst) to hide gather latency behind mask math.
 // Rows r and r + 1 share one tile cmask (~0u means every chunk is active).
@@ -3218,6 +3297,17 @@ static inline void fa_bias_pair_step(const fa_bias_pair_t * bp, const fa_bias_pa
         fa_bias_pair_issue(bp, cn, bias_f32);
     } else if (next) {
         fa_bias_pair_issue(next, 0, bias_f32);
+    }
+}
+
+// F32 bias always uses the centered scores. Complete the gathers without
+// decoding S or reducing a provisional F16 maximum that would be discarded.
+// The first active chunk has already been issued by the caller.
+static inline void fa_bias_pair_finish_f32(const fa_bias_pair_t * bp, const fa_bias_pair_t * next,
+                                            size_t n_chunks, uint32_t cmask) {
+    for (size_t ci = fa_bias_next_chunk(cmask, 0, n_chunks); ci < n_chunks;
+         ci = fa_bias_next_chunk(cmask, ci + 1, n_chunks)) {
+        fa_bias_pair_step(bp, next, ci, n_chunks, cmask, true);
     }
 }
 
@@ -3316,14 +3406,14 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
         HVX_Vector     v_mask0     = *(const HVX_Vector *) (mask_row0 + c);
         HVX_VectorPred q_keep0     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
         if (wide) {
-            const HVX_VectorPair m0 = htp_fa_mask_f32(v_mask0, shift0, false, Q6_V_vzero(), false, Q6_V_vzero());
+            const HVX_VectorPair m0 = htp_fa_mask_f32(v_mask0, shift0, false, htp_fa_zero_pair(), false, Q6_V_vzero());
             s0 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s0, m0, true), v_neg_inf);
             if (same_mask) {
                 s1 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s1, m0, true), v_neg_inf);
             } else if (mask_row1) {
                 HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
                 HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-                const HVX_VectorPair m1 = htp_fa_mask_f32(v_mask1, shift1, false, Q6_V_vzero(), false, Q6_V_vzero());
+                const HVX_VectorPair m1 = htp_fa_mask_f32(v_mask1, shift1, false, htp_fa_zero_pair(), false, Q6_V_vzero());
                 s1 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(s1, m1, true), v_neg_inf);
             } else {
                 s1 = v_neg_inf;
@@ -3386,7 +3476,7 @@ static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask_s
 
 // Add indexed bias after the mask keep predicate so a negative bias never masks a valid lane.
 // Rows r and r + 1 have distinct bias rows even when sharing a mask row; first active chunk is already issued.
-static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask_bias_impl(
+static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask_bias_f16(
         const __fp16 * restrict s_ld_base,
         const __fp16 * restrict mask_row0,
         const __fp16 * restrict mask_row1,
@@ -3396,7 +3486,6 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
         size_t                  kv_rows,
         uint32_t                cmask,
         const fa_bias_pair_t *  bp,
-        const bool              bias_f32,
         int                     s_deal) {
     const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
     const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xfc00);
@@ -3423,18 +3512,18 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
         HVX_Vector     v_mask0     = *(const HVX_Vector *) (mask_row0 + c);
         HVX_VectorPred q_keep0     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
 
-        fa_bias_pair_step(bp, NULL, ci, n_chunks, cmask, bias_f32);
+        fa_bias_pair_step(bp, NULL, ci, n_chunks, cmask, false);
 
-        const HVX_VectorPair v_mb0 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load(bp->dst[0], ci, bias_f32), false, Q6_V_vzero());
+        const HVX_VectorPair v_mb0 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load_f32(bp->dst[0], ci, false), false, Q6_V_vzero());
         s0 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s0, v_mb0, true), v_neg_inf);
 
         if (same_mask) {
-            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
+            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load_f32(bp->dst[1], ci, false), false, Q6_V_vzero());
             s1 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s1, v_mb1, true), v_neg_inf);
         } else if (mask_row1) {
             HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
             HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask1, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
+            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask1, 0.0f, true, fa_bias_load_f32(bp->dst[1], ci, false), false, Q6_V_vzero());
             s1 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(s1, v_mb1, true), v_neg_inf);
         } else {
             s1 = v_neg_inf;
@@ -3448,22 +3537,6 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
     }
 
     return Q6_W_vcombine_VV(hvx_vec_reduce_max_f16(v_s_rowmax1), hvx_vec_reduce_max_f16(v_s_rowmax0));
-}
-
-static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask_bias_f16(
-        const __fp16 * restrict s_ld_base, const __fp16 * restrict mask_row0, const __fp16 * restrict mask_row1,
-        HVX_Vector * restrict my_row_buf0, HVX_Vector * restrict my_row_buf1, uint32_t r1, size_t kv_rows, uint32_t cmask,
-        const fa_bias_pair_t * bp, int s_deal) {
-    return fa_softmax_row_pair_s_max_mask_bias_impl(s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows,
-                                                    cmask, bp, false, s_deal);
-}
-
-static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_s_max_mask_bias_f32(
-        const __fp16 * restrict s_ld_base, const __fp16 * restrict mask_row0, const __fp16 * restrict mask_row1,
-        HVX_Vector * restrict my_row_buf0, HVX_Vector * restrict my_row_buf1, uint32_t r1, size_t kv_rows, uint32_t cmask,
-        const fa_bias_pair_t * bp, int s_deal) {
-    return fa_softmax_row_pair_s_max_mask_bias_impl(s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows,
-                                                    cmask, bp, true, s_deal);
 }
 
 static __attribute__((noinline)) HVX_VectorPair fa_softmax_row_pair_exp_sum(
@@ -3646,7 +3719,7 @@ static inline __attribute__((always_inline)) HVX_Vector fa_softmax_quad_s_max_ad
 
         HVX_Vector s0, s1, s2, s3;
         if (wide) {
-            const HVX_VectorPair centered = htp_fa_mask_f32(v_mask, shift, false, Q6_V_vzero(), false, Q6_V_vzero());
+            const HVX_VectorPair centered = htp_fa_mask_f32(v_mask, shift, false, htp_fa_zero_pair(), false, Q6_V_vzero());
             s0 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_lo_W(vp01), centered, true), v_neg_inf);
             s1 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_hi_W(vp01), centered, true), v_neg_inf);
             s2 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_lo_W(vp23), centered, true), v_neg_inf);
@@ -3810,15 +3883,24 @@ static __attribute__((noinline)) void fa_softmax_update_mld(
         const uint16_t * restrict m_new_l1,
         const float * restrict    rsum_l1,
         size_t                    r_vec_idx,
-        size_t                    n_row_tiles) {
+        size_t                    n_row_tiles,
+        uint32_t                  cmask0,
+        uint32_t                  cmask1,
+        const float * restrict    m_f32_ov,
+        uint64_t                  f32_ov_mask) {
     const size_t         t0              = r_vec_idx * 2u;
     const size_t         t1              = t0 + 1u;
-    const HVX_Vector     m_prev_v0       = vtcm_m_vec[t0];
-    const HVX_Vector     m_prev_v1       = vtcm_m_vec[t1];
+    HVX_Vector           m_prev_v0       = vtcm_m_vec[t0];
+    HVX_Vector           m_prev_v1       = vtcm_m_vec[t1];
+    const HVX_Vector     l_prev_v0       = vtcm_l_vec[t0];
+    const HVX_Vector     l_prev_v1       = vtcm_l_vec[t1];
     const HVX_Vector     rowmax_acc_v    = *(const HVX_Vector *) m_new_l1;
     const HVX_VectorPair rowmax_acc_pair = hvx_vec_f16_to_f32(rowmax_acc_v);
-    const HVX_Vector     v_m_curr0       = Q6_Vsf_vmax_VsfVsf(m_prev_v0, Q6_V_lo_W(rowmax_acc_pair));
-    const HVX_Vector     v_m_curr1       = Q6_Vsf_vmax_VsfVsf(m_prev_v1, Q6_V_hi_W(rowmax_acc_pair));
+    HVX_Vector           v_m_curr0       = cmask0 ? Q6_Vsf_vmax_VsfVsf(m_prev_v0, Q6_V_lo_W(rowmax_acc_pair)) : m_prev_v0;
+    HVX_Vector           v_m_curr1       = cmask1 ? Q6_Vsf_vmax_VsfVsf(m_prev_v1, Q6_V_hi_W(rowmax_acc_pair)) : m_prev_v1;
+    if (__builtin_expect(f32_ov_mask != 0, 0)) {
+        htp_fa_apply_m_override(&m_prev_v0, &m_prev_v1, &v_m_curr0, &v_m_curr1, l_prev_v0, l_prev_v1, m_f32_ov, f32_ov_mask);
+    }
     const HVX_Vector     v_m_diff0       = HVX_OP_SUB_F32(m_prev_v0, v_m_curr0);
     const HVX_Vector     v_m_diff1       = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
     const HVX_Vector     v_m_diff_f16    = htp_fa_rescale_diff(v_m_diff0, v_m_diff1);
@@ -3828,8 +3910,6 @@ static __attribute__((noinline)) void fa_softmax_update_mld(
         exp_m_diff_f16 = Q6_V_vmux_QVV(q_same, Q6_Vh_vsplat_R(0x3c00), exp_m_diff_f16);
     }
     const HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
-    const HVX_Vector     l_prev_v0       = vtcm_l_vec[t0];
-    const HVX_Vector     l_prev_v1       = vtcm_l_vec[t1];
     const HVX_Vector     v_l_curr0       = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v0, Q6_V_lo_W(exp_m_diff_pair)), *(const HVX_Vector *) &rsum_l1[0]);
     const HVX_Vector     v_l_curr1       = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, Q6_V_hi_W(exp_m_diff_pair)), *(const HVX_Vector *) &rsum_l1[32]);
 
@@ -3904,6 +3984,8 @@ static inline __attribute__((always_inline)) void fa_softmax_g4_impl(const htp_t
         }
 
         const HVX_Vector v_m_prev    = hvx_vec_f32_to_f16(factx->vtcm_m_vec[t0], factx->vtcm_m_vec[t1]);
+        float            m_f32_ov[64] __attribute__((aligned(128)));
+        uint64_t         f32_ov_mask = 0;
         *(HVX_Vector *) m_new_l1     = Q6_Vh_vsplat_R(0xfbff);
         *(HVX_Vector *) &rsum_l1[0]  = Q6_V_vzero();
         *(HVX_Vector *) &rsum_l1[32] = Q6_V_vzero();
@@ -3935,7 +4017,39 @@ static inline __attribute__((always_inline)) void fa_softmax_g4_impl(const htp_t
                 ? fa_softmax_quad_s_max_bin(s_ld_base, mask_row, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask)
                 : fa_softmax_quad_s_max_add(s_ld_base, mask_row, rb0, rb1, rb2, rb3, r1_half, kv_rows, cmask);
             const HVX_Vector m4_prev   = Q6_V_vror_VR(v_m_prev, r_vec_off * 2u);
-            const HVX_Vector m4_new_hf = Q6_Vhf_vmax_VhfVhf(m4_prev, m4_s_hf);
+            HVX_Vector       m4_new_hf = Q6_Vhf_vmax_VhfVhf(m4_prev, m4_s_hf);
+
+            if (shifted) {
+                const float *  m_prev_f = (const float *) &factx->vtcm_m_vec[t0];
+                const float *  l_prev_f = (const float *) &factx->vtcm_l_vec[t0];
+                const uint32_t rm01     = (uint32_t) Q6_R_vextract_VR(m4_s_hf, 0);
+                const uint32_t rm23     = (uint32_t) Q6_R_vextract_VR(m4_s_hf, 4);
+                const uint16_t rm[4]    = { (uint16_t) rm01, (uint16_t) (rm01 >> 16), (uint16_t) rm23, (uint16_t) (rm23 >> 16) };
+                unsigned need = 0;
+                for (uint32_t k = 0; k < 4u && r + k < n_rows_g; ++k) {
+                    if (htp_fa_f16_sat(rm[k]) || htp_fa_f32_oob(m_prev_f[r_vec_off + k], l_prev_f[r_vec_off + k])) {
+                        need |= 1u << k;
+                    }
+                }
+                if (__builtin_expect(need != 0, 0)) {
+                    HVX_Vector * rbs[4] = { rb0, rb1, rb2, rb3 };
+                    uint16_t m4_arr[64] __attribute__((aligned(128)));
+                    hvx_vmem(m4_arr) = m4_new_hf;
+                    const float sh = fa_row_shift(args, r);
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        if (need & (1u << k)) {
+                            const uint32_t lane = r_vec_off + k;
+                            m_f32_ov[lane] = htp_fa_hmx_f16_recenter_row(
+                                s_ld_base, mask_row, NULL, false, false, Q6_V_vzero(), false, 0,
+                                sh, (r & 31u) + k, -2, kv_rows, cmask,
+                                m_prev_f[lane], l_prev_f[lane], rbs[k]);
+                            f32_ov_mask |= 1ull << lane;
+                            m4_arr[k] = 0;
+                        }
+                    }
+                    m4_new_hf = hvx_vmem(m4_arr);
+                }
+            }
 
             const uint32_t       m_off = r_vec_off * (uint32_t) sizeof(uint16_t);
             const HVX_VectorPred q_m   = Q6_Q_and_QQ(Q6_Q_not_Q(Q6_Q_vsetq_R(m_off)), Q6_Q_vsetq2_R(m_off + 8u));
@@ -3950,7 +4064,8 @@ static inline __attribute__((always_inline)) void fa_softmax_g4_impl(const htp_t
             Q6_vmem_QRIV(q_rsum, &rsum_l1[r_vec_off & ~31u], Q6_V_vlalign_VVR(rsum4_sf, rsum4_sf, rsum_off));
         }
 
-        fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1, r_vec_idx, args->n_row_tiles);
+        fa_softmax_update_mld(factx->vtcm_m_vec, factx->vtcm_l_vec, d_tiles_out, m_new_l1, rsum_l1,
+                              r_vec_idx, args->n_row_tiles, cmask0, cmask1, m_f32_ov, f32_ov_mask);
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 }
@@ -3969,14 +4084,15 @@ static void fa_softmax_thread_zero_g4(const htp_thread_t * th, unsigned int n, u
     fa_softmax_g4_impl(th, n, i, data, true, false);
 }
 
-static inline void fa_softmax_impl(
+static inline __attribute__((always_inline)) void fa_softmax_pair_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
     const bool has_mask,
     const bool mask_broadcast,
     const bool is_g1,
     const bool has_alibi,
     const bool has_softcap,
-    const enum htp_fa_bias_mode bias_mode
+    const enum htp_fa_bias_mode bias_mode,
+    const bool plain
 ) {
     fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
     struct hmx_fa_context * factx = args->factx;
@@ -4021,6 +4137,9 @@ static inline void fa_softmax_impl(
     }
     const bool   bias_f32      = (bias_mode == HTP_FA_BIAS_F32);
     const size_t bias_n_chunks = hmx_ceil_div(kv_rows, 64);
+    const bool   wide_mask     = !plain && factx->octx->fa_wide_mask;
+    const bool   has_shifts    = !plain && factx->octx->fa_shifts != NULL;
+    const bool   check_sat     = has_mask && (wide_mask || has_shifts || bias_mode != HTP_FA_BIAS_NONE || has_alibi);
 
     const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
 
@@ -4037,6 +4156,8 @@ static inline void fa_softmax_impl(
 
         HVX_Vector rowmax_acc_v = v_neg_inf;
         HVX_Vector rowsum_acc_v = Q6_V_vzero();
+        float      m_f32_ov[64] __attribute__((aligned(128)));
+        uint64_t   f32_ov_mask  = 0;
 
         for (uint32_t r_vec_off = 0; r_vec_off < 64; r_vec_off += 2) {
             uint32_t r = r_vec_idx * 64 + r_vec_off;
@@ -4068,13 +4189,21 @@ static inline void fa_softmax_impl(
 
             // Pairs sharing a mask row also share its shift. The pair helper
             // applies it once and handles distinct rows or a missing tail.
-            const bool wide_mask = factx->octx->fa_wide_mask;
 #if __HVX_ARCH__ == 73
-            const bool shifted_pair = !bias_mode && (factx->octx->fa_shifts != NULL || wide_mask);
+            const bool shifted_pair = !bias_mode && (has_shifts || wide_mask);
 #else
-            const bool shifted_pair = !bias_mode && wide_mask && !factx->octx->fa_shifts;
+            const bool shifted_pair = !bias_mode && wide_mask && !has_shifts;
 #endif
-            if (has_mask && !has_alibi && !has_softcap && (!factx->octx->fa_shifts || shifted_pair)) {
+            if (bias_f32) {
+                fa_bias_pair_finish_f32(&bp, NULL, bias_n_chunks, cmask);
+                v_s_rowmax0 = v_s_rowmax1 = v_neg_inf;
+                if (r + 1 >= n_rows_g) {
+                    // The exp/sum kernel still reads the missing row of an odd pair.
+                    for (size_t ci = 0; ci < bias_n_chunks; ++ci) {
+                        my_row_buf1[ci] = v_neg_inf;
+                    }
+                }
+            } else if (has_mask && !has_alibi && !has_softcap && (!has_shifts || shifted_pair)) {
                 const __fp16 * mask_row0;
                 const __fp16 * mask_row1 = NULL;
                 if (mask_broadcast) {
@@ -4098,9 +4227,8 @@ static inline void fa_softmax_impl(
                             s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1,
                             r1, kv_rows, cmask, s_deal, shift0, shift1);
                 } else if (bias_mode) {
-                    vp_smax = bias_f32
-                        ? fa_softmax_row_pair_s_max_mask_bias_f32(s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows, cmask, &bp, s_deal)
-                        : fa_softmax_row_pair_s_max_mask_bias_f16(s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows, cmask, &bp, s_deal);
+                    vp_smax = fa_softmax_row_pair_s_max_mask_bias_f16(
+                            s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows, cmask, &bp, s_deal);
                 } else {
                     vp_smax = args->mask_is_binary
                         ? fa_softmax_row_pair_s_max_mask_bin(s_ld_base, mask_row0, mask_row1, my_row_buf0, my_row_buf1, r1, kv_rows, cmask, s_deal)
@@ -4162,7 +4290,7 @@ static inline void fa_softmax_impl(
                 v_s_rowmax1 = v_neg_inf;
                 if (has_mask) {
                     const float shift0 = fa_row_shift(args, r), shift1 = fa_row_shift(args, r + 1);
-                    const bool use_f32_mask = factx->octx->fa_wide_mask || factx->octx->fa_shifts != NULL ||
+                    const bool use_f32_mask = wide_mask || has_shifts ||
                                               bias_mode != HTP_FA_BIAS_NONE || has_alibi;
                     for (size_t c = 0; c < kv_rows; c += 64) {
                         size_t ci = c / 64;
@@ -4219,10 +4347,10 @@ static inline void fa_softmax_impl(
                         const HVX_Vector v_log2e = hvx_vec_splat_f16(EXP_LOG2E_F);
                         if (use_f32_mask) {
                             const HVX_VectorPair v_mb0 = htp_fa_mask_f32(v_mask0, shift0, bias_mode,
-                                bias_mode ? fa_bias_load(bp.dst[0], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope0);
+                                bias_mode ? fa_bias_load_f32(bp.dst[0], ci, bias_f32) : htp_fa_zero_pair(), has_alibi, v_slope0);
                             my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(my_row_buf0[ci], v_mb0, true), v_neg_inf);
                             const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask1, shift1, bias_mode,
-                                bias_mode ? fa_bias_load(bp.dst[1], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope1);
+                                bias_mode ? fa_bias_load_f32(bp.dst[1], ci, bias_f32) : htp_fa_zero_pair(), has_alibi, v_slope1);
                             my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(my_row_buf1[ci], v_mb1, true), v_neg_inf);
                         } else {
                             HVX_Vector v_mask0_scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask0), v_log2e);
@@ -4259,6 +4387,43 @@ static inline void fa_softmax_impl(
             HVX_Vector v_dup_m0   = Q6_Vhf_vmax_VhfVhf(hvx_vec_f32_to_f16(v0, v0), v_s_rowmax0);
             HVX_Vector v_dup_m1   = (r + 1 < n_rows_g) ? Q6_Vhf_vmax_VhfVhf(hvx_vec_f32_to_f16(v1, v1), v_s_rowmax1) : Q6_V_vzero();
 
+            if (__builtin_expect(check_sat, 0)) {
+                const float * m_prev_f = (const float *) &factx->vtcm_m_vec[t0];
+                const float * l_prev_f = (const float *) &factx->vtcm_l_vec[t0];
+                const bool ov0 = htp_fa_needs_recenter(bias_f32, (uint16_t) Q6_R_vextract_VR(v_s_rowmax0, 0),
+                                                       m_prev_f[r_vec_off], l_prev_f[r_vec_off]);
+                const bool ov1 = (r + 1 < n_rows_g) &&
+                                 htp_fa_needs_recenter(bias_f32, (uint16_t) Q6_R_vextract_VR(v_s_rowmax1, 0),
+                                                       m_prev_f[r_vec_off + 1], l_prev_f[r_vec_off + 1]);
+                if (__builtin_expect(ov0 || ov1, 0)) {
+                    HVX_Vector v_sl0 = Q6_V_vzero();
+                    HVX_Vector v_sl1 = Q6_V_vzero();
+                    if (has_alibi) {
+                        const HVX_Vector v_slopes = hvx_vmem(args->slopes + r_vec_idx * 64);
+                        v_sl0 = hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, r_vec_off * 2));
+                        v_sl1 = (r + 1 < n_rows_g) ? hvx_vec_repl_f16(Q6_V_vror_VR(v_slopes, (r_vec_off + 1) * 2)) : Q6_V_vzero();
+                    }
+                    if (ov0) {
+                        m_f32_ov[r_vec_off] = htp_fa_hmx_f16_recenter_row(
+                            s_ld_base, fa_mask_row_ptr(factx, args, r, mask_broadcast, is_g1),
+                            bias_mode ? bp.dst[0] : NULL, bias_f32, has_alibi, v_sl0,
+                            has_softcap, (float) factx->logit_softcap, fa_row_shift(args, r),
+                            r1, s_deal, kv_rows, cmask, m_prev_f[r_vec_off], l_prev_f[r_vec_off], my_row_buf0);
+                        f32_ov_mask |= 1ull << r_vec_off;
+                        v_dup_m0     = Q6_V_vzero();
+                    }
+                    if (ov1) {
+                        m_f32_ov[r_vec_off + 1] = htp_fa_hmx_f16_recenter_row(
+                            s_ld_base, fa_mask_row_ptr(factx, args, r + 1, mask_broadcast, is_g1),
+                            bias_mode ? bp.dst[1] : NULL, bias_f32, has_alibi, v_sl1,
+                            has_softcap, (float) factx->logit_softcap, fa_row_shift(args, r + 1),
+                            r1 + 1, s_deal, kv_rows, cmask, m_prev_f[r_vec_off + 1], l_prev_f[r_vec_off + 1], my_row_buf1);
+                        f32_ov_mask |= 1ull << (r_vec_off + 1);
+                        v_dup_m1     = Q6_V_vzero();
+                    }
+                }
+            }
+
             // Insert row r, r+1 rowmax into rowmax_acc_v
             {
                 HVX_VectorPred p_start = Q6_Q_vsetq_R(r_vec_off * 2);
@@ -4285,14 +4450,19 @@ static inline void fa_softmax_impl(
 
         HVX_Vector m_prev_v0 = factx->vtcm_m_vec[t0];
         HVX_Vector m_prev_v1 = factx->vtcm_m_vec[t1];
+        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[t0];
+        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[t1];
 
         // Inline fa_ml_update_and_build_d for this vector (lock-free and in parallel)
         HVX_VectorPair rowmax_acc_pair    = hvx_vec_f16_to_f32(rowmax_acc_v);
         HVX_Vector     v_rowmax_acc_f32_0 = Q6_V_lo_W(rowmax_acc_pair);
         HVX_Vector     v_rowmax_acc_f32_1 = Q6_V_hi_W(rowmax_acc_pair);
 
-        HVX_Vector v_m_curr0 = Q6_Vsf_vmax_VsfVsf(m_prev_v0, v_rowmax_acc_f32_0);
-        HVX_Vector v_m_curr1 = Q6_Vsf_vmax_VsfVsf(m_prev_v1, v_rowmax_acc_f32_1);
+        HVX_Vector v_m_curr0 = cmask0 ? Q6_Vsf_vmax_VsfVsf(m_prev_v0, v_rowmax_acc_f32_0) : m_prev_v0;
+        HVX_Vector v_m_curr1 = cmask1 ? Q6_Vsf_vmax_VsfVsf(m_prev_v1, v_rowmax_acc_f32_1) : m_prev_v1;
+        if (__builtin_expect(f32_ov_mask != 0, 0)) {
+            htp_fa_apply_m_override(&m_prev_v0, &m_prev_v1, &v_m_curr0, &v_m_curr1, l_prev_v0, l_prev_v1, m_f32_ov, f32_ov_mask);
+        }
 
         HVX_Vector v_m_diff0 = HVX_OP_SUB_F32(m_prev_v0, v_m_curr0);
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
@@ -4314,8 +4484,6 @@ static inline void fa_softmax_impl(
         HVX_Vector     v_rowsum_acc_f32_0 = Q6_V_lo_W(rowsum_acc_pair);
         HVX_Vector     v_rowsum_acc_f32_1 = Q6_V_hi_W(rowsum_acc_pair);
 
-        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[t0];
-        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[t1];
         HVX_Vector v_l_curr0 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v0, exp_m_diff0), v_rowsum_acc_f32_0);
         HVX_Vector v_l_curr1 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, exp_m_diff1), v_rowsum_acc_f32_1);
 
@@ -4345,14 +4513,26 @@ static inline void fa_softmax_impl(
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
 }
 
+static __attribute__((noinline)) void fa_softmax_impl(
+    const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
+    const bool has_mask,
+    const bool mask_broadcast,
+    const bool is_g1,
+    const bool has_alibi,
+    const bool has_softcap,
+    const enum htp_fa_bias_mode bias_mode
+) {
+    fa_softmax_pair_impl(th, n, i, data, has_mask, mask_broadcast, is_g1, has_alibi, has_softcap, bias_mode, false);
+}
+
+// Keep the no-mask and ordinary broadcast paths free of the F32 override buffer.
+static __attribute__((noinline)) void fa_softmax_plain(
+        const htp_thread_t * th, unsigned int n, unsigned int i, void * data, bool has_mask) {
+    fa_softmax_pair_impl(th, n, i, data, has_mask, true, false, false, false, HTP_FA_BIAS_NONE, true);
+}
+
 static void fa_softmax_thread_nomask(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
-    fa_softmax_impl(th, n, i, data,
-                    /*has_mask=*/false,
-                    /*mask_broadcast=*/false,
-                    /*is_g1=*/false,
-                    /*has_alibi=*/false,
-                    /*has_softcap=*/false,
-                    HTP_FA_BIAS_NONE);
+    fa_softmax_plain(th, n, i, data, false);
 }
 
 static void fa_softmax_thread_mask_broadcast_g1(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
@@ -4366,13 +4546,13 @@ static void fa_softmax_thread_mask_broadcast_g1(const htp_thread_t * th, unsigne
 }
 
 static void fa_softmax_thread_mask_broadcast_gn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
-    fa_softmax_impl(th, n, i, data,
-                    /*has_mask=*/true,
-                    /*mask_broadcast=*/true,
-                    /*is_g1=*/false,
-                    /*has_alibi=*/false,
-                    /*has_softcap=*/false,
-                    HTP_FA_BIAS_NONE);
+    const fa_softmax_args_t * args = (const fa_softmax_args_t *) data;
+    const struct htp_ops_context * o = args->factx->octx;
+    if (o->fa_shifts || o->fa_wide_mask) {
+        fa_softmax_impl(th, n, i, data, true, true, false, false, false, HTP_FA_BIAS_NONE);
+    } else {
+        fa_softmax_plain(th, n, i, data, true);
+    }
 }
 
 static void fa_softmax_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
@@ -4560,7 +4740,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_mask_and_rowmax_pair(
                 HVX_VectorPred q_keep0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
                 HVX_Vector v_r0 = use_f32_mask
                     ? htp_fa_add_score_f32(row_buf0[ci], htp_fa_mask_f32(v_mask0, shift0, bias_mode,
-                          bias_mode ? fa_bias_load(bp->dst[0], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
+                          bias_mode ? fa_bias_load_f32(bp->dst[0], ci, bias_mode == HTP_FA_BIAS_F32) : htp_fa_zero_pair(),
                           has_alibi, v_slope0), true)
                     : htp_fa_add_score(row_buf0[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask0), v_log2e));
                 v_r0 = Q6_V_vmux_QVV(q_keep0, v_r0, v_neg_inf);
@@ -4571,7 +4751,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_mask_and_rowmax_pair(
                 HVX_VectorPred q_keep1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
                 HVX_Vector v_r1 = use_f32_mask
                     ? htp_fa_add_score_f32(row_buf1[ci], htp_fa_mask_f32(v_mask1, shift1, bias_mode,
-                          bias_mode ? fa_bias_load(bp->dst[1], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
+                          bias_mode ? fa_bias_load_f32(bp->dst[1], ci, bias_mode == HTP_FA_BIAS_F32) : htp_fa_zero_pair(),
                           has_alibi, v_slope1), true)
                     : htp_fa_add_score(row_buf1[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask1), v_log2e));
                 v_r1 = Q6_V_vmux_QVV(q_keep1, v_r1, v_neg_inf);
@@ -4738,6 +4918,137 @@ static __attribute__((noinline)) void fa_w8a8_decode_s_quad_rows_cap(
     }
 }
 
+static __attribute__((noinline)) void fa_w8a8_recenter_row(
+    const uint8_t * restrict tile_base,
+    const float * restrict   dw_base,
+    HVX_Vector               v_da4,
+    uint32_t                 lane_k,
+    bool                     has_softcap,
+    float                    logit_softcap,
+    const __fp16 * restrict  mask_row,
+    HVX_Vector *             bias_rows,
+    bool                     bias_f32,
+    bool                     has_alibi,
+    HVX_Vector               v_slope,
+    float                    shift,
+    size_t                   kv_rows,
+    float                    m_prev,
+    float                    l_prev,
+    HVX_Vector * restrict    row_buf,
+    float * restrict         m_new_out,
+    float * restrict         rmp_out,
+    bool * restrict          has_valid_out
+) {
+    const HVX_Vector sign_80     = Q6_Vb_vsplat_R(0x80);
+    const HVX_Vector v_da0       = hvx_vec_repl_f32(v_da4);
+    const HVX_Vector v_da1       = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 4));
+    const HVX_Vector v_da2       = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 8));
+    const HVX_Vector v_da3       = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 12));
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xfc00);
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_floor     = hvx_vec_splat_f32(-3.0e38f);
+    const HVX_Vector v_one_h     = Q6_Vh_vsplat_R(1);
+    const HVX_Vector v_log2e     = hvx_vec_splat_f32(1.4426950408889634f);
+    const HVX_Vector v_cap       = has_softcap ? hvx_vec_splat_f16((__fp16) logit_softcap) : Q6_V_vzero();
+    HVX_Vector       v_max_lo    = v_floor;
+    HVX_Vector       v_max_hi    = v_floor;
+    HVX_Vector       v_any       = Q6_V_vzero();
+
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (size_t c = 0; c < kv_rows; c += 64) {
+        const size_t ci = c / 64;
+        HVX_Vector s_lo[4], s_hi[4] = { Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero() };
+        hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                     &s_lo[0], &s_lo[1], &s_lo[2], &s_lo[3]);
+        if (c + 32 < kv_rows) {
+            hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c + 32, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                         &s_hi[0], &s_hi[1], &s_hi[2], &s_hi[3]);
+        }
+        HVX_Vector cur_lo = s_lo[lane_k], cur_hi = s_hi[lane_k];
+        if (has_softcap) {
+            const HVX_Vector     sc = hvx_vec_mul_f16_f16(htp_v73_tanh_f16(hvx_vec_f32_to_f16(cur_lo, cur_hi)), v_cap);
+            const HVX_VectorPair sp = hvx_vec_f16_to_f32(sc);
+            cur_lo = Q6_V_lo_W(sp);
+            cur_hi = Q6_V_hi_W(sp);
+        }
+        const size_t         ne     = hex_smin(kv_rows - c, 64);
+        const HVX_Vector     v_mask = *(const HVX_Vector *) (mask_row + c);
+        const HVX_VectorPred q_keep = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold),
+                                                  Q6_Q_vsetq2_R(ne * sizeof(__fp16)));
+        v_any = Q6_V_vor_VV(v_any, Q6_V_vmux_QVV(q_keep, v_one_h, Q6_V_vzero()));
+        const HVX_VectorPair b_f32  = bias_rows ? fa_bias_load_f32(bias_rows, ci, bias_f32) : htp_fa_zero_pair();
+        const HVX_VectorPair m_f32  = htp_fa_mask_f32(v_mask, shift, bias_rows != NULL, b_f32, has_alibi, v_slope);
+        const HVX_Vector     sc_lo  = HVX_OP_ADD_F32(cur_lo, HVX_OP_MUL_F32(Q6_V_lo_W(m_f32), v_log2e));
+        const HVX_Vector     sc_hi  = HVX_OP_ADD_F32(cur_hi, HVX_OP_MUL_F32(Q6_V_hi_W(m_f32), v_log2e));
+        if (bias_f32) {
+            bias_rows[2 * ci]     = sc_lo;
+            bias_rows[2 * ci + 1] = sc_hi;
+        }
+        HVX_VectorPred       q_lo, q_hi;
+        htp_fa_unpack_keep_pred(q_keep, &q_lo, &q_hi);
+        v_max_lo = Q6_Vsf_vmax_VsfVsf(v_max_lo, Q6_V_vmux_QVV(q_lo, sc_lo, v_floor));
+        v_max_hi = Q6_Vsf_vmax_VsfVsf(v_max_hi, Q6_V_vmux_QVV(q_hi, sc_hi, v_floor));
+    }
+
+    if (Q6_R_vextract_VR(hvx_vec_reduce_max_i32(v_any), 0) == 0) {
+        for (size_t c = 0; c < kv_rows; c += 64) {
+            row_buf[c / 64] = v_neg_inf;
+        }
+        *m_new_out     = m_prev;
+        *rmp_out       = 0.0f;
+        *has_valid_out = false;
+        return;
+    }
+
+    const HVX_Vector v_blk_max = hvx_vec_reduce_max_f32(Q6_Vsf_vmax_VsfVsf(v_max_lo, v_max_hi));
+    const float      blk_max   = hvx_vec_get_f32(v_blk_max);
+    const float      m_new     = (l_prev == 0.0f) ? blk_max : (blk_max > m_prev ? blk_max : m_prev);
+
+    #pragma clang loop pipeline(disable) unroll(disable)
+    for (size_t c = 0; c < kv_rows; c += 64) {
+        const size_t ci = c / 64;
+        const size_t         ne     = hex_smin(kv_rows - c, 64);
+        const HVX_Vector     v_mask = *(const HVX_Vector *) (mask_row + c);
+        const HVX_VectorPred q_keep = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold),
+                                                  Q6_Q_vsetq2_R(ne * sizeof(__fp16)));
+        if (bias_f32) {
+            row_buf[ci] = htp_fa_center_cached_scores(bias_rows + 2 * ci, q_keep, v_blk_max);
+            continue;
+        }
+        HVX_Vector s_lo[4], s_hi[4] = { Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero() };
+        hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                     &s_lo[0], &s_lo[1], &s_lo[2], &s_lo[3]);
+        if (c + 32 < kv_rows) {
+            hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c + 32, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                         &s_hi[0], &s_hi[1], &s_hi[2], &s_hi[3]);
+        }
+        HVX_Vector cur_lo = s_lo[lane_k], cur_hi = s_hi[lane_k];
+        if (has_softcap) {
+            const HVX_Vector     sc = hvx_vec_mul_f16_f16(htp_v73_tanh_f16(hvx_vec_f32_to_f16(cur_lo, cur_hi)), v_cap);
+            const HVX_VectorPair sp = hvx_vec_f16_to_f32(sc);
+            cur_lo = Q6_V_lo_W(sp);
+            cur_hi = Q6_V_hi_W(sp);
+        }
+        const HVX_VectorPair b_f32  = bias_rows ? fa_bias_load_f32(bias_rows, ci, bias_f32) : htp_fa_zero_pair();
+        const HVX_VectorPair m_f32  = htp_fa_mask_f32(v_mask, shift, bias_rows != NULL, b_f32, has_alibi, v_slope);
+        const HVX_Vector     sc_lo  = HVX_OP_ADD_F32(cur_lo, HVX_OP_MUL_F32(Q6_V_lo_W(m_f32), v_log2e));
+        const HVX_Vector     sc_hi  = HVX_OP_ADD_F32(cur_hi, HVX_OP_MUL_F32(Q6_V_hi_W(m_f32), v_log2e));
+        HVX_VectorPred       q_lo, q_hi;
+        htp_fa_unpack_keep_pred(q_keep, &q_lo, &q_hi);
+        const HVX_Vector lo = Q6_V_vmux_QVV(q_lo, sc_lo, v_blk_max);
+        const HVX_Vector hi = Q6_V_vmux_QVV(q_hi, sc_hi, v_blk_max);
+        const HVX_Vector d  = htp_fa_rescale_diff(HVX_OP_SUB_F32(lo, v_blk_max), HVX_OP_SUB_F32(hi, v_blk_max));
+        row_buf[ci]         = Q6_V_vmux_QVV(q_keep, d, v_neg_inf);
+    }
+
+    const HVX_Vector v_rdiff  = hvx_vec_splat_f32(blk_max - m_new);
+    const HVX_Vector v_rf16   = htp_fa_rescale_diff(v_rdiff, v_rdiff);
+    const HVX_Vector v_rmp_hf = (blk_max == m_new) ? Q6_Vh_vsplat_R(0x3c00) : hvx_vec_exp2_neg_f16(v_rf16);
+    *m_new_out     = m_new;
+    *rmp_out       = hvx_vec_get_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(v_rmp_hf)));
+    *has_valid_out = true;
+}
+
 static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
     const bool has_mask,
@@ -4789,6 +5100,8 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
     float *         s_rowmax  = (float *) factx->vtcm_s_rowmax;
     float *         p_rowsum  = (float *) factx->vtcm_p_rowsum;
     const uint32_t  n_ct      = (uint32_t) args->n_col_tiles;
+    const bool      check_sat = has_mask && (factx->octx->fa_wide_mask || factx->octx->fa_shifts != NULL ||
+                                             bias_mode != HTP_FA_BIAS_NONE || has_alibi);
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
         factx->vtcm_s_rowmax[r_vec_idx * 2 + 0] = factx->vtcm_m_vec[r_vec_idx * 2 + 0];
@@ -4796,6 +5109,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
         factx->vtcm_p_rowsum[r_vec_idx * 2 + 0] = Q6_V_vzero();
         factx->vtcm_p_rowsum[r_vec_idx * 2 + 1] = Q6_V_vzero();
 
+        uint64_t        f32_ov_mask  = 0;
         const uint8_t * s_row64_base = s_base + r_vec_idx * n_ct * 2 * HMX_W8A8_ACT_TILE_SIZE;
         uint8_t *       p_row64_base = p_base + r_vec_idx * n_ct * HMX_W8A8_ACT_TILE_SIZE;
 
@@ -4824,33 +5138,41 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
                 fa_bias_pair_issue(&bpa, 0, bias_mode == HTP_FA_BIAS_F32);
             }
 
-            if (has_softcap) {
-                fa_w8a8_decode_s_quad_rows_cap(
-                    tile_base, dw_base,
-                    my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
-                    kv_rows, v_da4, &factx->logit_softcap);
-            } else {
-                fa_w8a8_decode_s_quad_rows_nocap(
-                    tile_base, dw_base,
-                    my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
-                    kv_rows, v_da4);
-            }
-
             const HVX_Vector v_neg_inf    = Q6_Vh_vsplat_R(0xfbff);
             const __fp16 *   slopes_row64 = args->slopes + r_vec_idx * 64;
             HVX_Vector v_smax0, v_smax1, v_smax2, v_smax3;
-            fa_w8a8_mask_and_rowmax_pair(
-                factx, args, my_row_buf0, my_row_buf1,
-                r + 0, r_vec_off + 0, n_rows_g, kv_rows, slopes_row64,
-                &v_smax0, &v_smax1, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpa, has_pair_b ? &bpb : NULL);
-            if (has_pair_b) {
-                fa_w8a8_mask_and_rowmax_pair(
-                    factx, args, my_row_buf2, my_row_buf3,
-                    r + 2, r_vec_off + 2, n_rows_g, kv_rows, slopes_row64,
-                    &v_smax2, &v_smax3, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpb, NULL);
+            // A tail still needs the decoded padding for the four-row quantizer.
+            if (bias_mode == HTP_FA_BIAS_F32 && r + 4 <= n_rows_g) {
+                const size_t chunks = hmx_ceil_div(kv_rows, 64);
+                fa_bias_pair_finish_f32(&bpa, &bpb, chunks, ~0u);
+                fa_bias_pair_finish_f32(&bpb, NULL, chunks, ~0u);
+                v_smax0 = v_smax1 = v_smax2 = v_smax3 = v_neg_inf;
             } else {
-                v_smax2 = v_neg_inf;
-                v_smax3 = v_neg_inf;
+                if (has_softcap) {
+                    fa_w8a8_decode_s_quad_rows_cap(
+                        tile_base, dw_base,
+                        my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
+                        kv_rows, v_da4, &factx->logit_softcap);
+                } else {
+                    fa_w8a8_decode_s_quad_rows_nocap(
+                        tile_base, dw_base,
+                        my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
+                        kv_rows, v_da4);
+                }
+
+                fa_w8a8_mask_and_rowmax_pair(
+                    factx, args, my_row_buf0, my_row_buf1,
+                    r + 0, r_vec_off + 0, n_rows_g, kv_rows, slopes_row64,
+                    &v_smax0, &v_smax1, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpa, has_pair_b ? &bpb : NULL);
+                if (has_pair_b) {
+                    fa_w8a8_mask_and_rowmax_pair(
+                        factx, args, my_row_buf2, my_row_buf3,
+                        r + 2, r_vec_off + 2, n_rows_g, kv_rows, slopes_row64,
+                        &v_smax2, &v_smax3, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpb, NULL);
+                } else {
+                    v_smax2 = v_neg_inf;
+                    v_smax3 = v_neg_inf;
+                }
             }
 
             // Compute m_new = max(m_prev, s_rowmax) and store to vtcm_s_rowmax
@@ -4895,6 +5217,56 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
             HVX_Vector v_rmp13   = Q6_V_lo_W(Q6_W_vshuff_VVR(v_rmp_sf3, v_rmp_sf1, -4));
             HVX_Vector v_rmp4    = Q6_V_lo_W(Q6_W_vshuff_VVR(v_rmp13, v_rmp02, -4));
 
+            if (__builtin_expect(check_sat, 0)) {
+                const float * m_prev_f = (const float *) &factx->vtcm_m_vec[r_vec_idx * 2 + 0];
+                const float * l_prev_f = (const float *) &factx->vtcm_l_vec[r_vec_idx * 2 + 0];
+                const uint16_t rm[4] = {
+                    (uint16_t) Q6_R_vextract_VR(v_smax0, 0),
+                    (uint16_t) Q6_R_vextract_VR(v_smax1, 0),
+                    (uint16_t) Q6_R_vextract_VR(v_smax2, 0),
+                    (uint16_t) Q6_R_vextract_VR(v_smax3, 0),
+                };
+                unsigned need = 0;
+                for (uint32_t k = 0; k < 4u && r + k < n_rows_g; ++k) {
+                    if (htp_fa_needs_recenter(bias_mode == HTP_FA_BIAS_F32, rm[k],
+                                              m_prev_f[r_vec_off + k], l_prev_f[r_vec_off + k])) {
+                        need |= 1u << k;
+                    }
+                }
+                if (__builtin_expect(need != 0, 0)) {
+                    HVX_Vector * rbs[4]   = { my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3 };
+                    HVX_Vector * smaxs[4] = { &v_smax0, &v_smax1, &v_smax2, &v_smax3 };
+                    HVX_Vector * bdsts[4] = {
+                        bias_mode ? bpa.dst[0] : NULL,
+                        bias_mode ? bpa.dst[1] : NULL,
+                        (bias_mode && has_pair_b) ? bpb.dst[0] : NULL,
+                        (bias_mode && has_pair_b) ? bpb.dst[1] : NULL,
+                    };
+                    float rmp_arr[32] __attribute__((aligned(128)));
+                    hvx_vmem(rmp_arr) = v_rmp4;
+                    const HVX_Vector v_sl = has_alibi ? hvx_vmem(slopes_row64) : Q6_V_vzero();
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        if (need & (1u << k)) {
+                            const uint32_t lane = r_vec_off + k;
+                            const HVX_Vector v_slk = has_alibi ? hvx_vec_repl_f16(Q6_V_vror_VR(v_sl, lane * 2u)) : Q6_V_vzero();
+                            float m_new_k, rmp_k;
+                            bool  has_valid_k;
+                            fa_w8a8_recenter_row(
+                                tile_base, dw_base, v_da4, k, has_softcap, (float) factx->logit_softcap,
+                                fa_mask_row_ptr(factx, args, r + k, mask_broadcast, is_g1),
+                                bdsts[k], bias_mode == HTP_FA_BIAS_F32, has_alibi, v_slk,
+                                fa_row_shift(args, r + k), kv_rows, m_prev_f[lane], l_prev_f[lane],
+                                rbs[k], &m_new_k, &rmp_k, &has_valid_k);
+                            s_rowmax[r + k] = m_new_k;
+                            rmp_arr[k]      = rmp_k;
+                            *smaxs[k]       = has_valid_k ? Q6_V_vzero() : v_neg_inf;
+                            f32_ov_mask    |= 1ull << lane;
+                        }
+                    }
+                    v_rmp4 = hvx_vmem(rmp_arr);
+                }
+            }
+
             hvx_vec_store_u(p_scales + r, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_rmp4, hvx_vec_splat_f32(1.0f / 255.0f)));
 
             fa_w8a8_exp_quant_quad(
@@ -4906,20 +5278,28 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
 
         HVX_Vector m_prev_v0 = factx->vtcm_m_vec[r_vec_idx * 2 + 0];
         HVX_Vector m_prev_v1 = factx->vtcm_m_vec[r_vec_idx * 2 + 1];
+        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[r_vec_idx * 2 + 0];
+        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[r_vec_idx * 2 + 1];
         HVX_Vector v_m_curr0 = Q6_Vsf_vmax_VsfVsf(m_prev_v0, factx->vtcm_s_rowmax[r_vec_idx * 2 + 0]);
         HVX_Vector v_m_curr1 = Q6_Vsf_vmax_VsfVsf(m_prev_v1, factx->vtcm_s_rowmax[r_vec_idx * 2 + 1]);
+        if (__builtin_expect(f32_ov_mask != 0, 0)) {
+            htp_fa_apply_m_override(&m_prev_v0, &m_prev_v1, &v_m_curr0, &v_m_curr1,
+                                    l_prev_v0, l_prev_v1, s_rowmax + r_vec_idx * 64, f32_ov_mask);
+        }
 
         HVX_Vector v_m_diff0 = HVX_OP_SUB_F32(m_prev_v0, v_m_curr0);
         HVX_Vector v_m_diff1 = HVX_OP_SUB_F32(m_prev_v1, v_m_curr1);
 
         HVX_Vector     v_m_diff_f16    = htp_fa_rescale_diff(v_m_diff0, v_m_diff1);
         HVX_Vector     exp_m_diff_f16  = hvx_vec_exp2_neg_f16(v_m_diff_f16);
+        {
+            const HVX_VectorPred q_same = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(v_m_diff_f16, Q6_Vh_vsplat_R(0x7fff)), Q6_V_vzero());
+            exp_m_diff_f16 = Q6_V_vmux_QVV(q_same, Q6_Vh_vsplat_R(0x3c00), exp_m_diff_f16);
+        }
         HVX_VectorPair exp_m_diff_pair = hvx_vec_f16_to_f32(exp_m_diff_f16);
         HVX_Vector     exp_m_diff0     = Q6_V_lo_W(exp_m_diff_pair);
         HVX_Vector     exp_m_diff1     = Q6_V_hi_W(exp_m_diff_pair);
 
-        HVX_Vector l_prev_v0 = factx->vtcm_l_vec[r_vec_idx * 2 + 0];
-        HVX_Vector l_prev_v1 = factx->vtcm_l_vec[r_vec_idx * 2 + 1];
         HVX_Vector v_l_curr0 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v0, exp_m_diff0), factx->vtcm_p_rowsum[r_vec_idx * 2 + 0]);
         HVX_Vector v_l_curr1 = HVX_OP_ADD_F32(HVX_OP_MUL_F32(l_prev_v1, exp_m_diff1), factx->vtcm_p_rowsum[r_vec_idx * 2 + 1]);
 
