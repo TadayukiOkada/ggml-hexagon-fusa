@@ -1,5 +1,5 @@
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7b21e23..d4bbad0 100644
+index 7b21e23..79362c3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4060,6 +4060,34 @@ struct test_scale_i32 : public test_case {
@@ -37,7 +37,7 @@ index 7b21e23..d4bbad0 100644
  // GGML_OP_SCALE
  struct test_scale : public test_case {
      const ggml_type type;
-@@ -11839,6 +11867,144 @@ struct test_flash_attn_ext : public test_case {
+@@ -11839,6 +11867,153 @@ struct test_flash_attn_ext : public test_case {
      }
  };
  
@@ -141,14 +141,17 @@ index 7b21e23..d4bbad0 100644
 +
 +// Unshifted rows (row_max == 0) with finite masks below -32768 must not be
 +// clamped to -32768 or erased to -inf before adding to log2-scaled scores.
++// With pos_mask, the row maximum moves the other key below the F16 range before QK is added.
 +struct test_flash_attn_ext_wide_finite : public test_flash_attn_ext {
 +    const float neg_mask;
-+    test_flash_attn_ext_wide_finite(int64_t g, float neg_mask)
++    const float pos_mask;
++    test_flash_attn_ext_wide_finite(int64_t g, float neg_mask, float pos_mask = 0.f, ggml_type type_KV = GGML_TYPE_F16)
 +        : test_flash_attn_ext(128, 128, 1, {g, 1}, 512, 32, true, false, 0.f, 0.f,
-+                              GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false),
-+          neg_mask(neg_mask) {}
++                              GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, false),
++          neg_mask(neg_mask), pos_mask(pos_mask) {}
 +    std::string vars() override {
-+        return test_flash_attn_ext::vars() + ",wide_finite=1,neg_mask=" + std::to_string((int) neg_mask);
++        return test_flash_attn_ext::vars() + ",wide_finite=1,neg_mask=" + std::to_string((int) neg_mask) +
++               ",pos_mask=" + std::to_string((int) pos_mask);
 +    }
 +    void initialize_tensors(ggml_context * ctx) override {
 +        test_flash_attn_ext::initialize_tensors(ctx);
@@ -163,26 +166,32 @@ index 7b21e23..d4bbad0 100644
 +            }
 +        }
 +        ggml_backend_tensor_set(qt, q.data(), 0, q.size()*sizeof(q[0]));
-+        std::vector<ggml_fp16_t> k(kv*hsk), m(kv*nb), v(kv*hsv);
++        std::vector<float> k(kv*hsk), v(kv*hsv);
++        std::vector<ggml_fp16_t> m(kv*nb);
 +        for (int64_t i = 0; i < kv; ++i) {
 +            const bool hi = i >= 256;
-+            std::fill_n(k.data() + i*hsk, hsk, ggml_fp32_to_fp16(hi ? 50.f : 0.f));
-+            std::fill_n(v.data() + i*hsv, hsv, ggml_fp32_to_fp16(hi ? 1.f : 0.25f));
-+            const ggml_fp16_t mv = ggml_fp32_to_fp16(hi ? neg_mask : 0.f);
++            std::fill_n(k.data() + i*hsk, hsk, hi ? 50.f : pos_mask > 0 ? -50.f : 0.f);
++            std::fill_n(v.data() + i*hsv, hsv, hi ? 1.f : 0.25f);
++            const bool hidden = pos_mask > 0 && i >= 449;
++            const ggml_fp16_t mv = ggml_fp32_to_fp16(hidden ? -INFINITY : hi ? neg_mask : pos_mask);
 +            for (int64_t j = 0; j < nb; ++j) {
 +                m[j*kv + i] = mv;
 +            }
 +        }
-+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), k.data(), 0, k.size()*sizeof(k[0]));
++        for (auto & kv_data : {std::make_pair("k", &k), std::make_pair("v", &v)}) {
++            ggml_tensor * t = ggml_get_tensor(ctx, kv_data.first);
++            std::vector<uint8_t> packed(ggml_nbytes(t));
++            ggml_quantize_chunk(t->type, kv_data.second->data(), packed.data(), 0, kv, t->ne[0], nullptr);
++            ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
++        }
 +        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), m.data(), 0, m.size()*sizeof(m[0]));
-+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v.data(), 0, v.size()*sizeof(v[0]));
 +    }
 +};
 +
  struct test_flash_attn_ext_swa : public test_flash_attn_ext {
      const int64_t n_swa;
      const int64_t pos_shift;
-@@ -12433,6 +12599,31 @@ struct test_opt_step_sgd : public test_case {
+@@ -12433,6 +12608,31 @@ struct test_opt_step_sgd : public test_case {
  };
  
  // GGML_OP_CUMSUM
@@ -214,7 +223,7 @@ index 7b21e23..d4bbad0 100644
  struct test_cumsum : public test_case {
      const ggml_type              type;
      const std::array<int64_t, 4> ne;
-@@ -17293,6 +17484,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17293,6 +17493,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));
      test_cases.emplace_back(new test_leaky_relu());
  
@@ -223,7 +232,7 @@ index 7b21e23..d4bbad0 100644
      test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 10, 5, 4, 3 }));
      test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 127, 5, 4, 3 }));
      test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 128, 5, 4, 3 }));
-@@ -17723,6 +17916,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17723,6 +17925,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4, 2560));
          test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
      }
@@ -251,11 +260,14 @@ index 7b21e23..d4bbad0 100644
 +    for (int64_t g : {1, 4}) {
 +        test_cases.emplace_back(new test_flash_attn_ext_wide_finite(g, -40000.f));
 +        test_cases.emplace_back(new test_flash_attn_ext_wide_finite(g, -60000.f));
++        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
++            test_cases.emplace_back(new test_flash_attn_ext_wide_finite(g, -40000.f, 40000.f, type_KV));
++        }
 +    }
      test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
  
      // sparse mask with large batch size
-@@ -18212,7 +18430,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -18212,7 +18442,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_scale_i32(n, 1,  3.0f, 0.0f));
          test_cases.emplace_back(new test_scale_i32(n, 2, -5.0f, 0.0f));
      }

@@ -36,16 +36,14 @@ static inline HVX_Vector htp_fa_shift_vector(float shift) {
 #endif
 }
 
-// The shift and slope are broadcast per row. A difference of two finite
-// halves can reach 131008. Apply the slope before the first narrowing, and
-// use the original mask to determine visibility even with an indexed bias.
-static inline HVX_Vector htp_fa_mask_value(HVX_Vector mask, float shift, bool has_bias, HVX_Vector bias,
-                                          bool has_alibi, HVX_Vector slope) {
-    if (!shift && !has_bias) return has_alibi ? hvx_vec_mul_f16_f16(mask, slope) : mask;
-
-    const HVX_Vector inf = Q6_Vh_vsplat_R(0xfc00);
-    const HVX_VectorPred hidden = Q6_Q_vcmp_eq_VhVh(mask, inf);
-    HVX_VectorPair x = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(hidden, Q6_V_vzero(), mask));
+// Mask lanes as F32 scores: ((mask - shift) + bias) * slope. The shift and slope are broadcast
+// per row. The difference of two finite halves can reach 131008, so add the QK score before
+// narrowing to F16: clamping the mask alone can swap the winning key. Hidden (-inf) lanes return
+// a finite value. Apply the keep predicate of the original mask to the final score.
+static inline HVX_VectorPair htp_fa_mask_f32(HVX_Vector mask, float shift, bool has_bias, HVX_Vector bias,
+                                             bool has_alibi, HVX_Vector slope) {
+    const HVX_VectorPred hidden = Q6_Q_vcmp_eq_VhVh(mask, Q6_Vh_vsplat_R(0xfc00));
+    const HVX_VectorPair x = hvx_vec_f16_to_f32(Q6_V_vmux_QVV(hidden, Q6_V_vzero(), mask));
     HVX_Vector lo = Q6_V_lo_W(x), hi = Q6_V_hi_W(x);
     if (shift) {
         const HVX_Vector off = htp_fa_shift_vector(shift);
@@ -53,7 +51,7 @@ static inline HVX_Vector htp_fa_mask_value(HVX_Vector mask, float shift, bool ha
         hi = HVX_OP_SUB_F32(hi, off);
     }
     if (has_bias) {
-        HVX_VectorPair b = hvx_vec_f16_to_f32(bias);
+        const HVX_VectorPair b = hvx_vec_f16_to_f32(bias);
         lo = HVX_OP_ADD_F32(lo, Q6_V_lo_W(b));
         hi = HVX_OP_ADD_F32(hi, Q6_V_hi_W(b));
     }
@@ -62,7 +60,7 @@ static inline HVX_Vector htp_fa_mask_value(HVX_Vector mask, float shift, bool ha
         lo = HVX_OP_MUL_F32(lo, scale);
         hi = HVX_OP_MUL_F32(hi, scale);
     }
-    return Q6_V_vmux_QVV(hidden, inf, hvx_vec_f32_to_f16_clamped(lo, hi));
+    return Q6_W_vcombine_VV(hi, lo);
 }
 
 // A finite QK plus a finite mask can overflow to a signed NaN on v73.
@@ -74,20 +72,20 @@ static inline HVX_Vector htp_fa_add_score(HVX_Vector score, HVX_Vector mask) {
     return Q6_Vuh_vmin_VuhVuh(sum, limit);
 }
 
-// Combine log2-scaled F16 scores with a natural-log F16 mask in F32 without
-// pre-clamping the mask. Keeps exact winner ordering when |mask| > 32768
-// (e.g. large positive QK + large negative finite mask), reserving 0xfbff for
-// hidden lanes.
-static inline HVX_Vector htp_fa_add_score_log2_f32(HVX_Vector score, HVX_Vector mask, HVX_VectorPred q_keep) {
-    const HVX_Vector safe_s = Q6_V_vmux_QVV(q_keep, score, Q6_V_vzero());
-    const HVX_Vector safe_m = Q6_V_vmux_QVV(q_keep, mask, Q6_V_vzero());
-    const HVX_VectorPair sp = hvx_vec_f16_to_f32(safe_s);
-    const HVX_VectorPair mp = hvx_vec_f16_to_f32(safe_m);
-    const HVX_Vector log2e  = hvx_vec_splat_f32(1.4426950408889634f);
-    const HVX_Vector vmax   = hvx_vec_splat_f32(65504.0f);
-    const HVX_Vector vmin   = hvx_vec_splat_f32(HTP_FA_M_INITIAL_VAL);
-    HVX_Vector lo = HVX_OP_ADD_F32(Q6_V_lo_W(sp), HVX_OP_MUL_F32(Q6_V_lo_W(mp), log2e));
-    HVX_Vector hi = HVX_OP_ADD_F32(Q6_V_hi_W(sp), HVX_OP_MUL_F32(Q6_V_hi_W(mp), log2e));
+// Add an F32 mask to F16 scores and clamp only the sum, reserving 0xfbff for hidden lanes.
+// log2: the scores are scaled by log2(e), the mask is not.
+static inline HVX_Vector htp_fa_add_score_f32(HVX_Vector score, HVX_VectorPair mask, bool log2) {
+    const HVX_VectorPair s = hvx_vec_f16_to_f32(score);
+    const HVX_Vector vmax  = hvx_vec_splat_f32(65504.0f);
+    const HVX_Vector vmin  = hvx_vec_splat_f32(HTP_FA_M_INITIAL_VAL);
+    HVX_Vector lo = Q6_V_lo_W(mask), hi = Q6_V_hi_W(mask);
+    if (log2) {
+        const HVX_Vector log2e = hvx_vec_splat_f32(1.4426950408889634f);
+        lo = HVX_OP_MUL_F32(lo, log2e);
+        hi = HVX_OP_MUL_F32(hi, log2e);
+    }
+    lo = HVX_OP_ADD_F32(Q6_V_lo_W(s), lo);
+    hi = HVX_OP_ADD_F32(Q6_V_hi_W(s), hi);
     lo = Q6_Vsf_vmin_VsfVsf(vmax, Q6_Vsf_vmax_VsfVsf(vmin, lo));
     hi = Q6_Vsf_vmin_VsfVsf(vmax, Q6_Vsf_vmax_VsfVsf(vmin, hi));
     return hvx_vec_f32_to_f16(lo, hi);
@@ -318,6 +316,11 @@ static int htp_fa_run(struct htp_ops_context * o, int (*run)(struct htp_ops_cont
     if (!m || !m->data) return run(o);
     struct htp_context * ctx = o->ctx;
     const uint32_t nq = o->src[0]->ne[1], nk = o->src[1]->ne[1];
+    // Before the cache lookup: a view with too few rows can match an entry of the same address.
+    const uint64_t rows = (uint64_t) nq * m->ne[2] * m->ne[3];
+    if (!rows || !nk || nq > m->ne[1] || nk > m->ne[0] || rows > SIZE_MAX / sizeof(float)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     const bool cache = m->ne[2] == 1 && m->ne[3] == 1 && !htp_tensor_is_extended(m) &&
                        m->nb[1] >= nk * sizeof(__fp16);
     if (cache) {
@@ -330,10 +333,6 @@ static int htp_fa_run(struct htp_ops_context * o, int (*run)(struct htp_ops_cont
                 return status;
             }
         }
-    }
-    const uint64_t rows = (uint64_t) nq * m->ne[2] * m->ne[3];
-    if (!rows || !nk || nq > m->ne[1] || nk > m->ne[0] || rows > SIZE_MAX / sizeof(float)) {
-        return HTP_STATUS_INVAL_PARAMS;
     }
     const struct htp_fa_kernel_params * p = (const struct htp_fa_kernel_params *) o->kernel_params;
     const bool defer = prefill && cache && htp_fa_defer(p, nq, nk);

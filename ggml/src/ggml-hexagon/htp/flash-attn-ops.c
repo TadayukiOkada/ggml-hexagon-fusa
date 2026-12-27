@@ -1425,9 +1425,13 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
         HVX_Vector           m_vals_f16 = *(const HVX_UVector *) m_base;
         const HVX_VectorPred is_inf     = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
         q_valid                         = Q6_Q_and_QQn(q_tail_keep, is_inf);
-        const HVX_Vector m_scaled = htp_fa_mask_value(m_vals_f16, shift, has_bias, v_bias, true,
-                                                       Q6_Vh_vsplat_R(slope_bits));
-        scores_f16 = Q6_V_vmux_QVV(q_valid, htp_fa_add_score(scores_f16, m_scaled), v_neg_inf);
+        const HVX_Vector v_slope        = Q6_Vh_vsplat_R(slope_bits);
+        if (shift || has_bias || factx->octx->fa_wide_mask) {
+            scores_f16 = htp_fa_add_score_f32(scores_f16, htp_fa_mask_f32(m_vals_f16, shift, has_bias, v_bias, true, v_slope), false);
+        } else {
+            scores_f16 = htp_fa_add_score(scores_f16, hvx_vec_mul_f16_f16(m_vals_f16, v_slope));
+        }
+        scores_f16 = Q6_V_vmux_QVV(q_valid, scores_f16, v_neg_inf);
     } else {
         scores_f16 = Q6_V_vmux_QVV(q_tail_keep, scores_f16, v_neg_inf);
     }
@@ -3311,16 +3315,16 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
         HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
         HVX_Vector     v_mask0     = *(const HVX_Vector *) (mask_row0 + c);
         HVX_VectorPred q_keep0     = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
-        v_mask0 = htp_fa_mask_value(v_mask0, shift0, false, Q6_V_vzero(), false, Q6_V_vzero());
         if (wide) {
-            s0 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(s0, v_mask0, q_keep0), v_neg_inf);
+            const HVX_VectorPair m0 = htp_fa_mask_f32(v_mask0, shift0, false, Q6_V_vzero(), false, Q6_V_vzero());
+            s0 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s0, m0, true), v_neg_inf);
             if (same_mask) {
-                s1 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(s1, v_mask0, q_keep0), v_neg_inf);
+                s1 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s1, m0, true), v_neg_inf);
             } else if (mask_row1) {
                 HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
                 HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-                v_mask1 = htp_fa_mask_value(v_mask1, shift1, false, Q6_V_vzero(), false, Q6_V_vzero());
-                s1 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_log2_f32(s1, v_mask1, q_keep1), v_neg_inf);
+                const HVX_VectorPair m1 = htp_fa_mask_f32(v_mask1, shift1, false, Q6_V_vzero(), false, Q6_V_vzero());
+                s1 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(s1, m1, true), v_neg_inf);
             } else {
                 s1 = v_neg_inf;
             }
@@ -3333,7 +3337,6 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
             } else if (mask_row1) {
                 HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
                 HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-                v_mask1 = htp_fa_mask_value(v_mask1, shift1, false, Q6_V_vzero(), false, Q6_V_vzero());
                 HVX_Vector v_m1_sc = fa_mul_f16_f16(htp_fa_log2_input(v_mask1), v_log2e);
                 s1                 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score(s1, v_m1_sc), v_neg_inf);
             } else {
@@ -3422,17 +3425,17 @@ static inline __attribute__((always_inline)) HVX_VectorPair fa_softmax_row_pair_
 
         fa_bias_pair_step(bp, NULL, ci, n_chunks, cmask, bias_f32);
 
-        const HVX_Vector v_mb0 = htp_fa_mask_value(v_mask0, 0.0f, true, fa_bias_load(bp->dst[0], ci, bias_f32), false, Q6_V_vzero());
-        s0                     = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(s0, v_mb0, q_keep0), v_neg_inf);
+        const HVX_VectorPair v_mb0 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load(bp->dst[0], ci, bias_f32), false, Q6_V_vzero());
+        s0 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s0, v_mb0, true), v_neg_inf);
 
         if (same_mask) {
-            const HVX_Vector v_mb1 = htp_fa_mask_value(v_mask0, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
-            s1                     = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(s1, v_mb1, q_keep0), v_neg_inf);
+            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask0, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
+            s1 = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(s1, v_mb1, true), v_neg_inf);
         } else if (mask_row1) {
-            HVX_Vector       v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
-            HVX_VectorPred   q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-            const HVX_Vector v_mb1   = htp_fa_mask_value(v_mask1, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
-            s1                       = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_log2_f32(s1, v_mb1, q_keep1), v_neg_inf);
+            HVX_Vector     v_mask1 = *(const HVX_Vector *) (mask_row1 + c);
+            HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
+            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask1, 0.0f, true, fa_bias_load(bp->dst[1], ci, bias_f32), false, Q6_V_vzero());
+            s1 = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(s1, v_mb1, true), v_neg_inf);
         } else {
             s1 = v_neg_inf;
         }
@@ -3640,16 +3643,16 @@ static inline __attribute__((always_inline)) HVX_Vector fa_softmax_quad_s_max_ad
         const uint32_t       rem_bytes = (uint32_t) hex_smin(kv_rows - c, 64u) * (uint32_t) sizeof(__fp16);
         const HVX_Vector     v_mask    = *(const HVX_Vector *) (mask_row + c);
         const HVX_VectorPred q_keep    = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask, v_threshold), Q6_Q_vsetq2_R(rem_bytes));
-        const HVX_Vector     centered  = htp_fa_mask_value(v_mask, shift, false, Q6_V_vzero(), false, Q6_V_vzero());
 
         HVX_Vector s0, s1, s2, s3;
         if (wide) {
-            s0 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_log2_f32(Q6_V_lo_W(vp01), centered, q_keep), v_neg_inf);
-            s1 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_log2_f32(Q6_V_hi_W(vp01), centered, q_keep), v_neg_inf);
-            s2 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_log2_f32(Q6_V_lo_W(vp23), centered, q_keep), v_neg_inf);
-            s3 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_log2_f32(Q6_V_hi_W(vp23), centered, q_keep), v_neg_inf);
+            const HVX_VectorPair centered = htp_fa_mask_f32(v_mask, shift, false, Q6_V_vzero(), false, Q6_V_vzero());
+            s0 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_lo_W(vp01), centered, true), v_neg_inf);
+            s1 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_hi_W(vp01), centered, true), v_neg_inf);
+            s2 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_lo_W(vp23), centered, true), v_neg_inf);
+            s3 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score_f32(Q6_V_hi_W(vp23), centered, true), v_neg_inf);
         } else {
-            const HVX_Vector v_m_sc = fa_mul_f16_f16(htp_fa_log2_input(centered), v_log2e);
+            const HVX_Vector v_m_sc = fa_mul_f16_f16(htp_fa_log2_input(v_mask), v_log2e);
             s0 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score(Q6_V_lo_W(vp01), v_m_sc), v_neg_inf);
             s1 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score(Q6_V_hi_W(vp01), v_m_sc), v_neg_inf);
             s2 = Q6_V_vmux_QVV(q_keep, htp_fa_add_score(Q6_V_lo_W(vp23), v_m_sc), v_neg_inf);
@@ -4214,16 +4217,16 @@ static inline void fa_softmax_impl(
                         // The indexed bias joins the mask after the keep predicate (a very negative bias never turns a
                         // valid position into -inf)
                         const HVX_Vector v_log2e = hvx_vec_splat_f16(EXP_LOG2E_F);
-                        HVX_Vector v_mb0 = htp_fa_mask_value(v_mask0, shift0, bias_mode,
-                            bias_mode ? fa_bias_load(bp.dst[0], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope0);
-                        HVX_Vector v_mb1 = htp_fa_mask_value(v_mask1, shift1, bias_mode,
-                            bias_mode ? fa_bias_load(bp.dst[1], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope1);
                         if (use_f32_mask) {
-                            my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(my_row_buf0[ci], v_mb0, q_keep0), v_neg_inf);
-                            my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_log2_f32(my_row_buf1[ci], v_mb1, q_keep1), v_neg_inf);
+                            const HVX_VectorPair v_mb0 = htp_fa_mask_f32(v_mask0, shift0, bias_mode,
+                                bias_mode ? fa_bias_load(bp.dst[0], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope0);
+                            my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_f32(my_row_buf0[ci], v_mb0, true), v_neg_inf);
+                            const HVX_VectorPair v_mb1 = htp_fa_mask_f32(v_mask1, shift1, bias_mode,
+                                bias_mode ? fa_bias_load(bp.dst[1], ci, bias_f32) : Q6_V_vzero(), has_alibi, v_slope1);
+                            my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_f32(my_row_buf1[ci], v_mb1, true), v_neg_inf);
                         } else {
-                            HVX_Vector v_mask0_scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mb0), v_log2e);
-                            HVX_Vector v_mask1_scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mb1), v_log2e);
+                            HVX_Vector v_mask0_scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask0), v_log2e);
+                            HVX_Vector v_mask1_scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask1), v_log2e);
                             my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, htp_fa_add_score(my_row_buf0[ci], v_mask0_scaled), v_neg_inf);
                             my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, htp_fa_add_score(my_row_buf1[ci], v_mask1_scaled), v_neg_inf);
                         }
@@ -4555,23 +4558,23 @@ static __attribute__((always_inline)) inline void fa_w8a8_mask_and_rowmax_pair(
                                         bias_mode != HTP_FA_BIAS_NONE || has_alibi;
             {
                 HVX_VectorPred q_keep0   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
-                HVX_Vector v_mb0 = htp_fa_mask_value(v_mask0, shift0, bias_mode,
-                    bias_mode ? fa_bias_load(bp->dst[0], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
-                    has_alibi, v_slope0);
                 HVX_Vector v_r0 = use_f32_mask
-                    ? Q6_V_vmux_QVV(q_keep0, htp_fa_add_score_log2_f32(row_buf0[ci], v_mb0, q_keep0), v_neg_inf)
-                    : Q6_V_vmux_QVV(q_keep0, htp_fa_add_score(row_buf0[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mb0), v_log2e)), v_neg_inf);
+                    ? htp_fa_add_score_f32(row_buf0[ci], htp_fa_mask_f32(v_mask0, shift0, bias_mode,
+                          bias_mode ? fa_bias_load(bp->dst[0], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
+                          has_alibi, v_slope0), true)
+                    : htp_fa_add_score(row_buf0[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask0), v_log2e));
+                v_r0 = Q6_V_vmux_QVV(q_keep0, v_r0, v_neg_inf);
                 row_buf0[ci]    = v_r0;
                 v_s_rowmax0     = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, v_r0);
             }
             {
                 HVX_VectorPred q_keep1   = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
-                HVX_Vector v_mb1 = htp_fa_mask_value(v_mask1, shift1, bias_mode,
-                    bias_mode ? fa_bias_load(bp->dst[1], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
-                    has_alibi, v_slope1);
                 HVX_Vector v_r1 = use_f32_mask
-                    ? Q6_V_vmux_QVV(q_keep1, htp_fa_add_score_log2_f32(row_buf1[ci], v_mb1, q_keep1), v_neg_inf)
-                    : Q6_V_vmux_QVV(q_keep1, htp_fa_add_score(row_buf1[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mb1), v_log2e)), v_neg_inf);
+                    ? htp_fa_add_score_f32(row_buf1[ci], htp_fa_mask_f32(v_mask1, shift1, bias_mode,
+                          bias_mode ? fa_bias_load(bp->dst[1], ci, bias_mode == HTP_FA_BIAS_F32) : Q6_V_vzero(),
+                          has_alibi, v_slope1), true)
+                    : htp_fa_add_score(row_buf1[ci], hvx_vec_mul_f16_f16(htp_fa_log2_input(v_mask1), v_log2e));
+                v_r1 = Q6_V_vmux_QVV(q_keep1, v_r1, v_neg_inf);
                 row_buf1[ci]    = v_r1;
                 v_s_rowmax1     = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, v_r1);
             }

@@ -54,32 +54,26 @@ static int verify(struct htp_ops_context * o) {
         if (shift != expected[r]) return 10 + r;
         for (int i = 0; i < 129; i += 64) {
             HVX_Vector raw = hvx_vmem(mask[r] + i);
-            HVX_Vector m = htp_fa_mask_value(raw, shift, false, Q6_V_vzero(), false, Q6_V_vzero());
-            HVX_Vector log2e = hvx_vec_splat_f16(1.44269504f);
-            HVX_Vector scaled = hvx_vec_mul_f16_f16(htp_fa_log2_input(m), log2e);
-            HVX_Vector slope = hvx_vec_splat_f16(0.917004f);
-            HVX_Vector alibi = hvx_vec_mul_f16_f16(htp_fa_log2_input(htp_fa_mask_value(raw, shift, false, Q6_V_vzero(), true, slope)), log2e);
+            const HVX_Vector zero = Q6_V_vzero();
+            const HVX_VectorPair m = htp_fa_mask_f32(raw, shift, false, zero, false, zero);
+            const HVX_VectorPair alibi = htp_fa_mask_f32(raw, shift, false, zero, true, hvx_vec_splat_f16(0.917004f));
             uint16_t bits[64] __attribute__((aligned(128)));
-            hvx_vmem(bits) = Q6_V_vand_VV(scaled, Q6_Vh_vsplat_R(0x7c00));
-            for (int j = 0; j < 64 && i + j < 129; ++j) if (bits[j] == 0x7c00) return 20;
-            hvx_vmem(bits) = alibi;
+            hvx_vmem(bits) = htp_fa_add_score_f32(zero, m, true);
+            for (int j = 0; j < 64 && i + j < 129; ++j) if ((bits[j] & 0x7c00) == 0x7c00) return 20;
+            hvx_vmem(bits) = htp_fa_add_score_f32(zero, alibi, true);
+            for (int j = 0; j < 64 && i + j < 129; ++j) if ((bits[j] & 0x7c00) == 0x7c00) return 21;
+            float delta[64] __attribute__((aligned(128)));
+            hvx_vmem(delta) = Q6_V_lo_W(m);
+            hvx_vmem(delta + 32) = Q6_V_hi_W(m);
+            #pragma clang loop vectorize(disable)
             for (int j = 0; j < 64 && i + j < 129; ++j) {
-                if (isfinite((float)mask[r][i+j]) && (bits[j] & 0x7c00) == 0x7c00) return 21;
-            }
-            hvx_vmem(bits) = m;
-            for (int j = 0; j < 64 && i + j < 129; ++j) {
-                float orig = (float) mask[r][i+j];
+                const float orig = (float) mask[r][i+j], want = orig - shift;
                 if (orig == -INFINITY) {
-                    if (bits[j] != 0xfc00) return 22;
-                } else {
-                    __fp16 got;
-                    memcpy(&got, bits + j, 2);
-                    __fp16 want = (__fp16) fmaxf(orig - shift, -65504.f);
-                    if (got != want) {
-                        printf("FAIL row=%d k=%d mask=%g shift=%g delta=%g expected=%g\n",
-                               r, i+j, (double) orig, (double) shift, (double) got, (double) want);
-                        return 23;
-                    }
+                    if (!isfinite(delta[j])) return 22;
+                } else if (!(fabsf(delta[j] - want) <= (want ? 2.4e-7f * (fabsf(orig) + fabsf(shift)) : 0.f))) { // QF32 rounding
+                    printf("FAIL row=%d k=%d mask=%g shift=%g delta=%g expected=%g\n",
+                           r, i+j, (double) orig, (double) shift, (double) delta[j], (double) want);
+                    return 23;
                 }
             }
         }
@@ -504,6 +498,62 @@ static int verify_scan_sharing(void) {
     return 0;
 }
 
+static __attribute__((noinline)) void add_centered(const __fp16 * qk, const __fp16 * m, float shift, bool log2, __fp16 * out) {
+    const HVX_Vector zero = Q6_V_vzero();
+    hvx_vmem(out) = htp_fa_add_score_f32(hvx_vmem(qk), htp_fa_mask_f32(hvx_vmem(m), shift, false, zero, false, zero), log2);
+}
+
+static __attribute__((noinline)) void add_wide_alibi(const __fp16 * qk, const __fp16 * m, float slope, __fp16 * out) {
+    hvx_vmem(out) = htp_fa_add_score_f32(hvx_vmem(qk), htp_fa_mask_f32(hvx_vmem(m), 0, false, Q6_V_vzero(), true,
+                                                                       hvx_vec_splat_f16(slope)), false);
+}
+
+// A row with large positive and negative finite masks: the centered mask can leave the F16
+// range, so only its sum with the QK score may be clamped. Check every key against F32, in
+// both score scales (log2 for HMX, natural for HVX), and the order of two keys. optnone: the
+// auto-vectorizer would compute the reference in QF32, and clang 8.7.06 stops on this function.
+static __attribute__((noinline, optnone)) int verify_wide_centering(void) {
+    __fp16 qk[64] __attribute__((aligned(128))), m[64] __attribute__((aligned(128))), got[64] __attribute__((aligned(128)));
+    for (int log2 = 0; log2 <= 1; ++log2) {
+        const float scale = log2 ? 1.44269504f : 1.f;
+        for (int top = -65504; top <= 65504; top += 8188) {
+            for (int base = -44000; base <= 44000; base += 2000) {
+                for (int i = 0; i < 64; ++i) {
+                    qk[i] = (__fp16) (base * scale);
+                    m[i]  = (__fp16) (top - (top + 65504.f) * i / 63);
+                }
+                const float shift = (float) m[0];
+                add_centered(qk, m, shift, log2, got);
+                for (int i = 0; i < 64; ++i) {
+                    float want = (float) qk[i] + ((float) m[i] - shift) * scale;
+                    if (want > 65504.f) want = 65504.f;
+                    if (want < HTP_FA_M_INITIAL_VAL) want = HTP_FA_M_INITIAL_VAL;
+                    if (!(fabsf((float) got[i] - want) <= 16.5f)) {
+                        printf("FAIL centering log2=%d qk=%g mask=%g shift=%g got=%g expected=%g\n", log2, (double) qk[i],
+                               (double) m[i], (double) shift, (double) got[i], (double) want);
+                        return 137;
+                    }
+                }
+            }
+        }
+        // QK -36864 / +36864, mask +40000 / -40000: the first key wins, 3136 against -3136.
+        for (int i = 0; i < 64; ++i) {
+            qk[i] = (__fp16) ((i & 1 ? 36864.f : -36864.f) * scale);
+            m[i]  = i & 1 ? -40000.f : 40000.f;
+        }
+        add_centered(qk, m, 40000.f, log2, got);
+        if (!((float) got[0] > (float) got[1])) return 138;
+    }
+    // An unshifted wide mask with an ALiBi slope of 7/8: rounding -35028 to F16 first gives 0, not 12.
+    for (int i = 0; i < 64; ++i) {
+        qk[i] = i & 1 ? 35040.f : 4.f;
+        m[i]  = i & 1 ? -40032.f : 0.f;
+    }
+    add_wide_alibi(qk, m, 0.875f, got);
+    if (!((float) got[1] > (float) got[0])) return 143;
+    return 0;
+}
+
 static int verify_softmax_bounds(void) {
 #if __HVX_ARCH__ == 73
     size_t cols;
@@ -533,13 +583,14 @@ static int verify_softmax_bounds(void) {
     for (int i = 0; i < 64; ++i) lanes[i] = i == 63 ? -INFINITY : (i & 1) ? 65504 : -65504;
     const HVX_Vector m = hvx_vmem(lanes);
     for (int bias = 0; bias <= 1; ++bias) {
-        const HVX_Vector x = htp_fa_mask_value(m, 65504, bias, hvx_vec_splat_f16(8192), true, slope);
-        hvx_vmem(lanes) = x;
+        const HVX_VectorPair x = htp_fa_mask_f32(m, 65504, bias, hvx_vec_splat_f16(8192), true, slope);
+        hvx_vmem(lanes) = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(m, Q6_Vh_vsplat_R(0xfc00)),
+                                        htp_fa_add_score_f32(zero, x, false), hidden);
         for (int i = 0; i < 63; ++i) {
             const float want = ((i & 1) ? 0.f : -7.99609375f) + bias * 0.5f;
             if ((float) lanes[i] != want) return 103;
         }
-        if ((float) lanes[63] != -INFINITY) return 104;
+        if ((float) lanes[63] != -65504.f) return 104;
     }
     // Same nonzero score at all visible keys, immediately below the shift threshold.
     HVX_Vector x = htp_fa_add_score(hvx_vec_splat_f16(-4200), hvx_vec_mul_f16_f16(hvx_vec_splat_f16(-4094), log2e));
@@ -566,15 +617,23 @@ static int verify_softmax_bounds(void) {
     }
     const HVX_Vector vm = hvx_vmem(wmask);
     const HVX_VectorPred keep = Q6_Q_vcmp_gt_VhfVhf(vm, Q6_Vh_vsplat_R(0xfc00));
-    hvx_vmem(lanes) = Q6_V_vmux_QVV(keep, htp_fa_add_score_log2_f32(hvx_vmem(scores), vm, keep), hidden);
+    hvx_vmem(lanes) = Q6_V_vmux_QVV(keep, htp_fa_add_score_f32(hvx_vmem(scores),
+                                    htp_fa_mask_f32(vm, 0, false, zero, false, zero), true), hidden);
     if ((float) lanes[0] != 0.f || (float) lanes[1] >= -7000.f || (float) lanes[2] >= -35000.f ||
         (float) lanes[3] >= -28000.f || (float) lanes[4] != -65504.f) return 133;
-    return 0;
+    return verify_wide_centering();
 }
 
 static int verify_decode_shift(struct htp_ops_context * o) {
     const float shift = o->fa_shifts ? htp_fa_shift(o, 0, 0, 0) : 0.f;
     return shift == expected[0] ? HTP_STATUS_OK : 118;
+}
+
+static unsigned ran;
+static int count_run(struct htp_ops_context * o) {
+    (void) o;
+    ++ran;
+    return HTP_STATUS_OK;
 }
 
 static int verify_wide_unshifted(struct htp_ops_context * o) {
@@ -768,6 +827,22 @@ int main(void) {
     rc = htp_fa_run(o, verify_wide_deferred, true);
     if (rc != HTP_STATUS_OK || o->fa_wide_mask) return rc ? rc : 139;
     puts("PASS FA wide finite mask detection, F32 score synthesis and deferred cache");
+
+    // A view with too few rows must be rejected, also after a valid mask at the same address is cached.
+    ctx.fa_mask_n = 0;
+    kp->n_kv_blocks = 1;
+    struct htp_tensor view = m;
+    view.ne[1] = 1;
+    view.size = sizeof(mask[0]);
+    for (int pass = 0; pass < 2; ++pass) {
+        ran = 0;
+        o->src[3] = &view;
+        if (htp_fa_run(o, count_run, false) != HTP_STATUS_INVAL_PARAMS || ran) return 140;
+        o->src[3] = &m;
+        if (htp_fa_run(o, count_run, false) != HTP_STATUS_OK || ran != 1) return 141;
+    }
+    if (!ctx.fa_mask_n) return 142;
+    puts("PASS FA mask dimensions checked before the cache");
     puts("PASS FA mask shifts, tails, shared cache, partial eviction, invalidation, long scans and exact F16 storage");
     return 0;
 }
