@@ -1678,7 +1678,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         diag_phase(ctx, HTP_DIAG_OP);
 
 #if __HVX_ARCH__ == 73
-        if (ops[i].opcode == HTP_OP_RMS_NORM_MUL && i + 1 < n_ops) {
+        if (__builtin_expect(ops[i].opcode == HTP_OP_RMS_NORM_MUL && i + 1 < n_ops &&
+                             ops[i + 1].opcode == HTP_OP_ROPE && ops[i].dst[0] < n_tens &&
+                             tens[ops[i].dst[0]].ne[2] == 512, 0)) {
             const size_t bytes = ctx->mdev.count > 1 ? 0 : htp_v73_qk_bytes(&ops[i], tens, n_tens, ctx->vtcm_size);
             octx->qk_rows = bytes ? ctx->vtcm_base + ctx->vtcm_size - bytes : NULL;
         }

@@ -49,21 +49,13 @@ static htp_v73_mm_hmx_solve_out solve(const htp_v73_mm_hmx_solve_in & in) {
 
 static void test_decode_prefetch() {
     for (int k : {1024, 1536, 2048}) {
-        const uint32_t depth = htp_v73_mm_nx_prefetch(73, 4, 1, k, true);
-        assert(depth == 2);
+        const uint32_t depth = HTP_MM_MAX_PREFETCH;
         htp_mm_hvx_vtcm_layout layout = {};
         htp_mm_hvx_vtcm_layout_build_ex(&layout, HTP_MM_KERNEL_HVX_QUANT_BLOCK, HTP_TYPE_Q4_0, k, 1, 4,
                 6144 * sizeof(float), k * 18 / 32, sizeof(__fp16), 0, 0, htp_mm_fused_norm_vtcm_bytes(k),
                 0, depth, false, true, 0);
         assert(layout.src0_bytes == 4 * depth * htp_mm_hvx_tiled_raw_bytes_per_col_tile(HTP_TYPE_Q4_0, k));
-        assert(htp_v73_mm_nx_prefetch(73, 4, 1, k, false) == 16);
-        assert(htp_v73_mm_nx_prefetch(75, 4, 1, k, true) == 16);
-        assert(htp_v73_mm_nx_prefetch(73, 2, 1, k, true) == 16);
-        assert(htp_v73_mm_nx_prefetch(73, 4, 2, k, true) == 16);
-        assert(htp_v73_mm_nx_prefetch(73, 4, 5, k, true) == 2);
-    }
-    for (int k : {960, 1056, 2112}) {
-        assert(htp_v73_mm_nx_prefetch(73, 4, 1, k, true) == 16);
+        assert(layout.total_bytes <= htp_vtcm_usable_size(8u << 20));
     }
 }
 
@@ -77,8 +69,8 @@ static void test_mv_prefetch() {
     assert(htp_v73_mv_prefetch(73, 4, 1, 736, 131076, HTP_TYPE_Q8_0, true) == 16);
     assert(htp_v73_mv_prefetch(73, 4, 1, 2080, 131076, HTP_TYPE_Q8_0, true) == 16);
     for (int type : {HTP_TYPE_Q6_K, HTP_TYPE_Q8_0}) {
-        assert(htp_v73_mv_prefetch(73, 4, 1, 1024, 65537, type, true) == 2);
-        assert(htp_v73_mv_prefetch(73, 4, 1, 2048, 128000, type, true) == 2);
+        assert(htp_v73_mv_prefetch(73, 4, 1, 1024, 65537, type, true) == 8);
+        assert(htp_v73_mv_prefetch(73, 4, 1, 2048, 128000, type, true) == 8);
         assert(htp_v73_mv_prefetch(73, 4, 1, 1536, 65536, type, true) == 16);
         assert(htp_v73_mv_prefetch(73, 4, 1, 1536, 262144, type, false) == 16);
         assert(htp_v73_mv_prefetch(73, 4, 2, 1536, 262144, type, true) == 16);

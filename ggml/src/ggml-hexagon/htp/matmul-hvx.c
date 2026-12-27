@@ -426,10 +426,6 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
     const uint32_t n_prefetch = kparams->n_prefetch;
     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
 
-#if __HVX_ARCH__ == 73
-    if (htp_v73_mm_pair(th, nth, ith, mmctx, kparams)) return;
-#endif
-
     for (uint32_t widx = 0; widx < n_weights; widx++) {
         const struct htp_tensor * restrict src_w = octx->src[widx];
         const struct htp_tensor * restrict dst   = octx->dsts[widx];
@@ -2672,7 +2668,13 @@ int hvx_mm_matmul_nx(struct htp_ops_context * octx) {
         hvx_mm_prep_norm(octx, kparams, mmctx, mmctx->vtcm_act, mmctx->vtcm_act_stride, 0, act_nrows);
     }
 
-    work_queue_run(octx->ctx->hvx_queue, hvx_mm_nx_2d_tiled, mmctx, octx->n_hvx);
+    work_queue_func_t nx_task = hvx_mm_nx_2d_tiled;
+#if __HVX_ARCH__ == 73
+    if (htp_v73_mm_pair_eligible(mmctx, kparams)) {
+        nx_task = htp_v73_mm_pair_worker;
+    }
+#endif
+    work_queue_run(octx->ctx->hvx_queue, nx_task, mmctx, octx->n_hvx);
 
     return HTP_STATUS_OK;
 }
