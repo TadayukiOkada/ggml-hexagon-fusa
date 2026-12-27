@@ -161,6 +161,7 @@ def main():
     ap.add_argument("--tools", required=True, type=Path, help="HEXAGON_Tools version directory (contains Tools/)")
     ap.add_argument("--compile-commands", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--arch", default="73", help="Hexagon ISA version (e.g. 73, 75)")
     ap.add_argument("--random", type=int, default=40, help="random scales per group")
     ap.add_argument("--timeout", type=int, default=10800, help="seconds per simulator run (the full test takes over an hour)")
     ap.add_argument("--bench", action="store_true", help="also run bench-scale-f16 (cycle counts)")
@@ -186,9 +187,10 @@ def main():
     if not args.bench_only and not args.f32 and not args.tanh_f16 and not args.rope_powers and not args.gdn_out and not args.fa_mask and not args.q8_fwht and not args.q4_hmx and not args.ssm_silu:
         n = golden(out, args.random)
         print(f"golden: {n} scales", flush=True)
+    arch = args.arch.lstrip("v")
     (out / "q6ss.cfg").write_text(f"{tools}/lib/iss/qtimer.so --csr_base=0xFC900000 --irq_p=1 --freq=19200000 --cnttid=1\n{tools}/lib/iss/l2vic.so 32 0xab010000\n")
-    (out / "osam.cfg").write_text(f"{sdk}/rtos/qurt/computev73/debugger/lnx64/qurt_model.so\n")
-    runner = next((sdk / "libs/run_main_on_hexagon/ship").glob("hexagon_*_v73/run_main_on_hexagon_sim"))
+    (out / "osam.cfg").write_text(f"{sdk}/rtos/qurt/computev{arch}/debugger/lnx64/qurt_model.so\n")
+    runner = next((sdk / "libs/run_main_on_hexagon/ship").glob(f"hexagon_*_v{arch}/run_main_on_hexagon_sim"))
     if args.rope_powers:
         names = ["test-rope-powers"]
         rope_scales().tofile(out / "rope-scales.bin")
@@ -219,12 +221,12 @@ def main():
         cmd[src_idx] = str(Path(__file__).resolve().with_name(name + ".c"))
         cmd += ["-Wno-unused-function", "-Wno-unused-variable", "-Wno-format"]
         subprocess.run(cmd, cwd=cwd, check=True)
-        subprocess.run([str(tools / "bin/hexagon-clang"), "-mv73", "-shared", "-G0", "-fpic",
+        subprocess.run([str(tools / "bin/hexagon-clang"), f"-mv{arch}", "-shared", "-G0", "-fpic",
                         "-Wl,-Bsymbolic", "-Wl,--no-threads", str(obj), "-o", str(so), "-lc"], check=True)
-        cmd = [str(tools / "bin/hexagon-sim"), "-mv73na_1", "--simulated_returnval", "--usefs", str(out),
+        cmd = [str(tools / "bin/hexagon-sim"), f"-mv{arch}na_1", "--simulated_returnval", "--usefs", str(out),
                "--pmu_statsfile", str(out / (name + ".pmu.txt")), "--cosim_file", str(out / "q6ss.cfg"),
                "--l2tcm_base", "0xd800", "--rtos", str(out / "osam.cfg"),
-               str(sdk / "rtos/qurt/computev73/sdksim_bin/runelf.pbn"), "--", str(runner), "--" + str(so), "100"]
+               str(sdk / f"rtos/qurt/computev{arch}/sdksim_bin/runelf.pbn"), "--", str(runner), "--" + str(so), "100"]
         (out / (name + ".command.json")).write_text(json.dumps(cmd, indent=2))
         with (out / (name + ".log")).open("w") as log:
             subprocess.run(cmd, cwd=out, stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout, check=True)

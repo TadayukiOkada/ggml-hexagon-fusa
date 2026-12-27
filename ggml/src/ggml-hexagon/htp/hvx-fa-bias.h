@@ -27,4 +27,10 @@ static inline HVX_Vector fa_bias_load(const HVX_Vector * rows, size_t ci, const 
     return bias_f32 ? hvx_vec_f32_to_f16(rows[2 * ci], rows[2 * ci + 1]) : rows[ci];
 }
 
+// Bias of 64-lane chunk ci of a gathered row as an F32 pair (lo = lanes 0..31, hi = lanes 32..63).
+// Preserves full F32 range/precision for HTP_FA_BIAS_F32 without narrowing through F16.
+static inline HVX_VectorPair fa_bias_load_f32(const HVX_Vector * rows, size_t ci, const bool bias_f32) {
+    return bias_f32 ? Q6_W_vcombine_VV(rows[2 * ci + 1], rows[2 * ci]) : hvx_vec_f16_to_f32(rows[ci]);
+}
+
 #endif // HVX_FA_BIAS_H
