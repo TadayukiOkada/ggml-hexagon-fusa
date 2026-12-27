@@ -3879,6 +3879,13 @@ static void qk_norm_store(void * ctx, const struct dma_pipe_task * task, void * 
     uint8_t * dst = s->uctx->octx->qk_rows + (size_t) task->row * s->nb1;
     unary_rms_norm_mul_bc_compute(ctx, task, dst, src);
 }
+
+// fork: keep the 512-token prefill VTCM handoff out of line so decode RMS_NORM_MUL stays compact in I-cache.
+static __attribute__((noinline)) void unary_thread_qk_norm_run(
+        dma_queue * dma_q, struct htp_thread_trace * trace,
+        struct unary_row_pipe_state * s, void * in_buf[2]) {
+    dma_pipe_in_run(dma_q, trace, s, in_buf, unary_row_next_task, unary_row_push_in, qk_norm_store);
+}
 #endif
 
 static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -3925,8 +3932,8 @@ static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int n
     };
 
 #if __HVX_ARCH__ == 73
-    if (octx->qk_rows) {
-        dma_pipe_in_run(dma_q, th->trace, &s, in_buf, unary_row_next_task, unary_row_push_in, qk_norm_store);
+    if (__builtin_expect(octx->qk_rows != NULL, 0)) {
+        unary_thread_qk_norm_run(dma_q, th->trace, &s, in_buf);
         return;
     }
 #endif

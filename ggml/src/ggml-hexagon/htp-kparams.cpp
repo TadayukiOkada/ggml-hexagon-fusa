@@ -1548,8 +1548,7 @@ static bool htp_kparams_solve_mmnx(
     size_t hmx_scale_size,
     size_t hvx_scale_size,
     uint32_t norm_len,
-    size_t gate_elem_size,
-    bool equal_q4_pair
+    size_t gate_elem_size
 ) {
     const uint32_t n_hvx       = htp_session_n_hvx(sess);
     const uint32_t n_hmx       = htp_session_n_hmx(sess);
@@ -1600,9 +1599,7 @@ static bool htp_kparams_solve_mmnx(
         const size_t  dst_row_size  = (size_t) src0->ne[1] * sizeof(float);
         const size_t  norm_size     = norm_len ? htp_mm_fused_norm_vtcm_bytes(norm_len) : 0;
 
-        const uint32_t max_prefetch = htp_v73_mm_nx_prefetch(opt_arch, n_hvx, act_nrows, ne10,
-                equal_q4_pair && norm_len && !gate_elem_size && !hvx_scale_size && act->type == GGML_TYPE_F16 &&
-                dst->type == GGML_TYPE_F16 && htp_session_mdev_count(sess) == 1);
+        const uint32_t max_prefetch = (act_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
         uint32_t best_n_prefetch = 2;
         uint32_t few_rows_group  = (act_nrows > 1 && act_nrows <= HTP_MM_HMX_MIN_NROWS) ? HTP_MM_FEW_ROWS_GROUP : 0;
         struct htp_mm_hvx_vtcm_layout L;
@@ -7173,9 +7170,7 @@ static bool htp_kparams_solve_mm_node(
         d_for_solve.type = max_dst_type;
         const bool solved = is_id
             ? htp_kparams_solve_mmidnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
-            : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size,
-                                    n_w == 2 && tmp.inputs[0]->type == GGML_TYPE_Q4_0 && tmp.inputs[1]->type == GGML_TYPE_Q4_0 &&
-                                    tmp.inputs[0]->ne[1] == tmp.inputs[1]->ne[1]);
+            : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size);
         if (!solved) {
             return false;
         }

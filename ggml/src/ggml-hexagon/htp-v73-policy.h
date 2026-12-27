@@ -249,12 +249,13 @@ static inline int htp_v73_fa_prefill_find_chunk_size(
 }
 
 // Wide one-row projections already stream tens of KiB per weight tile.
-// Bound the prefetch footprint independently of the number of output columns.
+// Bound the prefetch footprint independently of the number of output columns
+// while keeping enough tiles in flight to hide memory latency on slower clocks.
 static inline uint32_t htp_v73_mv_prefetch(int arch, uint32_t n_hvx, int rows, int k, int64_t cols,
                                            int type, bool plain) {
     if (arch == 73 && n_hvx == 4 && rows == 1 && cols > 65536 && plain && k <= 2048) {
         if (k >= 1024 && (type == HTP_TYPE_Q6_K || type == HTP_TYPE_Q8_0)) {
-            return 2;
+            return 8;
         }
         // At K=768, four Q8_0 tiles match the throughput of eight and save 408 KiB.
         if (k >= 768 && type == HTP_TYPE_Q8_0) {
@@ -262,13 +263,6 @@ static inline uint32_t htp_v73_mv_prefetch(int arch, uint32_t n_hvx, int rows, i
         }
     }
     return rows > HTP_MM_HMX_MIN_NROWS ? 2 : HTP_MM_MAX_PREFETCH;
-}
-
-// Packed Q4_0 gate/up tiles of this width already move 18-36 KiB per DMA.
-// Two buffers let the next transfer overlap the dot product without reserving 16 tiles.
-static inline uint32_t htp_v73_mm_nx_prefetch(int arch, uint32_t n_hvx, int rows, int k, bool q4_pair) {
-    const bool compact = arch == 73 && n_hvx == 4 && rows == 1 && q4_pair && k >= 1024 && k <= 2048 && k % 64 == 0;
-    return rows > HTP_MM_HMX_MIN_NROWS || compact ? 2 : HTP_MM_MAX_PREFETCH;
 }
 
 // fork: v73 HMX 2D matmul small-M pipeline policy.

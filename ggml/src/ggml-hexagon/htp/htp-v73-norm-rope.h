@@ -12,7 +12,8 @@ static inline bool htp_v73_qk_disjoint(const struct htp_tensor * a, const struct
 // Two adjacent operations in a single batch. ROPE must read the actual
 // result tensor and replace every byte in place. Other ROPE operands
 // must not depend on this write. Keep the normal F16 rounding in unary.
-static inline size_t htp_v73_qk_bytes(const struct htp_op_desc * a, const struct htp_tensor * t,
+// Keep out of line so process_ops stays compact on single-token decode.
+static __attribute__((noinline)) size_t htp_v73_qk_bytes(const struct htp_op_desc * a, const struct htp_tensor * t,
                                      uint32_t nt, size_t available) {
     const struct htp_op_desc * b = a + 1;
     const int neox = 2;
