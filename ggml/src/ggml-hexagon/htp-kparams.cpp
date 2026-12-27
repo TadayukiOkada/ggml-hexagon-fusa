@@ -979,6 +979,7 @@ static bool htp_kparams_solve_hmx_mm(
     solve_in.f16_kernel_type    = f16_kernel_type;
     solve_in.wtype              = wtype;
     solve_in.ne00_padded        = ne00_padded;
+    solve_in.ne01               = (int) src0->ne[1];
     solve_in.ne01_padded        = ne01_padded;
     solve_in.ne11               = ne11;
     solve_in.ne11_padded        = ne11_padded;

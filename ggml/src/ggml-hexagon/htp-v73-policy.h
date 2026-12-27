@@ -293,6 +293,7 @@ struct htp_v73_mm_hmx_solve_in {
     uint8_t  f16_kernel_type;
     int      wtype;
     int      ne00_padded;
+    int      ne01;        // output width of the weight, before padding to whole tiles
     int      ne01_padded;
     int      ne11;
     int      ne11_padded;
@@ -336,8 +337,9 @@ static inline void htp_v73_mm_widen_q4(const htp_v73_mm_hmx_solve_in * in,
 
     if (in->ne00_padded > 4096) {
         // Replace 21 full tiles and a tail with 16 full tiles, only if one
-        // output staging buffer and the activation scratch both fit.
-        if (in->ne00_padded == 7680 && in->ne01_padded == 2048 && in->ne11 == 512 &&
+        // output staging buffer and the activation scratch both fit. The DSP shares the
+        // buffer on the same condition, with the width before padding.
+        if (in->ne00_padded == 7680 && in->ne01 == 2048 && in->ne11 == 512 &&
             out->n_chunk == 96 && out->act_hvx_selected == 4 && !in->is_glu &&
             !out->vtcm_bias_size && !res_in && !in->scale_size && !in->norm_size) {
             struct htp_mm_hmx_vtcm_layout L;

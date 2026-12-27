@@ -15,6 +15,66 @@ struct TestRoots {
     }
 };
 
+static ggml_tensor node(ggml_op op, ggml_type type, ggml_tensor * a, ggml_tensor * b = nullptr) {
+    ggml_tensor t{};
+    t.op = op;
+    t.type = type;
+    t.src[0] = a;
+    t.src[1] = b;
+    t.ne[0] = 4096;
+    t.ne[1] = 2;
+    t.ne[2] = t.ne[3] = 1;
+    return t;
+}
+
+// leaf -> REPEAT -> CONT or ABS -> SCALE -> CAST(I32): F16 must not store any tensor on the way, also
+// without the SCALE, or when a graph split hides the cast. Float branches can still use F16.
+static void test_index_path() {
+    const float params[] = {-1.f, 4095.f};
+    for (auto op : {HTP_OP_CPY, HTP_OP_UNARY_ABS, HTP_OP_UNARY_NEG})
+    for (bool with_scale : {true, false}) {
+        for (bool split : {false, true}) {
+            ggml_tensor leaf = node(GGML_OP_NONE, GGML_TYPE_F32, nullptr);
+            ggml_tensor rep  = node(GGML_OP_REPEAT, GGML_TYPE_F32, &leaf);
+            ggml_tensor copy = node(op == HTP_OP_CPY ? GGML_OP_CONT : GGML_OP_UNARY, GGML_TYPE_F32, &rep);
+            ggml_tensor rev  = node(GGML_OP_SCALE, GGML_TYPE_F32, &copy);
+            ggml_tensor ids  = node(GGML_OP_CPY, GGML_TYPE_I32, with_scale ? &rev : &copy);
+            ggml_tensor act  = node(GGML_OP_REPEAT, GGML_TYPE_F32, &leaf);
+            ggml_tensor exp  = node(GGML_OP_UNARY, GGML_TYPE_F32, &act);
+            memcpy(rev.op_params, params, sizeof(params));
+            std::vector<htp_opnode> nodes;
+            nodes.emplace_back(HTP_OP_REPEAT, &rep);
+            nodes.emplace_back(op, &copy);
+            if (with_scale) nodes.emplace_back(HTP_OP_SCALE, &rev);
+            if (!split) nodes.emplace_back(HTP_OP_CPY, &ids);
+            nodes.emplace_back(HTP_OP_REPEAT, &act);
+            nodes.emplace_back(HTP_OP_UNARY_EXP, &exp);
+            htp_v73_mark_index_scales(nodes, true);
+            TestRoots roots{{&leaf, &rep, &copy, &rev, &act, &exp}};
+            std::vector<uint8_t> safe(roots.tensors.size(), 1);
+            htp_v73_lower_block_int_roots(roots.tensors, roots, nodes, safe);
+            const bool traced = with_scale || !split;
+            assert(safe[1] == !traced && safe[2] == !traced && safe[3] == !with_scale);
+            assert(safe[4] && safe[5]);
+        }
+    }
+
+    // An index SCALE of an activation: block its input, not the operands of the sum before it.
+    ggml_tensor a = node(GGML_OP_MUL_MAT, GGML_TYPE_F32, nullptr), b = a;
+    ggml_tensor sum = node(GGML_OP_ADD, GGML_TYPE_F32, &a, &b);
+    ggml_tensor inv = node(GGML_OP_SCALE, GGML_TYPE_F32, &sum);
+    const float one_minus[] = {-1.f, 1.f};
+    memcpy(inv.op_params, one_minus, sizeof(one_minus));
+    std::vector<htp_opnode> nodes;
+    nodes.emplace_back(HTP_OP_ADD, &sum);
+    nodes.emplace_back(HTP_OP_SCALE, &inv);
+    htp_v73_mark_index_scales(nodes, true);
+    TestRoots roots{{&a, &b, &sum, &inv}};
+    std::vector<uint8_t> safe(roots.tensors.size(), 1);
+    htp_v73_lower_block_int_roots(roots.tensors, roots, nodes, safe);
+    assert(safe[0] && safe[1] && !safe[2] && !safe[3]);
+}
+
 int main() {
     ggml_tensor x{}, y{}, v{}, cast{}, other{}, ramp{}, order{}, i{};
     x.type = y.type = v.type = other.type = ramp.type = order.type = GGML_TYPE_F32;
@@ -116,6 +176,18 @@ int main() {
     x.op = GGML_OP_UNARY;
     assert(!marked(3.f, -7.f, true));
     x.op = GGML_OP_NONE;
+    // 2x - 1 on the pixels of an image (Gemma 4 vision) must keep the vector SCALE.
+    x.ne[0] = 624;
+    x.ne[1] = 432;
+    x.ne[2] = 3;
+    assert(!marked(2.f, -1.f, true) && !marked(2.f, -1.f, false));
+    // Several short rows of indices from another split keep the exact SCALE.
+    x.ne[0] = 257;
+    x.ne[1] = 2;
+    x.ne[2] = 1;
+    assert(marked(-2.f, 15.f, true) && !marked(-2.f, 15.f, false));
+    x.ne[0] = 4097;
+    x.ne[1] = 1;
     {
         ggml_tensor input = x, sum = x, c = x, z = x;
         c.type = GGML_TYPE_I32;
@@ -171,5 +243,6 @@ int main() {
     safe.assign(4, 1);
     htp_v73_lower_block_int_roots(split.tensors, split, nodes, safe);
     assert(!safe[0] && !safe[1] && !safe[2] && !safe[3]);
+    test_index_path();
     return 0;
 }

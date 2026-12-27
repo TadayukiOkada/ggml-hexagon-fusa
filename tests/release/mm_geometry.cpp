@@ -18,7 +18,8 @@ static htp_v73_mm_hmx_solve_in shape(int m, int k, int n) {
     in.init_kernel_type = HTP_MM_KERNEL_HMX_W8A8_2D;
     in.wtype = HTP_TYPE_Q4_0;
     in.ne00_padded = k;
-    in.ne01_padded = n;
+    in.ne01 = n;
+    in.ne01_padded = (n + 31) / 32 * 32;
     in.ne11 = in.ne11_padded = m;
     in.n_hvx = 4;
     in.aligned_tile_size = htp_tensor_get_tile_padded_size(in.wtype);
@@ -27,10 +28,15 @@ static htp_v73_mm_hmx_solve_in shape(int m, int k, int n) {
     return in;
 }
 
-static htp_v73_mm_hmx_solve_out solve(const htp_v73_mm_hmx_solve_in & in) {
+static htp_v73_mm_hmx_solve_out solve_any(const htp_v73_mm_hmx_solve_in & in) {
     htp_v73_mm_hmx_solve_out out = {};
     const bool solved = htp_v73_mm_hmx_solve(&in, &out);
     assert(solved);
+    return out;
+}
+
+static htp_v73_mm_hmx_solve_out solve(const htp_v73_mm_hmx_solve_in & in) {
+    const htp_v73_mm_hmx_solve_out out = solve_any(in);
     assert(out.pipeline && out.m_chunk == (size_t) in.ne11);
     assert(out.vtcm_size <= in.vtcm_budget);
     const size_t res_in = in.bias_is_2d ? in.bias_elem_size : 0;
@@ -87,6 +93,22 @@ static void test_mv_prefetch() {
 // The wider tile must use one output slot. Check both the host's accounting
 // and the DSP's reconstruction with the exact budget and one byte less.
 static void test_shared_down_output() {
+    // Widths that only reach 2048 after padding must fit without the shared slot, because the
+    // DSP (htp/matmul-hmx-w8a8.c) shares it for the unpadded width 2048 alone.
+    for (int n : {2016, 2017, 2047, 2048, 2049}) {
+        const auto s = shape(512, 7680, n);
+        const auto o = solve_any(s);
+        assert(o.n_chunk == (n == 2048 ? 128u : 96u));
+        htp_mm_hmx_vtcm_layout dsp = {};
+        htp_mm_hmx_vtcm_layout_build_ex_scaled(&dsp, o.kernel_type, s.wtype, s.ne00_padded, o.m_chunk, o.n_chunk,
+                1, o.pipeline, o.act_hvx_selected, s.aligned_tile_size, 0, 0, 0, s.res_out_elem_size, 0);
+        if (n == 2048 && dsp.off_res_out[1] == o.vtcm_size) {
+            const bool shared = htp_v73_w8a8_share_output(&dsp, s.ne00_padded, o.act_hvx_selected);
+            assert(shared);
+        }
+        assert(dsp.total_bytes == o.vtcm_size && dsp.total_bytes <= s.vtcm_budget);
+    }
+
     auto in = shape(512, 7680, 2048);
     htp_v73_mm_hmx_solve_out wide = {};
     const bool wide_ok = htp_v73_mm_hmx_solve(&in, &wide);
@@ -170,7 +192,7 @@ int main() {
             case 6: s.res_out_elem_size = 4; break;
             case 7: s.ne11 = 511; break;
             case 8: s.ne00_padded = 2016; break;
-            case 9: s.ne01_padded = 2016; break;
+            case 9: s.ne01 = s.ne01_padded = 2016; break;
         }
         unchanged(s);
     }

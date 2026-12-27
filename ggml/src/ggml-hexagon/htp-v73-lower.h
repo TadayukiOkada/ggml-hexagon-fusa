@@ -28,14 +28,17 @@ static inline bool htp_v73_split_index_scale(const htp_opnode & node, bool pre_v
         std::trunc(bias) != bias) {
         return false;
     }
+    const bool vec = x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1;
     // A copied split input is a leaf. Only broaden the QF32 fallback to
-    // non-unit strides there, not on arbitrary intermediate activations.
-    if (pre_v79 && bias != 0 && (std::abs(scale) == 1 || htp_tensor_root(x)->op == GGML_OP_NONE)) {
+    // non-unit strides for index lists there: not on arbitrary intermediate
+    // activations, nor on images (2x - 1 on pixels), where it runs in scalar code.
+    const bool index_leaf = htp_tensor_root(x)->op == GGML_OP_NONE &&
+                            (vec || x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3] <= 16384);
+    if (pre_v79 && bias != 0 && (std::abs(scale) == 1 || index_leaf)) {
         return true;
     }
     // A reverse ramp with an integer stride must also survive F16 lowering.
-    return x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
-           scale < 0 && bias == -scale * (float) (x->ne[0] - 1);
+    return vec && scale < 0 && bias == -scale * (float) (x->ne[0] - 1);
 }
 
 static inline bool htp_v73_lower_propagates_int(uint32_t opcode, size_t inp_idx) {
@@ -48,6 +51,8 @@ static inline bool htp_v73_lower_propagates_int(uint32_t opcode, size_t inp_idx)
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_CUMSUM:
+        case HTP_OP_UNARY_ABS:
+        case HTP_OP_UNARY_NEG:
             return inp_idx == 0;
         case HTP_OP_CONCAT:
             return inp_idx <= 1;
@@ -162,15 +167,41 @@ static inline void htp_v73_lower_block_int_roots(
         }
     }
 
-    // The input and output of an index SCALE must both survive as F32, even if
-    // the original integer producer was in a different scheduler split.
-    for (const htp_opnode & node : nodes) {
-        if (node.opcode == HTP_OP_SCALE && node.params[HTP_SCALE_PARAM_INDEX]) {
-            const int src = root_map.find(htp_tensor_root(node.src0()));
-            const int dst = root_map.find(htp_tensor_root(node.dst()));
-            // Only propagate from the output. The input can also feed unrelated float branches.
-            if (src >= 0) root_safe_class[(size_t) src] = 0;
-            if (dst >= 0) int_root[(size_t) dst] = 1;
+    // Every F32 tensor on the way to an integer cast must keep its integers, even if the original
+    // producer was in a different scheduler split. Only block these tensors: they can also feed
+    // unrelated float branches. An index SCALE hides its cast in a later split, so trace back from
+    // it too, but only through ops that move data: its input can also be a float activation.
+    std::unordered_set<const ggml_tensor *> to_cast, to_scale;
+    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+        const htp_opnode & node = *it;
+        const ggml_tensor * dst = node.outputs.empty() ? nullptr : node.dst();
+        if (!dst) {
+            continue;
+        }
+        const ggml_tensor * out = htp_tensor_root(dst);
+        const bool scale = node.opcode == HTP_OP_SCALE && node.params[HTP_SCALE_PARAM_INDEX];
+        const bool cast  = (node.opcode == HTP_OP_CPY && htp_v73_lower_is_int_type(dst->type)) ||
+                           (!to_cast.empty() && to_cast.count(out));
+        const bool moved = scale || (!to_scale.empty() && to_scale.count(out));
+        for (size_t i = 0; (cast || moved) && i < node.inputs.size(); ++i) {
+            const ggml_tensor * input = node.inputs[i];
+            if (!input || input->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const bool moves = htp_v73_lower_propagates_int(node.opcode, i);
+            const ggml_tensor * root = htp_tensor_root(input);
+            if (cast && (moves || htp_v73_lower_propagates_all_int(node.opcode))) to_cast.insert(root);
+            if (moved && moves) to_scale.insert(root);
+        }
+        if (scale) {
+            const int rid = root_map.find(out);
+            if (rid >= 0) int_root[(size_t) rid] = 1;
+        }
+    }
+    for (const auto * traced : {&to_cast, &to_scale}) {
+        for (const ggml_tensor * root : *traced) {
+            const int rid = root_map.find(root);
+            if (rid >= 0) root_safe_class[(size_t) rid] = 0;
         }
     }
 
