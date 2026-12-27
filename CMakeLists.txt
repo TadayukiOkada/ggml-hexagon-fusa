@@ -46,17 +46,17 @@ function(ggml_add_backend_library backend)
     add_dependencies(ggml ${backend})
     install(TARGETS ${backend} LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-    # g++ before 13 has no _Float16 in C++; __fp16 is the same IEEE half.
+    # g++ before 13 has no _Float16 in C++, and g++ has no __fp16 on x86: both are the same IEEE half.
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("int main() { return sizeof(_Float16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FLOAT16)
-    if (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16)
-        check_cxx_source_compiles("int main() { return sizeof(__fp16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FP16)
-        if (GGML_HEXAGON_HAVE_CXX_FP16)
-            target_compile_definitions(${backend} PRIVATE _Float16=__fp16)
-        else()
-            # size-only fallback: __fp16 appears only inside sizeof in host-included DSP headers
-            target_compile_definitions(${backend} PRIVATE _Float16=uint16_t __fp16=uint16_t)
-        endif()
+    check_cxx_source_compiles("int main() { return sizeof(__fp16) == 2 ? 0 : 1; }" GGML_HEXAGON_HAVE_CXX_FP16)
+    if (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16 AND NOT GGML_HEXAGON_HAVE_CXX_FP16)
+        # size-only fallback: __fp16 appears only inside sizeof in host-included DSP headers
+        target_compile_definitions(${backend} PRIVATE _Float16=uint16_t __fp16=uint16_t)
+    elseif (NOT GGML_HEXAGON_HAVE_CXX_FLOAT16)
+        target_compile_definitions(${backend} PRIVATE _Float16=__fp16)
+    elseif (NOT GGML_HEXAGON_HAVE_CXX_FP16)
+        target_compile_definitions(${backend} PRIVATE __fp16=_Float16)
     endif()
 endfunction()
 
