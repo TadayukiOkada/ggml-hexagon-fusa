@@ -127,7 +127,7 @@ logs it (`ggml-hex: HTP0 build ...`).
 
 - `test-backend-ops-hex` is upstream `test-backend-ops` with `tests/patches/*.patch`
   applied at configure time (extra cases for this backend).
-- `scripts/device-tests.sh <package> <out> [--ops] [--long] [--leak] [--rows] [--bench MODEL]`
+- `scripts/device-tests.sh <package> <out> [--ops] [--long] [--leak] [--rows] [--split] [--bench MODEL]`
   runs on the target: per-op tests against the CPU, the long single ops with
   `GGML_HEXAGON_PROFILE=1`, the tensor metadata check, the check that a row of a
   2 to 4 row matmul has the bits of the row computed alone, and `llama-bench`.
@@ -135,12 +135,13 @@ logs it (`ggml-hex: HTP0 build ...`).
   DSP session. It compares every byte with the whole-matrix packer at row
   and chunk boundaries, including partial tiles and multi-slice weights.
   It checks which packing path ran and unpacks lossless test inputs.
-  On native Linux, build with `-DGGML_HEXAGON_STUB=ON -DLLAMA_BUILD_TESTS=ON`
+  On native Linux, build with `-DGGML_HEXAGON_STUB=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON`
   and run `ctest --test-dir <build> -R '^hexagon-repack'`. The failure test
   checks scratch allocation, each worker launch, and backend `graph_optimize` /
   `graph_compute` OOM recovery in a separate test executable.
 - Run `test-hexagon-split-state`, `test-hexagon-split-norm`,
-  `test-hexagon-index-split`, and `test-hexagon-profile` on the target.
+  `test-hexagon-index-split`, and `test-hexagon-profile` on the target
+  (`scripts/device-tests.sh --split`, which also runs `test-hexagon-repack`).
   They split graphs at evaluation callbacks and check the tensors read after
   each split, index-scale lowering across splits, and asynchronous profile label
   stability. The state test covers shared and private views of normalization

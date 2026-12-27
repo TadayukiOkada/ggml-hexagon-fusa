@@ -286,7 +286,9 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
         fill(weight, 1.0f);
     }
     fill(shared, -3.0f);
-    boundary b {pre_v ? pre_v : (separate_copy ? copy : result)};
+    // After the K norm, so that both norms and the V view are in the first segment and the
+    // fusion has to decide on the readers it cannot see.
+    boundary b {separate_copy ? copy : result};
     auto sched = make_scheduler(htp, cpu, split, b);
     std::fprintf(stderr, "CASE_BEGIN path=%d split=%d mark=%d\n", int(test), split, mark);
     std::fflush(stderr);

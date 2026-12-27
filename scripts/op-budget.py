@@ -35,7 +35,9 @@ from collections import defaultdict
 LINE = re.compile(
     r"(?P<dev>HTP\d+(?::\d+)?) profile-op (?P<op>[A-Z_0-9+]+)\|(?P<fields>.*)\|usec (?P<usec>\d+) cycles (?P<cycles>\d+)"
 )
-YIELDS = re.compile(r" yields (\d+)\s*$")
+YIELDS = re.compile(r" yields (\d+)(?=\s|$)")
+# Records of concurrent sessions can end up on one line.
+RECORD = re.compile(r"(?=HTP\d+(?::\d+)? profile-(?:op|resource)\b)")
 RESOURCE = re.compile(
     r"(?P<dev>HTP\d+(?::\d+)?) profile-resource session response-max-us (?P<response>\d+) "
     r"requests (?P<requests>\d+) pending-us (?P<pending>\d+) hold-max-us \d+ releases \d+\b"
@@ -67,20 +69,24 @@ YIELDING = ["CONT", "CPY", "FENCE_WAIT", "FLASH_ATTN_EXT", "IM2COL", "CONV_2D_DW
 
 def parse(stream, groups, yields, resources=None, path="stdin"):
     ok = True
-    for number, line in enumerate(stream, 1):
-        if resources is not None and "profile-resource" in line:
-            matches = list(RESOURCE.finditer(line))
-            if not matches or len(matches) != line.count("profile-resource"):
+    records = ((number, line, rec) for number, line in enumerate(stream, 1) for rec in RECORD.split(line))
+    for number, line, rec in records:
+        if resources is not None and "profile-resource" in rec:
+            r = RESOURCE.match(rec)
+            if not r or rec.count("profile-resource") != 1:
                 print(f"!! {path}:{number}: malformed profile-resource line")
                 ok = False
             # Session counters are repeated at every batch. Pending age can later drop to zero.
-            for r in matches:
+            if r:
                 dev = r["dev"]
                 prior = resources.get(dev, (0, 0, 0))
                 values = (int(r["requests"]), int(r["response"]), int(r["pending"]))
                 resources[dev] = tuple(map(max, prior, values))
             continue
-        m = LINE.search(line)
+        m = LINE.match(rec)
+        if not m and resources is not None and "profile-op " in rec and "profile-resource" in line:
+            print(f"!! {path}:{number}: malformed profile-op record next to a profile-resource record")
+            ok = False
         if not m or m["op"] == "OPBATCH":
             continue
         if resources is not None:
@@ -90,7 +96,7 @@ def parse(stream, groups, yields, resources=None, path="stdin"):
         types = fields[2] if len(fields) > 2 else ""
         key = (m["dev"], m["op"], dims, types, tag(m["op"], fields, dims))
         groups[key].append(int(m["usec"]))
-        y = YIELDS.search(line)
+        y = YIELDS.search(rec, m.end())
         if y:
             yields[key] += int(y[1])
     return ok

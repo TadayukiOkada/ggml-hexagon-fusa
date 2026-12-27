@@ -73,6 +73,16 @@ class OpBudgetYieldsTest(unittest.TestCase):
             self.assertIn("stdin:2: malformed profile-resource", r.stdout)
             self.assertIn("HTP1: over budget", r.stdout)
             self.assertIn("FLASH_ATTN_EXT", r.stdout)
+        # Nor may a resource record hide an op on the same line, in either order.
+        op = MM.format(usec=60000, tail=" yields 0").replace("MUL_MAT|", "SSM_CONV|").rstrip("\n")
+        res = ok.rstrip("\n")
+        for text in (f"{op} {res}\n", f"{res} {op}\n", f"{op} {res} {op}\n"):
+            r = run(text, "--fail", "--response-budget-ms", "25")
+            self.assertEqual(r.returncode, 1, text + r.stdout)
+            self.assertRegex(r.stdout, r"!!.*SSM_CONV")
+        r = run(op[:op.index("|usec")] + " " + res + "\n" + self.LONG_FA, "--fail", "--response-budget-ms", "25")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("malformed profile-op", r.stdout)
         # Concatenated resource records on one line must not hide a trailing violation or truncation.
         merged = ok.rstrip("\n") + " " + late
         r = run(merged + self.LONG_FA, "--fail", "--response-budget-ms", "25")

@@ -5,8 +5,8 @@
                   have exactly one result row with a pass count; every failing case must match
                   tests/known-failures.txt (op, case regex, largest error); an op that fails without
                   a list of failing cases (crash, timeout, signal) fails. The --rows result
-                  (test-hexagon-mm-rows) must be there and pass; --leak in the same summary must
-                  pass. An empty or partial summary fails. The op times of test_*.log
+                  (test-hexagon-mm-rows) must be there and pass; --leak and --split in the same summary
+                  must pass. An empty or partial summary fails. The op times of test_*.log
                   (GGML_HEXAGON_PROFILE) must stay within the op budget (scripts/op-budget.py --fail),
                   except the groups in tests/known-over-budget.txt (--known-budget).
   --long DIR      device-tests.sh --long output: every long step rc=0 with a log that has profile
@@ -51,6 +51,9 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RC = re.compile(r"\brc=(-?\d+)\b")
+
+# device-tests.sh --split
+SPLIT_TESTS = ("split-state", "split-norm", "index-split", "profile", "repack")
 
 # Result lines of one compare-packages.sh step, per package version run (old and new, or new
 # only), plus lines for the new package only.
@@ -155,7 +158,7 @@ def check_ops(d, known, out, known_budget=()):
     if not os.path.isfile(summary):
         out.fail(f"ops: no {summary}")
         return
-    rows = [l.rstrip("\n") for l in read_lines(summary) if l.startswith(("test ", "metadata ", "mm-rows "))]
+    rows = [l.rstrip("\n") for l in read_lines(summary) if l.startswith(("test ", "metadata ", "mm-rows ", "split "))]
     ops_txt = os.path.join(d, "ops.txt")
     expected = [l.strip() for l in read_lines(ops_txt)] if os.path.isfile(ops_txt) else []
     expected = [o for o in expected if o]
@@ -166,9 +169,12 @@ def check_ops(d, known, out, known_budget=()):
         out.fail("ops: no mm-rows result (device-tests.sh --rows)")
     elif len(mm_rows) > 1:
         out.fail(f"ops: {len(mm_rows)} mm-rows results (mixed runs in one directory?)")
+    split = [row.split()[1] for row in rows if row.startswith("split ")]
+    if split and sorted(split) != sorted(SPLIT_TESTS):
+        out.fail(f"ops: graph-split results {' '.join(split)}, expected {' '.join(SPLIT_TESTS)} once each")
     seen = {}
     for row in rows:
-        if row.startswith(("metadata ", "mm-rows ")):
+        if row.startswith(("metadata ", "mm-rows ", "split ")):
             if rc_of(row) != 0 or (row.startswith("mm-rows ") and not re.search(r"\bPASS\b", row)):
                 out.fail(f"ops: {row.strip()}")
             continue

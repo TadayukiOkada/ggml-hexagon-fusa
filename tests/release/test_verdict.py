@@ -198,6 +198,15 @@ class VerdictTest(unittest.TestCase):
             self.assertEqual(self.run_verdict("--ops", self.ops_dir(rows, mm_rows=mm_rows)), want, self.output)
         self.assertIn("no mm-rows result", self.output)
 
+    def test_ops_split_result(self):
+        ops = ["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed"]
+        names = ["split-state", "split-norm", "index-split", "profile", "repack"]
+        full = [f"split {n} rc=0" for n in names]
+        for split, want in ((full, PASS), ([], PASS), (full[:4] + ["split repack rc=1"], FAIL), (full[:1], FAIL),
+                            (full[:1] * 5, FAIL), (full + full[:1], FAIL)):
+            d = self.ops_dir(ops + split)
+            self.assertEqual(self.run_verdict("--ops", d), want, self.output)
+
     def test_ops_metadata_fail(self):
         d = self.ops_dir(["test ADD rc=0 10/10 tests passed", "test SUB rc=0 4/4 tests passed", "metadata rc=1 grew"])
         self.assertEqual(self.run_verdict("--ops", d), FAIL, self.output)

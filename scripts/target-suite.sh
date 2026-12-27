@@ -85,7 +85,7 @@ echo "suite $mode new=$(head -1 "$new/BUILD_INFO.txt") old=$([ "$old" = - ] && e
 for g in $groups; do
     case $g in
     ops)
-        probe=0 run ops ops sh "$here/device-tests.sh" "$new" "$out/ops" --ops --rows
+        probe=0 run ops ops sh "$here/device-tests.sh" "$new" "$out/ops" --ops --rows --split
         if [ -f "$here/verdict.py" ] && command -v python3 >/dev/null 2>&1; then
             kargs=""
             for f in "$here/known-failures.txt" "$here/../tests/known-failures.txt"; do
@@ -103,6 +103,10 @@ for g in $groups; do
         # also on a target without python3, where nothing else reads the result before the next group
         grep -q '^mm-rows rc=0 PASS' "$out/ops/summary.txt" || {
             echo "STOP ops: mm-rows failed $(now)" >> "$steps"
+            exit 1
+        }
+        [ "$(grep -c '^split .* rc=0$' "$out/ops/summary.txt")" -eq 5 ] || {
+            echo "STOP ops: a graph-split test failed $(now)" >> "$steps"
             exit 1
         } ;;
     long)
