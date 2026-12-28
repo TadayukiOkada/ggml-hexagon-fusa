@@ -19,6 +19,7 @@ set(HEXAGON_HOST_SOURCES
     htp-repack.cpp
     htp-repack.h
     htp-fusa-repack.h
+    htp-fusa-mmap.h
     htp-drv.h
     ../../include/ggml-hexagon.h)
 

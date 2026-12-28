@@ -219,6 +219,7 @@ fi
 lic=$out/licenses; mkdir -p "$lic"
 cp "$top/LICENSE" "$lic/LICENSE"
 cp "$top/llama.cpp/LICENSE" "$lic/llama.cpp-LICENSE"
+cp "$top/licenses/GenieX-LICENSE" "$lic/GenieX-LICENSE" # parts of the host library and the skels
 for f in "$top"/llama.cpp/licenses/*; do [ -f "$f" ] && cp "$f" "$lic/llama.cpp-$(basename "$f")"; done
 if [ $with_asr -eq 1 ]; then
     for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do cp "$top/NeMo-Speech.cpp/$f" "$lic/NeMo-Speech.cpp-$f"; done

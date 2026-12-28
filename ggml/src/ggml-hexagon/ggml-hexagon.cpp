@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -538,6 +539,9 @@ struct ggml_hexagon_shared_buffer {
     ggml_hexagon_session *                     sess;
     std::shared_ptr<ggml_hexagon_rpcmem_block> mem;
     bool     mapped;
+    // fork: retry just the unfinished release before the next submission.
+    enum class release_stage { NONE, DSP, RPC };
+    release_stage pending_release = release_stage::NONE;
     bool     pinned;
     bool     extended;
 
@@ -565,12 +569,16 @@ struct ggml_hexagon_shared_buffer {
         }
 
         if (err != 0) {
-            GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
-                    sess->domain_id, size(), fd(), (unsigned) err);
+            const int errno_ = errno;
+            GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x errno %d\n",
+                    sess->c_name(), sess->domain_id, size(), fd(), (unsigned) err, errno_);
             if (!this->pinned) {
                 GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space, try --no-host\n", sess->c_name());
             }
-            throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
+            char msg[160];
+            snprintf(msg, sizeof(msg), "ggml-hex: %s fastrpc_mmap failed : size %zu error 0x%08x errno %d (%s)",
+                    sess->c_name(), size(), (unsigned) err, errno_, strerror(errno_));
+            throw std::runtime_error(msg);
         }
 
         HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u\n",
@@ -579,22 +587,45 @@ struct ggml_hexagon_shared_buffer {
         this->mapped = true;
     }
 
-    void unmap() {
+    void unmap(bool for_remap = false) {
         if (!this->mapped) return;
 
-        if (!this->pinned && mem) {
+        // fork: release is best effort in the destructor. After htp_iface_stop the
+        // DSP always refuses it, so only a remap reports an error. Recovery must
+        // never register the same fd again until both sides have released it.
+        auto check = [&](release_stage stage, const char * api, int err) {
+            if (!err) return;
+            char msg[160];
+            snprintf(msg, sizeof(msg), "ggml-hex: %s %s failed : domain_id %d fd %d error 0x%08x",
+                     c_name(), api, sess->domain_id, fd(), (unsigned) err);
+            if (!for_remap) {
+                HEX_VERBOSE("%s\n", msg);
+                return;
+            }
+            GGML_LOG_ERROR("%s\n", msg);
+            pending_release = stage;
+            throw std::runtime_error(msg);
+        };
+
+        if (!this->pinned && mem && pending_release != release_stage::RPC) {
             // HTP might still hold a reference, tell it drop it
-            htp_iface_munmap(sess->handle, fd());
+            check(release_stage::DSP, "htp_iface_munmap", htp_iface_munmap(sess->handle, fd()));
         }
 
         if (mem) {
-            fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
+            check(release_stage::RPC, "fastrpc_munmap", fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size()));
         }
 
         HEX_VERBOSE("ggml-hex: %s unmapped buffer: base %p size %zu fd %d\n", sess->c_name(),
                 (void *) base(), size(), fd());
 
         this->mapped = false;
+        pending_release = release_stage::NONE;
+    }
+
+    bool prepare_mapping() {
+        if (pending_release != release_stage::NONE) unmap(true);
+        return !mapped;
     }
 
     void alloc(size_t size) {
@@ -1123,7 +1154,7 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
     }
 }
 
-static size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     return 128;  // HVX alignment
     GGML_UNUSED(buft);
 }
@@ -1515,7 +1546,10 @@ struct ggml_hexagon_opbatch {
 
     bool         last_op_fusable;
 
+    bool         has_allreduce; // fork: preflight all participants before dispatch
+
     void reset() {
+        has_allreduce = false;
         n_bufs = 0;
         n_tens = 0;
         n_ops  = 0;
@@ -2044,6 +2078,9 @@ struct ggml_hexagon_opqueue {
     }
 };
 
+// fork: recovery needs both the session and the batch definitions.
+#include "htp-fusa-mmap.h"
+
 void ggml_hexagon_session::flush_peers() {
     auto vpeers = std::move(virt_peers);
     virt_peers.clear();
@@ -2063,7 +2100,15 @@ void ggml_hexagon_session::flush_peers() {
 }
 
 void ggml_hexagon_session::flush_async() {
-    flush_peers();
+    if (op_batch->has_allreduce) {
+        htp_prepare_collective(this);
+    }
+    try {
+        flush_peers();
+    } catch (...) {
+        htp_drop_batch(this); // fork: its inputs are lost and the other peers are forgotten
+        throw;
+    }
     flush_batch();
 }
 
@@ -2339,7 +2384,12 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     if (op_batch->n_ops < min_ops) { return; }
 
     op_batch->sort_buffers();
-    this->mmap_buffers();
+    try {
+        this->mmap_buffers();
+    } catch (...) {
+        htp_drop_batch(this);
+        throw;
+    }
 
     htp_opbatch_req req {};
     dspqueue_buffer dbuf{};
@@ -2543,17 +2593,18 @@ void ggml_hexagon_session::enqueue_allreduce(
         ar_node.kparams<htp_allreduce_kernel_params>());
 
     this->enqueue_op(ar_node, /*fusable=*/ true);
+    op_batch->has_allreduce = true;
 }
 
 void ggml_hexagon_session::mmap_buffers() {
     auto collect_session = [](ggml_hexagon_session * sess, std::unordered_set<ggml_hexagon_shared_buffer *> & unmapped) {
         for (auto * sbuf : sess->buffers) {
-            if (!sbuf->mapped) {
+            if (sbuf->prepare_mapping()) {
                 unmapped.insert(sbuf);
             }
         }
         for (auto & [fd, clone] : sess->cloned_buffers) {
-            if (!clone->mapped) {
+            if (clone->prepare_mapping()) {
                 unmapped.insert(clone.get());
             }
         }
@@ -2567,18 +2618,7 @@ void ggml_hexagon_session::mmap_buffers() {
 
     if (!unmapped.empty()) {
         std::vector<ggml_hexagon_shared_buffer *> sorted(unmapped.begin(), unmapped.end());
-        std::sort(sorted.begin(), sorted.end(), [](const auto * a, const auto * b) {
-            if (a->size() != b->size()) {
-                return a->size() > b->size();
-            }
-            if (a->fd() != b->fd()) {
-                return a->fd() < b->fd();
-            }
-            return a->sess->domain_id < b->sess->domain_id;
-        });
-        for (auto * sbuf : sorted) {
-            sbuf->mmap();
-        }
+        htp_map_largest_first(this, sorted);
     }
 }
 
@@ -3679,10 +3719,10 @@ static void ggml_backend_hexagon_event_record(ggml_backend_t backend, ggml_backe
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
     auto hex_event = static_cast<ggml_hexagon_event *>(event->context);
 
+    const uint32_t seq = sess->next_fence_seq();
+    sess->enqueue_fence(&hex_event->fence_tensor, seq, /* wait = */ false);
     hex_event->sess = sess;
-    hex_event->seq  = sess->next_fence_seq();
-
-    sess->enqueue_fence(&hex_event->fence_tensor, hex_event->seq, /* wait = */ false);
+    hex_event->seq = seq;
 
     HEX_VERBOSE("ggml-hex: %s event-record : event %p seq 0x%x fence %p\n",
                 sess->c_name(), (void *)hex_event, hex_event->seq, (void *)hex_event->fence_slot);
@@ -4107,6 +4147,9 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
         data_tensors[i] = tensors[i];
         sync_tensors[i] = &comm_ctx->fence_tensors[i];
     }
+
+    // fork: make room on every rank before publishing the first barrier.
+    htp_reserve_collective(comm_ctx->backends, data_tensors, sync_tensors);
 
     for (size_t r = 0; r < n_backends; r++) {
         auto sess = static_cast<ggml_hexagon_session *>(comm_ctx->backends[r]->context);
