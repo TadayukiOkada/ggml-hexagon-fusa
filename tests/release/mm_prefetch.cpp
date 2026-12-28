@@ -24,6 +24,7 @@ size_t ggml_type_size(ggml_type type) {
 }
 
 // A pre-tiled weight never needs buffer classification or repacking.
+size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t) { std::abort(); }
 bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t) { std::abort(); }
 ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { std::abort(); }
 bool ggml_is_contiguous(const ggml_tensor *) { std::abort(); }
