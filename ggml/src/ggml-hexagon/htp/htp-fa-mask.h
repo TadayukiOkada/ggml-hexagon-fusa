@@ -1,5 +1,6 @@
 #pragma once
 
+#include <float.h>
 #include <stdlib.h>
 #include <qurt_memory.h>
 #include "flash-attn-ops.h"
@@ -109,16 +110,14 @@ static inline bool htp_fa_f16_sat(uint16_t bits) {
     return (bits >= 0xfbfd && bits <= 0xfbfe) || (bits >= 0x7bfe && bits <= 0x7bff);
 }
 
-// True when a previously populated row's F32 running maximum left the safe F16 interior.
-// Excludes the -65504 (-0xfbff) hidden-only sentinel that fully masked blocks can leave in m_prev.
-static inline bool htp_fa_f32_oob(float m_prev, float l_prev) {
-    return l_prev != 0.0f && m_prev != -65504.0f && (m_prev <= -65440.0f || m_prev >= 65472.0f);
-}
-
-// An F32 bias can erase score differences well inside the half range. Keep the
-// maximum in F32 across all blocks and narrow only the centered differences.
+// F32 indexed bias always keeps the maximum in F32 across blocks.
 static inline bool htp_fa_needs_recenter(bool bias_f32, uint16_t row_max, float m_prev, float l_prev) {
-    return bias_f32 || htp_fa_f16_sat(row_max) || htp_fa_f32_oob(m_prev, l_prev);
+    // -65504 can be a real F32 maximum. If the next block is entirely
+    // hidden, subtracting it from the half sentinel would give exp2(0).
+    // A visible, non-saturated block always dominates that sentinel.
+    return bias_f32 || htp_fa_f16_sat(row_max) ||
+           (l_prev != 0.0f && (m_prev <= -65440.0f || m_prev >= 65472.0f) &&
+            (m_prev != -65504.0f || row_max == 0xfbff));
 }
 
 // Expand a 64-lane F16 predicate into two 32-lane F32 predicates matching hvx_vec_f16_to_f32 lane order.
@@ -170,7 +169,7 @@ static __attribute__((noinline)) float htp_fa_hmx_f16_recenter_row(
         HVX_Vector * restrict   row_buf) {
     const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xfc00);
     const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_floor     = hvx_vec_splat_f32(-3.0e38f);
+    const HVX_Vector v_floor     = hvx_vec_splat_f32(-FLT_MAX);
     const HVX_Vector v_one_h     = Q6_Vh_vsplat_R(1);
     const HVX_Vector v_cap       = has_softcap ? hvx_vec_splat_f16((__fp16) logit_softcap) : Q6_V_vzero();
     HVX_Vector       v_max_lo    = v_floor;
