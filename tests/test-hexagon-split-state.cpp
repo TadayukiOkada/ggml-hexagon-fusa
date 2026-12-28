@@ -20,7 +20,7 @@ enum class path { concat, tail, shared_tail, qk, gather, state, private_tail, pr
 struct run_opts {
     profile_capture * cap = nullptr;
     bool check_fusion = false;
-    bool opfusion_on = true;
+    int fusion = 1;
     bool plan_only = false;
 };
 
@@ -119,14 +119,14 @@ static bool check_view(ggml_backend_t htp, ggml_backend_t cpu, bool mm, bool spl
     std::fflush(stderr);
     bool fusion_ok = true;
     if (ok && opts.check_fusion && opts.cap) {
-        if (!opts.opfusion_on || reader != 0) {
+        if (!split_enabled(opts.fusion, mm ? HTP_FUSE_MUL_MAT_ADD : HTP_FUSE_RMS_NORM_MUL) || reader != 0) {
             fusion_ok = opts.cap->has_unfused(mm ? "MUL_MAT" : "RMS_NORM");
         } else {
             fusion_ok = opts.cap->has(mm ? "MUL_MAT+ADD" : "RMS_NORM+MUL");
         }
         if (!fusion_ok) {
             std::fprintf(stderr, "FUSION_MISMATCH view mm=%d reader=%d split=%d opfusion=%d ops=[%s]\n",
-                         mm, reader, split, opts.opfusion_on, opts.cap->summary().c_str());
+                         mm, reader, split, opts.fusion, opts.cap->summary().c_str());
         }
     }
     int wrong = !ok ? -1 : opts.plan_only ? 0 : mismatches(first, [mm](size_t) { return mm ? 3.0f : 2.0f; });
@@ -205,11 +205,11 @@ static bool check_move(ggml_backend_t htp, ggml_backend_t cpu, bool split, bool 
     std::fflush(stderr);
     bool fusion_ok = true;
     if (ok && opts.check_fusion && opts.cap) {
-        const bool expect_fuse = opts.opfusion_on && (fixed || path == move_path::copied);
+        const bool expect_fuse = split_enabled(opts.fusion, HTP_FUSE_CONCAT_SSM_CONV) && (fixed || path == move_path::copied);
         fusion_ok = expect_fuse ? opts.cap->has("SSM_CONV+CONCAT") : opts.cap->has_unfused("SSM_CONV");
         if (!fusion_ok) {
             std::fprintf(stderr, "FUSION_MISMATCH move=%d fixed=%d reused=%d split=%d opfusion=%d ops=[%s]\n",
-                         int(path), fixed, reused, split, opts.opfusion_on, opts.cap->summary().c_str());
+                         int(path), fixed, reused, split, opts.fusion, opts.cap->summary().c_str());
         }
     }
     int wrong = !ok ? -1 : opts.plan_only ? 0 : mismatches(conv, [](size_t i) { return 5 + std::min<size_t>(3, i / d); });
@@ -333,7 +333,7 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
     bool fusion_ok = true;
     if (ok && opts.check_fusion && opts.cap) {
         const char * unfused_op = test == path::gather || test == path::state ? "GATED_DELTA_NET" : "SSM_CONV";
-        if (!opts.opfusion_on) {
+        if (!split_enabled(opts.fusion, HTP_FUSE_CONCAT_SSM_CONV)) {
             fusion_ok = opts.cap->has_unfused(unfused_op);
         } else {
             switch (test) {
@@ -353,7 +353,7 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
                     break;
                 case path::private_qk:
                 case path::qk_v_view:
-                    fusion_ok = mark
+                    fusion_ok = mark || !split_enabled(opts.fusion, HTP_FUSE_SSM_CONV_L2_NORM)
                         ? (opts.cap->has("SSM_CONV+CONCAT") && !opts.cap->has("SSM_CONV+CONCAT+RMS_NORM+RMS_NORM"))
                         : opts.cap->has("SSM_CONV+CONCAT+RMS_NORM+RMS_NORM");
                     break;
@@ -361,7 +361,7 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, path test, bool split,
         }
         if (!fusion_ok) {
             std::fprintf(stderr, "FUSION_MISMATCH path=%d split=%d mark=%d opfusion=%d ops=[%s]\n",
-                         int(test), split, mark, opts.opfusion_on, opts.cap->summary().c_str());
+                         int(test), split, mark, opts.fusion, opts.cap->summary().c_str());
         }
     }
     int wrong = 0;
@@ -488,18 +488,18 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     std::fflush(stderr);
     bool fusion_ok = true;
     if (ok && opts.check_fusion && opts.cap) {
-        if (!opts.opfusion_on) {
+        if (!split_enabled(opts.fusion, HTP_FUSE_GDN_CPY)) {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
-        } else if (reader == 0 || reader == 6) {
+        } else if ((reader == 0 || reader == 6) && split_enabled(opts.fusion, HTP_FUSE_GDN_STATE)) {
             fusion_ok = split ? opts.cap->has_unfused("GATED_DELTA_NET") : opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
-        } else if (reader == 1 || reader == 2) {
+        } else if (reader == 1 || reader == 2 || (!split && (reader == 0 || reader == 6))) {
             fusion_ok = opts.cap->has("GATED_DELTA_NET+CPY") && !opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
         } else {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
         }
         if (!fusion_ok) {
             std::fprintf(stderr, "FUSION_MISMATCH store=%d split=%d opfusion=%d ops=[%s]\n",
-                         reader, split, opts.opfusion_on, opts.cap->summary().c_str());
+                         reader, split, opts.fusion, opts.cap->summary().c_str());
         }
     }
     int wrong = 0;
@@ -535,8 +535,7 @@ int main(int argc, char ** argv) {
         }
     }
     opts.check_fusion = configure_split_profile(opts.plan_only);
-    const char * fuse_env = std::getenv("GGML_HEXAGON_OPFUSION");
-    opts.opfusion_on = !fuse_env || std::atoi(fuse_env) != 0;
+    opts.fusion = split_fusion_mask();
 
     ggml_backend_load_all();
     profile_capture cap;

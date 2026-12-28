@@ -1428,7 +1428,7 @@ static __attribute__((noinline)) void fa_hvx_scores_sfm_f32(
     HVX_VectorPred       q_lo, q_hi;
     htp_fa_unpack_keep_pred(q_valid, &q_lo, &q_hi);
 
-    const HVX_Vector v_floor = hvx_vec_splat_f32(-3.0e38f);
+    const HVX_Vector v_floor = hvx_vec_splat_f32(-FLT_MAX);
     const HVX_Vector max_lo  = Q6_V_vmux_QVV(q_lo, Q6_V_lo_W(sc_f32), v_floor);
     const HVX_Vector max_hi  = Q6_V_vmux_QVV(q_hi, Q6_V_hi_W(sc_f32), v_floor);
     const HVX_Vector v_max   = hvx_vec_reduce_max_f32(Q6_Vsf_vmax_VsfVsf(max_lo, max_hi));
@@ -4027,7 +4027,7 @@ static inline __attribute__((always_inline)) void fa_softmax_g4_impl(const htp_t
                 const uint16_t rm[4]    = { (uint16_t) rm01, (uint16_t) (rm01 >> 16), (uint16_t) rm23, (uint16_t) (rm23 >> 16) };
                 unsigned need = 0;
                 for (uint32_t k = 0; k < 4u && r + k < n_rows_g; ++k) {
-                    if (htp_fa_f16_sat(rm[k]) || htp_fa_f32_oob(m_prev_f[r_vec_off + k], l_prev_f[r_vec_off + k])) {
+                    if (htp_fa_needs_recenter(false, rm[k], m_prev_f[r_vec_off + k], l_prev_f[r_vec_off + k])) {
                         need |= 1u << k;
                     }
                 }
@@ -4946,7 +4946,7 @@ static __attribute__((noinline)) void fa_w8a8_recenter_row(
     const HVX_Vector v_da3       = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 12));
     const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xfc00);
     const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
-    const HVX_Vector v_floor     = hvx_vec_splat_f32(-3.0e38f);
+    const HVX_Vector v_floor     = hvx_vec_splat_f32(-FLT_MAX);
     const HVX_Vector v_one_h     = Q6_Vh_vsplat_R(1);
     const HVX_Vector v_log2e     = hvx_vec_splat_f32(1.4426950408889634f);
     const HVX_Vector v_cap       = has_softcap ? hvx_vec_splat_f16((__fp16) logit_softcap) : Q6_V_vzero();

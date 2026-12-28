@@ -64,7 +64,11 @@ static int check_trace(const char * trace_path) {
         }
         ggml_backend_buffer_clear(buf, 0);
         const enum ggml_status st = ggml_backend_graph_compute_async(htp, g);
-        ggml_free(ctx); // free tensor metadata while op is queued in op_batch
+        // Mutate the metadata before freeing it so a late read also fails without ASan.
+        // The queue must already own the original name and element count.
+        y->op = GGML_OP_NONE;
+        y->ne[0] = 1;
+        ggml_free(ctx);
         ggml_backend_synchronize(htp);
         ggml_backend_buffer_free(buf);
         if (st != GGML_STATUS_SUCCESS) {

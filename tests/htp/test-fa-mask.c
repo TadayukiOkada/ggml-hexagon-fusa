@@ -562,6 +562,18 @@ static __attribute__((noinline, optnone)) int verify_f32_bias_and_recenter(void)
     static float  rbias[128] __attribute__((aligned(128)));
     HVX_Vector    row_buf[2] __attribute__((aligned(128)));
     memset(s_tiles, 0, sizeof(s_tiles));
+    // A populated F32 maximum may exactly equal the half mask sentinel.
+    if (!htp_fa_needs_recenter(false, 0xfbff, -65504.f, 1.f) ||
+         htp_fa_needs_recenter(false, 0xfbff, -65504.f, 0.f) ||
+         htp_fa_needs_recenter(false, 0x3c00, -65504.f, 1.f)) return 156;
+    // All visible log2 scores are below -3e38, but still finite.
+    memset(rmask, 0, sizeof(rmask));
+    for (int i = 0; i < 64; ++i) rbias[i] = -2.2e38f;
+    HVX_Vector extreme[2] = { hvx_vmem(rbias), hvx_vmem(rbias + 32) };
+    const float low = htp_fa_hmx_f16_recenter_row(s_tiles, rmask, extreme, true, false, Q6_V_vzero(), false,
+        0.f, 0.f, 0, -2, 64, ~0u, HTP_FA_M_INITIAL_VAL, 0.f, row_buf);
+    hvx_vmem(got) = row_buf[0];
+    if (!(low < -3.1e38f && low >= -FLT_MAX && (float) got[0] == 0.f)) return 158;
     // The two groups can tie after rounding the uncentered log2 scores to F16.
     // Their difference must survive both signs of the offset and a previous block.
     memset(qk, 0, sizeof(qk));

@@ -28,7 +28,7 @@ static bool split_after(ggml_tensor * t, bool ask, void * data) {
 }
 
 static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int count, int split,
-                  bool nested, profile_capture & cap, bool check_fusion, bool opfusion_on, bool plan_only) {
+                  bool nested, profile_capture & cap, bool check_fusion, int fusion, bool plan_only) {
     constexpr int k = 256, m = 512, n = 70;
     ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * cw = ggml_init(ip);
@@ -80,21 +80,27 @@ static bool check(ggml_backend_t htp, ggml_backend_t cpu, ggml_type type, int co
     ggml_backend_sched_synchronize(sched);
     bool fusion_ok = true;
     if (ok && check_fusion) {
-        if (!opfusion_on) {
-            fusion_ok = cap.has_unfused("MUL_MAT");
-        } else if (count == 1) {
+        const bool norm = split_enabled(fusion, HTP_FUSE_RMS_NORM_MUL);
+        const bool glu = nested && norm && split_enabled(fusion, HTP_FUSE_RMS_NORM_MUL_GLU);
+        const bool mm = norm && (!nested || glu) && split_enabled(fusion, HTP_FUSE_RMS_NORM_MUL_MM);
+        const bool nx = !nested && count > 1 && (split == 0 || split == count) &&
+                        split_enabled(fusion, HTP_FUSE_MUL_MAT_NX);
+        if (mm && count == 1) {
             fusion_ok = cap.has(nested ? "MUL_MAT+RMS_NORM+MUL+SWIGLU" : "MUL_MAT+RMS_NORM+MUL");
-        } else if (split == 0 || split == count) {
-            fusion_ok = nested
-                ? (cap.has("RMS_NORM+MUL+SWIGLU") && !cap.has("MUL_MAT+RMS_NORM+MUL+SWIGLU"))
-                : (cap.has("MUL_MAT_NX") && !cap.has("RMS_NORM+MUL"));
+        } else if (nx && mm) {
+            fusion_ok = cap.has("MUL_MAT_NX") && !cap.has("RMS_NORM+MUL");
         } else {
-            fusion_ok = cap.has(nested ? "RMS_NORM+MUL+SWIGLU" : "RMS_NORM+MUL") &&
+            const char * expected = !norm ? "RMS_NORM" : glu ? "RMS_NORM+MUL+SWIGLU" : "RMS_NORM+MUL";
+            fusion_ok = cap.has(expected) && cap.has(nx ? "MUL_MAT_NX" : "MUL_MAT") &&
                         !cap.has("MUL_MAT+RMS_NORM+MUL") && !cap.has("MUL_MAT+RMS_NORM+MUL+SWIGLU");
+        }
+        // Three projections can produce NX and a standalone MUL_MAT together.
+        if (!split_enabled(fusion, HTP_FUSE_MUL_MAT_NX) && cap.has("MUL_MAT_NX")) {
+            fusion_ok = false;
         }
         if (!fusion_ok) {
             std::fprintf(stderr, "FUSION_MISMATCH type=%s projections=%d split=%d nested=%d opfusion=%d ops=[%s]\n",
-                         ggml_type_name(type), count, split, nested, opfusion_on, cap.summary().c_str());
+                         ggml_type_name(type), count, split, nested, fusion, cap.summary().c_str());
         }
     }
     std::vector<float> y(m*n);
@@ -131,8 +137,7 @@ int main(int argc, char ** argv) {
         }
     }
     const bool check_fusion = configure_split_profile(plan_only);
-    const char * fuse_env = std::getenv("GGML_HEXAGON_OPFUSION");
-    const bool opfusion_on = !fuse_env || std::atoi(fuse_env) != 0;
+    const int fusion = split_fusion_mask();
 
     ggml_backend_load_all();
     profile_capture cap;
@@ -148,10 +153,10 @@ int main(int argc, char ** argv) {
         for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
             for (int count : { 1, 2, 3 }) {
                 for (int split = 0; split <= count; ++split) {
-                    if (!check(htp, cpu, type, count, split, false, cap, check_fusion, opfusion_on, plan_only)) {
+                    if (!check(htp, cpu, type, count, split, false, cap, check_fusion, fusion, plan_only)) {
                         rc = 1;
                     }
-                    if (count <= 2 && !check(htp, cpu, type, count, split, true, cap, check_fusion, opfusion_on, plan_only)) {
+                    if (count <= 2 && !check(htp, cpu, type, count, split, true, cap, check_fusion, fusion, plan_only)) {
                         rc = 1;
                     }
                 }
