@@ -1,6 +1,7 @@
 #ifndef HTP_COMMON_H
 #define HTP_COMMON_H
 
+#include "ggml-backend-impl.h"
 #include "htp-opnode.h"
 #include "htp-repack.h"
 
@@ -48,16 +49,31 @@ extern int    opt_lora_unfused; // test hook: LoRA weights stay flat, the chains
     if (opt_verbose) GGML_LOG_DEBUG(__VA_ARGS__)
 #endif
 
+// fork: keep Hexagon tensor->extra flags off tensors owned by other backends. Same test as
+// ggml_backend_buffer_is_hexagon(), inline: graph preparation runs it many times per tensor.
+size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
+
+static inline bool ggml_hexagon_tensor_owns_extra(const struct ggml_tensor * t) {
+    return t->buffer == nullptr ||
+           t->buffer->buft->iface.get_alignment == ggml_backend_hexagon_buffer_type_get_alignment;
+}
+
 static inline uint32_t ggml_hexagon_tensor_get_flags(const struct ggml_tensor * t) {
-    return (uint32_t) (uintptr_t) t->extra;
+    const uint32_t flags = (uint32_t) (uintptr_t) t->extra;
+    return flags && ggml_hexagon_tensor_owns_extra(t) ? flags : 0;
 }
 
 static inline void ggml_hexagon_tensor_set_flags(struct ggml_tensor * t, uint32_t flags) {
-    t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) | flags);
+    if (ggml_hexagon_tensor_owns_extra(t)) {
+        t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) | flags);
+    }
 }
 
 static inline void ggml_hexagon_tensor_clear_flags(struct ggml_tensor * t, uint32_t flags) {
-    t->extra = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) & ~flags);
+    const uint32_t old = ggml_hexagon_tensor_get_flags(t); // 0 on tensors of other backends
+    if (old & flags) {
+        t->extra = (void *) (uintptr_t) (old & ~flags);
+    }
 }
 
 // Host-only bits next to HTP_TENSOR_FUSEABLE (never sent to the DSP): the number of matmuls that take

@@ -580,7 +580,9 @@ newly takes, then build all presets and run the device tests before committing.
 ## License
 
 MIT, see [LICENSE](LICENSE). The backend is derived from llama.cpp /
-ggml by the ggml authors.
+ggml by the ggml authors. Its handling of failed buffer mappings and of
+`tensor->extra` is adapted in part from [GenieX](https://github.com/qualcomm/GenieX),
+under the BSD 3-Clause license in [licenses/GenieX-LICENSE](licenses/GenieX-LICENSE).
 
 `asr/patches/` modify NeMo-Speech.cpp and are under its Apache License 2.0.
 Packages made by `scripts/package.sh` carry the licenses of their contents in
