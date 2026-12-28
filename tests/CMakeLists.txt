@@ -63,6 +63,9 @@ target_link_libraries(test-hexagon-split-state PRIVATE ggml)
 
 # Compare the host packers directly without requiring a DSP session.
 set(_hexagon_src ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-hexagon)
+foreach(kind norm state)
+    target_include_directories(test-hexagon-split-${kind} PRIVATE ${_hexagon_src} ${LLAMA_DIR}/ggml/src)
+endforeach()
 add_executable(test-hexagon-repack test-hexagon-repack.cpp ${_hexagon_src}/htp-repack.cpp)
 target_include_directories(test-hexagon-repack PRIVATE ${_hexagon_src} ${LLAMA_DIR}/ggml/src)
 find_package(Threads REQUIRED)
@@ -86,6 +89,10 @@ if (NOT CMAKE_CROSSCOMPILING)
             add_test(NAME hexagon-io-trace COMMAND test-hexagon-io-trace)
             add_test(NAME hexagon-split-state-plan COMMAND test-hexagon-split-state HTP0 --plan-only)
             add_test(NAME hexagon-split-norm-plan COMMAND test-hexagon-split-norm HTP0 --plan-only)
+            foreach(kind norm state)
+                add_test(NAME hexagon-split-${kind}-partial COMMAND test-hexagon-split-${kind} HTP0 --plan-only)
+                set_tests_properties(hexagon-split-${kind}-partial PROPERTIES ENVIRONMENT "GGML_HEXAGON_OPFUSION=4")
+            endforeach()
             # Exercise the inherited-off case. Both tests must enable profiling themselves.
             set_tests_properties(hexagon-split-state-plan hexagon-split-norm-plan PROPERTIES
                 ENVIRONMENT "GGML_HEXAGON_PROFILE=0" FAIL_REGULAR_EXPRESSION "Profiling mode 0 ")

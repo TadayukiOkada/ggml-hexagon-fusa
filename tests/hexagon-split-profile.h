@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "htp-fusion.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+// 1 enables every fusion. Larger values select only the requested bits.
+static int split_fusion_mask() {
+    const char * value = std::getenv("GGML_HEXAGON_OPFUSION");
+    return value ? std::atoi(value) : 1;
+}
+
+static bool split_enabled(int mask, htp_fusion_flags flag) {
+    return mask == 1 || (mask > 1 && (mask & flag) != 0);
+}
 
 // Plan-only tests have no numerical checks, so they always need the profile events.
 // Device tests may explicitly disable profiling while checking the computed tensors.
