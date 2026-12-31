@@ -612,6 +612,12 @@ static void suite_scheduler_hostbuf() {
         g_inject_rsp_flags.store(0);
         ggml_backend_event_free(ev0);
 
+        htp_preempt_end_report st0 = {};
+        st0.struct_size = sizeof(st0);
+        CHECK(fn_state(dev0, &st0) == AEE_SUCCESS);
+        CHECK(st0.state == HTP_PREEMPT_END_QUARANTINED);
+        CHECK(!fn_host_acc(w_hex->buffer));
+
         ggml_backend_t cb_backends[] = { htp1, cpu };
         ggml_backend_sched_t sched_cb = ggml_backend_sched_new(cb_backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
         CHECK(sched_cb != nullptr);
@@ -650,8 +656,14 @@ static void suite_scheduler_hostbuf() {
             ggml_build_forward_expand(gf, out);
             ggml_backend_sched_set_tensor_backend(sched_cb, out, htp1);
             CHECK(ggml_backend_sched_alloc_graph(sched_cb, gf));
+            ggml_tensor * w_hex_cpy = out->src[0];
+            CHECK(w_hex_cpy != nullptr && w_hex_cpy != w_hex && w_hex_cpy->buffer != nullptr);
             CHECK(ggml_backend_sched_graph_compute(sched_cb, gf) == GGML_STATUS_FAILED);
             CHECK(cb_calls == 0);
+            const auto * cpy_raw = static_cast<const uint8_t *>(w_hex_cpy->data);
+            for (size_t i = 0; i < ggml_nbytes(w_hex_cpy); ++i) {
+                CHECK(cpy_raw[i] == 0xff);
+            }
             htp_preempt_end_report st1 = {};
             st1.struct_size = sizeof(st1);
             CHECK(fn_state(dev1, &st1) == AEE_SUCCESS);
@@ -1458,10 +1470,25 @@ static void suite_quarantine_isolation(bool host_buffers) {
             seq[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
         }
         std::vector<uint8_t> alt(ggml_nbytes(ok_dst), 0x12);
+        std::vector<uint8_t> m_sep(ctx_sz);
+        ggml_context * ctx_sep = ggml_init({ ctx_sz, m_sep.data(), true });
+        CHECK(ctx_sep != nullptr);
+        ggml_tensor * sep_dst = ggml_new_tensor_1d(ctx_sep, GGML_TYPE_F32, 64);
+        ggml_backend_buffer_t buf_sep = host_buffers
+            ? ggml_backend_alloc_ctx_tensors_from_buft(ctx_sep, ggml_backend_dev_host_buffer_type(dev1))
+            : ggml_backend_alloc_ctx_tensors(ctx_sep, b1);
+        CHECK(buf_sep != nullptr && sep_dst->buffer != ok_src->buffer && sep_dst->buffer != ok_dst->buffer);
+
         ggml_backend_tensor_set(ok_src, seq.data(), 0, seq.size());
+        ggml_backend_tensor_set(sep_dst, alt.data(), 0, alt.size());
         ggml_backend_tensor_set(ok_dst, alt.data(), 0, alt.size());
-        ggml_backend_tensor_copy(ok_src, ok_dst);
+        ggml_backend_tensor_copy(ok_src, sep_dst);
+        CHECK(std::memcmp(sep_dst->data, seq.data(), seq.size()) == 0);
+        ggml_backend_tensor_copy(sep_dst, ok_dst);
         CHECK(std::memcmp(ok_dst->data, seq.data(), seq.size()) == 0);
+
+        ggml_backend_buffer_free(buf_sep);
+        ggml_free(ctx_sep);
 
         std::vector<uint8_t> mov_mem(ctx_sz);
         ggml_context * ctx_ov = ggml_init({ ctx_sz, mov_mem.data(), true });
