@@ -11,6 +11,7 @@
 #include <HAP_farf.h>
 
 #include "hex-utils.h"
+#include "htp-preempt-hmx.h"
 #include "htp-trace.h"
 #include "htp-thread.h"
 
@@ -23,6 +24,8 @@ extern "C" {
 #else
 #define HMX_QUEUE_POLL_COUNT 1
 #endif
+
+#define HMX_QUEUE_CTRL_TRIES 3  // control signals: retries after waiting for a full queue
 
 typedef void (*hmx_queue_func)(const htp_thread_t * th, void *);
 
@@ -47,27 +50,46 @@ struct hmx_queue_s {
     atomic_uint             seqn;      // incremented for all pushes, used with futex
 
     atomic_uint             idx_read __attribute__((aligned(HEX_L2_LINE_SIZE))); // monotonic, updated by consumer
-    bool                    hmx_locked;
 
     qurt_thread_t           thread;
+    _Atomic uint32_t        started;
+    atomic_bool             killed;
+    bool                    start_stuck;
     htp_thread_t            th;
     void *                  stack;
-    uint32_t                hap_rctx;
+    struct htp_preempt_hmx  hmx;       // HMX ownership (worker thread) and first error
 };
 
 typedef struct hmx_queue_s * hmx_queue_t;
 
 size_t      hmx_queue_sizeof(size_t capacity, uint32_t stack_size);
 size_t      hmx_queue_alignof(void);
-hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, dma_queue_t * dma, struct htp_thread_trace * trace);
-void        hmx_queue_free(hmx_queue_t q);
+hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace);
+int         hmx_queue_free(hmx_queue_t q);
+
+static inline bool hmx_queue_has_stuck_threads(const void * ptr) {
+    return ptr != NULL && ((const struct hmx_queue_s *) ptr)->start_stuck;
+}
+
+static inline uint32_t hmx_queue_get_tid(hmx_queue_t q) {
+    if (!q || atomic_load_explicit(&q->started, memory_order_acquire) == 0u) {
+        return 0u;
+    }
+    return (uint32_t) q->thread;
+}
+
+static inline void hmx_queue_set_rctx(hmx_queue_t q, uint32_t hap_rctx) {
+    if (q) {
+        q->hmx.rctx = hap_rctx;
+    }
+}
 
 static inline struct hmx_queue_desc hmx_queue_make_desc(hmx_queue_func func, void * data) {
     struct hmx_queue_desc d = { func, data };
     return d;
 }
 
-static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
+static inline bool hmx_queue_try_push(hmx_queue_t q, struct hmx_queue_desc d) {
     uint32_t iw = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
 
     if ((iw - q->idx_pop) >= q->capacity) {
@@ -88,8 +110,17 @@ static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
     return true;
 }
 
+// The ops do not check the result: a descriptor that does not fit fails the batch.
+static inline bool hmx_queue_push(hmx_queue_t q, struct hmx_queue_desc d) {
+    if (!hmx_queue_try_push(q, d)) {
+        htp_preempt_hmx_fail(&q->hmx, (uint32_t) AEE_EITEMBUSY, HTP_PREEMPT_REASON_HMX_QUEUE_FULL);
+        return false;
+    }
+    return true;
+}
+
 static inline bool hmx_queue_signal(hmx_queue_t q, enum hmx_queue_signal sig) {
-    return hmx_queue_push(q, hmx_queue_make_desc((hmx_queue_func) (uintptr_t) sig, NULL));
+    return hmx_queue_try_push(q, hmx_queue_make_desc((hmx_queue_func) (uintptr_t) sig, NULL));
 }
 
 static inline bool hmx_queue_empty(hmx_queue_t q) {
@@ -145,12 +176,34 @@ static inline void hmx_queue_flush(hmx_queue_t q) {
     while (hmx_queue_pop_one(q).func != NULL) ;
 }
 
-static inline void hmx_queue_wakeup(hmx_queue_t q) {
-    hmx_queue_signal(q, HMX_QUEUE_WAKEUP);
+// Control signals are sent between ops, so a full queue is drained and the push repeated.
+static inline bool hmx_queue_control(hmx_queue_t q, enum hmx_queue_signal sig) {
+    for (uint32_t i = 0; i < HMX_QUEUE_CTRL_TRIES; i++) {
+        if (hmx_queue_signal(q, sig)) {
+            return true;
+        }
+        hmx_queue_flush(q);
+    }
+    htp_preempt_hmx_fail(&q->hmx, (uint32_t) AEE_EITEMBUSY, HTP_PREEMPT_REASON_HMX_QUEUE_FULL);
+    return false;
 }
 
-static inline void hmx_queue_suspend(hmx_queue_t q) {
-    hmx_queue_signal(q, HMX_QUEUE_SUSPEND);
+static inline bool hmx_queue_wakeup(hmx_queue_t q) {
+    return hmx_queue_control(q, HMX_QUEUE_WAKEUP);
+}
+
+static inline bool hmx_queue_suspend(hmx_queue_t q) {
+    return hmx_queue_control(q, HMX_QUEUE_SUSPEND);
+}
+
+// First HMX error since the last clear, 0 = none. Complete for every descriptor that was popped.
+static inline uint32_t hmx_queue_error(hmx_queue_t q) {
+    return htp_preempt_hmx_get_error(&q->hmx);
+}
+
+// VTCM may only be released once the worker has given HMX back.
+static inline bool hmx_queue_is_unlocked(hmx_queue_t q) {
+    return htp_preempt_hmx_get_state(&q->hmx) == HTP_PREEMPT_HMX_FREE;
 }
 
 #ifdef __cplusplus

@@ -25,6 +25,8 @@ AEEResult htp_iface_hwinfo(remote_handle64 h, unsigned int * n_threads, unsigned
 AEEResult htp_iface_build_id(remote_handle64 h, char * id, int idLen);
 AEEResult htp_iface_requeue(remote_handle64 h, uint64_t dsp_queue_id);
 AEEResult htp_iface_diag(remote_handle64 h, uint32_t * words, int wordsLen);
+AEEResult htp_iface_preempt_config(remote_handle64 h, uint32_t version, uint32_t requested_mode, uint32_t flags, uint32_t * effective_version, uint32_t * effective_mode, uint32_t * reason, uint32_t * cap_mask);
+AEEResult htp_iface_preempt_stats(remote_handle64 h, uint32_t version, uint32_t * words, int wordsLen);
 
 #ifdef __cplusplus
 }

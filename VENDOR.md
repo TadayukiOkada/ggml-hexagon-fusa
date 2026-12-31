@@ -5,6 +5,11 @@
 holds the unmodified upstream files; `main` merges it. The `llama.cpp`
 submodule always points at the same commit as the latest import.
 
+The main build and the two speech runtimes apply `cmake/ggml-backend.cmake`
+to a build-tree copy of `ggml-backend.cpp`. When updating the pin, check the
+host buffer and synchronous compute hooks against the upstream dispatcher.
+The adapter requires a single match for each hook and leaves the ggml ABI intact.
+
 To import a newer upstream release (and new NeMo-Speech.cpp / SenseVoice pins):
 
 ```sh
@@ -174,6 +179,7 @@ so recurrent rollback graphs stay in a single HTP batch instead of splitting to 
 | All 66 `htp_vtcm_yield` call sites + `HTP_YIELD_IN_OPS` | Upstream `_pipe`/`_seq` matmul refactor, `htp_mm_act_preop_load`, `fa_scan_active_blocks` `tile_cmask` + `fa_softmax_*` | Preserved all 66 `htp_vtcm_yield` call sites; guarded `*_vtcm_load` with `#ifdef HTP_YIELD_IN_OPS`; restored initial LUT/bias loads in `mm_2d`; propagated `s_deal` and `exp(0)==1.0` exact rescale into `fa_softmax_*` |
 | PR #57 (`K3both` `tiled_vec_dot_q4_0_32x3`, `entry->nodes` graph cache, `tanh` unroll, `gdn_build_decay_rows`) | Upstream `#34650` packed HVX kernels, GDN `decay_a`-only | Kept all PR #57 items (`gdn_build_decay_rows(head->decay_a, head->g_f32)` re-applied); packed `htp_mm_kernel_params` (`vtcm_wtype`, `norm_glu_op`) into `reserved[3]` (`<= 128` B) |
 | Op budget (`htp-budget.cpp`) | `DSV4_HC_COMB`, `HTP_MM_KERNEL_HVX_SMALLK`, `SSM_CONV` | Added `GGML_OP_DSV4_HC_COMB` (Sinkhorn `n_iter` x worker-blocks bound + `5.0e6` bytes/ms), `HTP_MM_KERNEL_HVX_SMALLK` (`20.0e6`, excluded from weight override), `GGML_OP_CONCAT` (`20.0e6` bytes/ms + per-plane estimate), and `GGML_OP_SSM_CONV` (`5.0e6` FLOP/ms & bytes/ms) to `htp-budget.cpp` |
-| Stub build (`GGML_HEXAGON_STUB=ON`) | Upstream `GGML_HEXAGON_STUB` | Added `htp_iface_{build_id,requeue,diag}` stubs, `AEE_EBADSTATE`, `GGML_HEXAGON_BUILD_ID="stub"`, and x86_64 `_Float16` fallback |
+| Stub build (`GGML_HEXAGON_STUB=ON`) | Upstream `GGML_HEXAGON_STUB` | Added `htp_iface_{build_id,requeue,diag,preempt_config,preempt_stats}` stubs, `AEE_EBADSTATE`, `GGML_HEXAGON_BUILD_ID="f.stub.ap0"`/`"f.stub.ap1"`, and x86_64 `_Float16` fallback |
 | FA HVX/Q8_0 & unpacked Q4_0 (`1eaf7db`, `fe19e2b`) | Upstream FA Q8_0 K prep / `mask_row`, indexed bias & `q4_0` HVX tiled | Fixed FA Q8_0 K prep / `mask_row`, unpacked `q4_0` HVX tiled path, scalar IEEE FP32 `*io_s` update in `fa_hvx_scores_sfm_impl` to avoid v73 `qf32` subnormal (`0x00000001`), and disabled `FA_BLK_ZERO` zero-mask elision when `bias_mode != HTP_FA_BIAS_NONE` |
 | LoRA HVX/HMX dispatch (`651e3c9`) | Upstream packed HVX tile layout (`htp_mm_hvx_use_packed_tiles`) | Updated `lora_init_tiled_vec_dot` to select `_packed` kernels via `htp_mm_hvx_use_packed_tiles` and use `htp_mm_hvx_aligned_tile_size` on host and DSP; added `IQ4_XS` aliases to LoRA HVX/HMX dispatch, guarded unknown HMX dequant types, and excluded `F8_E4M3` from LoRA fusion |
+| Autonomous preemption (`GGML_HEXAGON_AUTOPREEMPT=ON`) | none | Opt-in v73 CRM autonomous preemption (VTCM backup, worker thread registration, HMX `lock3`/`unlock3`, preemption-safe FARF logging, bounded host/DSP quarantine); isolated in `htp-preempt-*.h` / `htp-fusa-preempt*.h` with minimal hooks in `main.c` and `ggml-hexagon.cpp`; non-v73 builds emit 0 `crm_*` imports |

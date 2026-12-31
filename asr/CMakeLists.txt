@@ -115,8 +115,7 @@ else()
     set(_deps sentencepiece)
 endif()
 
-# Speech recognition only, against the pristine ggml in llama.cpp. NeMo's
-# NEMO_SPEECH_HEXAGON_ASR (from the patches) checks this combination.
+# Use the same ggml-base adapter as the main build. NeMo's own ggml patches stay off.
 ExternalProject_Add(nemo-speech
     SOURCE_DIR      ${_src}
     BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/nemo-build
@@ -129,6 +128,7 @@ ExternalProject_Add(nemo-speech
                     -DGGML_HEXAGON=OFF
                     -DGGML_NATIVE=OFF
                     -DGGML_CCACHE=OFF
+                    -DCMAKE_PROJECT_ggml_INCLUDE=${CMAKE_PROJECT_ggml_INCLUDE}
                     -DNEMO_SPEECH_LLAMA_CPP_SOURCE_DIR=${LLAMA_DIR}
                     -DNEMO_SPEECH_GGML_PATCHED=OFF
                     -DNEMO_SPEECH_HEXAGON_ASR=ON

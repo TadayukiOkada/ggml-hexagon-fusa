@@ -56,8 +56,10 @@ int g_remap_fail_count = 0;
 int g_fail_domain = -1;
 enum class unmap_fault { NONE, DSP, RPC };
 unmap_fault g_unmap_fault = unmap_fault::NONE;
-int g_dsp_unmaps = 0;
-int g_rpc_unmaps = 0;
+int g_dsp_unmaps   = 0;
+int g_rpc_unmaps   = 0;
+int g_rpcmem_frees = 0;
+void (*g_rpcmem_free_real)(void *) = nullptr;
 size_t g_fault_length = 0; // RPC faults hit only mappings of this length (0: all)
 int g_map_calls = 0;
 int g_submits = 0;
@@ -180,6 +182,11 @@ extern "C" int fastrpc_munmap(int domain, int fd, void * addr, size_t length) {
     return 0;
 }
 
+extern "C" void rpcmem_free(void * p) {
+    ++g_rpcmem_frees;
+    if (g_rpcmem_free_real) g_rpcmem_free_real(p);
+}
+
 extern "C" AEEResult htp_iface_munmap(remote_handle64, uint32_t) {
     ++g_dsp_unmaps;
     return g_unmap_fault == unmap_fault::DSP ? AEE_EFAILED : AEE_SUCCESS;
@@ -214,7 +221,7 @@ extern "C" AEEResult dspqueue_write(dspqueue_t queue, uint32_t flags, uint32_t c
             continue;
         }
         auto * slot = reinterpret_cast<const volatile std::atomic<uint32_t> *>(uintptr_t(addr));
-        if (seq && slot[0].load() == seq && slot[1].load() == HTP_STATUS_OK) {
+        if (seq && slot[0].load() == seq && slot[1].load() == HTP_STATUS_INTERNAL_ERR) {
             ++g_copy_signals;
         }
         if (int32_t(fence_seq(addr) - seq) < 0 && !g_signals.count({ addr, seq })) ++g_orphan_waits;
@@ -493,7 +500,9 @@ static bool test_drop_batch_and_fences(ggml_backend_dev_t dev0, ggml_backend_t h
         }
 
         // The dropped batch's fence must have been signaled from the host, otherwise
-        // event_synchronize would spin forever.
+        // event_synchronize would spin forever. Calling synchronize repeatedly and then
+        // freeing the event must preserve session health (recoverable host drop).
+        ggml_backend_event_synchronize(ev);
         ggml_backend_event_synchronize(ev);
 
         // A second synchronize (e.g. from ~llama_context) must not retry the dropped batch or throw.
@@ -506,6 +515,26 @@ static bool test_drop_batch_and_fences(ggml_backend_dev_t dev0, ggml_backend_t h
 
         set_mmap_mode(mmap_mode::NORMAL);
         ggml_backend_event_free(ev);
+
+        // Verify the session remains healthy after repeated sync + free of the dropped event.
+        std::vector<float> in_vals(128 * 4, 1.0f);
+        ggml_backend_tensor_set(x, in_vals.data(), 0, in_vals.size() * sizeof(float));
+        if (ggml_backend_graph_compute(htp0, g) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return fail("drop-batch: healthy compute failed after dropped-event sync+free");
+        }
+        ggml_backend_synchronize(htp0);
+        std::vector<float> check_x(128 * 4, -1.0f);
+        ggml_backend_tensor_get(x, check_x.data(), 0, check_x.size() * sizeof(float));
+        for (float v : check_x) {
+            if (v != 1.0f) {
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return fail("drop-batch: tensor_get poisoned after dropped-event sync+free");
+            }
+        }
+
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
     }
@@ -658,14 +687,16 @@ static bool test_unmap(ggml_backend_t htp, unmap_fault fault) {
         return fail("unmap: failed release was not retried before reuse");
     }
 
-    // Destruction is best effort even when the driver fails again. Both
-    // releases must be attempted and no exception may escape the destructor.
-    const int dsp_before_free = g_dsp_unmaps, rpc_before_free = g_rpc_unmaps;
+    // Destruction is best effort even when the driver fails again. No exception
+    // may escape the destructor. What the DSP did not release stays mapped and
+    // is not freed, a failure of the driver is only reported.
+    const int dsp_before_free = g_dsp_unmaps, rpc_before_free = g_rpc_unmaps, frees_before = g_rpcmem_frees;
     g_unmap_fault = fault;
     small.buffer.reset();
     g_unmap_fault = unmap_fault::NONE;
-    if (g_dsp_unmaps != dsp_before_free + 1 || g_rpc_unmaps != rpc_before_free + 1) {
-        return fail("unmap: missing cleanup after a release error");
+    if (g_dsp_unmaps != dsp_before_free + 1 || g_rpc_unmaps != rpc_before_free + (fault == unmap_fault::RPC) ||
+        g_rpcmem_frees != frees_before + (fault == unmap_fault::RPC)) {
+        return fail("unmap: missing cleanup or premature free after a release error");
     }
     return true;
 }
@@ -883,7 +914,10 @@ int main(int argc, char ** argv) {
     // takes the physical HTP_OP_CPY_FENCE path.
     setenv("GGML_HEXAGON_DEVICES", "HTP0,HTP1,HTP2", 1);
 
-    setenv("GGML_HEXAGON_ARCH", "v73", 1);
+    // Keep small buffers distinct in size (no 2 MiB DMA64 padding) and use
+    // device buffers on every built architecture without forcing v73.
+    setenv("GGML_HEXAGON_DMA64", "0", 1);
+    setenv("GGML_HEXAGON_HOSTBUF", "0", 1);
     setenv("GGML_HEXAGON_OPBATCH", std::to_string(BATCH_SIZE).c_str(), 1);
     setenv("GGML_HEXAGON_OPFUSION", "1", 1);
     setenv("GGML_HEXAGON_AR_SELECT", "2", 1);
@@ -912,8 +946,10 @@ int main(int argc, char ** argv) {
     if (!module) return 1;
     g_submit = reinterpret_cast<decltype(g_submit)>(dlsym(module, "dspqueue_write"));
     g_receive = reinterpret_cast<decltype(g_receive)>(dlsym(module, "dspqueue_read"));
+    g_rpcmem_free_real = reinterpret_cast<decltype(g_rpcmem_free_real)>(dlsym(module, "rpcmem_free"));
     dlclose(module); // ggml keeps the module loaded
-    if (!g_submit || g_submit == dspqueue_write || !g_receive || g_receive == dspqueue_read) return 1;
+    if (!g_submit || g_submit == dspqueue_write || !g_receive || g_receive == dspqueue_read ||
+        !g_rpcmem_free_real || g_rpcmem_free_real == rpcmem_free) return 1;
 
     bool ok = true;
     if (suite == "extra" || suite == "all") {

@@ -20,8 +20,33 @@ set(HEXAGON_HOST_SOURCES
     htp-repack.h
     htp-fusa-repack.h
     htp-fusa-mmap.h
+    htp-preempt-host.h
+    htp-preempt-session.h
     htp-drv.h
     ../../include/ggml-hexagon.h)
+
+option(GGML_HEXAGON_AUTOPREEMPT "ggml-hexagon: enable autonomous preemption protocol and v73 implementation" OFF)
+option(GGML_HEXAGON_HTP_YIELD_IN_OPS "ggml-hexagon: release VTCM and HMX on request inside long ops (flash attention), between completed output blocks" OFF)
+set(GGML_HEXAGON_AUTOPREEMPT_VERSION 2)
+if (GGML_HEXAGON_AUTOPREEMPT)
+    set(_htp_ap_tag "1")
+else()
+    set(_htp_ap_tag "0")
+endif()
+
+set(GGML_HEXAGON_HTP_ARCHS "v73;v75;v79;v81;v85" CACHE STRING "ggml-hexagon: Hexagon archs to build libggml-htp skels for")
+set(_htp_arch_numbers)
+foreach(V IN LISTS GGML_HEXAGON_HTP_ARCHS)
+    if (NOT V MATCHES "^v[1-9][0-9]$")
+        message(FATAL_ERROR "Invalid Hexagon skel architecture: ${V}")
+    endif()
+    string(SUBSTRING "${V}" 1 2 _number)
+    list(APPEND _htp_arch_numbers "${_number}")
+endforeach()
+if (NOT _htp_arch_numbers)
+    message(FATAL_ERROR "GGML_HEXAGON_HTP_ARCHS must specify at least one skel")
+endif()
+list(JOIN _htp_arch_numbers "," _htp_arch_list)
 
 if (GGML_HEXAGON_STUB)
     message(STATUS "hexagon: building with stubbed HTP/FastRPC (no Hexagon SDK)")
@@ -34,7 +59,14 @@ if (GGML_HEXAGON_STUB)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/stub
         ${CMAKE_CURRENT_SOURCE_DIR}/htp)
-    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="stub")
+    target_compile_definitions(${TARGET_NAME} PRIVATE
+        GGML_HEXAGON_STUB=1
+        GGML_HEXAGON_BUILT_ARCHS=${_htp_arch_list}
+        $<$<BOOL:${GGML_HEXAGON_HTP_YIELD_IN_OPS}>:GGML_HEXAGON_HTP_YIELD_IN_OPS>
+        GGML_HEXAGON_BUILD_ID="f.stub.ap${_htp_ap_tag}"
+        GGML_HEXAGON_SERIES_ID=2
+        GGML_HEXAGON_AUTOPREEMPT_ENABLED=${_htp_ap_tag}
+        GGML_HEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION})
     return()
 endif()
 
@@ -65,7 +97,6 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 option(GGML_HEXAGON_HTP_DEBUG  "ggml-hexagon: enable HTP debug output" OFF)
 option(GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS "ggml-hexagon: release VTCM and HMX on request between ops, not only between op batches" OFF)
 option(GGML_HEXAGON_HTP_YIELD_IN_CPY "ggml-hexagon: release VTCM and HMX on request within non-contiguous copies" OFF)
-option(GGML_HEXAGON_HTP_YIELD_IN_OPS "ggml-hexagon: release VTCM and HMX on request inside long ops (flash attention), between completed output blocks" OFF)
 if (GGML_HEXAGON_HTP_YIELD_IN_CPY AND NOT GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS)
     message(FATAL_ERROR "GGML_HEXAGON_HTP_YIELD_IN_CPY requires GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS")
 endif()
@@ -78,7 +109,6 @@ set(GGML_HEXAGON_HTP_CERT  "$ENV{HEXAGON_HTP_CERT}" CACHE PATH "ggml-hexagon: en
 # Older DSP firmware needs skels built against the SDK it was built with.
 # For example SDK 5.5.x has toolv87 prebuilts and no QuRT for v79/v81/v85.
 set(GGML_HEXAGON_TOOLV     "toolv21"             CACHE STRING "ggml-hexagon: Hexagon SDK prebuilt lib dir prefix (toolv21, toolv87, ...)")
-set(GGML_HEXAGON_HTP_ARCHS "v73;v75;v79;v81;v85" CACHE STRING "ggml-hexagon: Hexagon archs to build libggml-htp skels for")
 # The CPU side needs SDK 6.x headers (remote_system_request, FASTRPC_MAP_FD_DELAYED_EXTENDED, fastrpc_domain). The skels can use an older SDK.
 set(GGML_HEXAGON_HTP_SDK_ROOT   "${HEXAGON_SDK_ROOT}"   CACHE PATH "ggml-hexagon: Hexagon SDK used to build the libggml-htp skels")
 set(GGML_HEXAGON_HTP_TOOLS_ROOT "${HEXAGON_TOOLS_ROOT}" CACHE PATH "ggml-hexagon: Hexagon tools used to build the libggml-htp skels")
@@ -91,21 +121,7 @@ message(STATUS "hexagon: using ${GGML_HEXAGON_HTP_SDK_ROOT} and ${GGML_HEXAGON_H
 set(GGML_HEXAGON_SWIV_UTILITY "$ENV{SWIV_BUILD_UTILITY}" CACHE FILEPATH "ggml-hexagon: embed the SWIV CRC into HTP libraries with this script instead of htp-swiv.py")
 
 # Host library and skels embed the same build ID; the host checks it when it opens a session.
-# GGML_HEXAGON_BUILD_SRC_ID identifies the sources (set by the top-level project); the rest is the skel configuration.
-if (NOT GGML_HEXAGON_BUILD_SRC_ID)
-    set(GGML_HEXAGON_BUILD_SRC_ID "unknown")
-endif()
-get_filename_component(_htp_sdk_ver "${GGML_HEXAGON_HTP_SDK_ROOT}" NAME)
-get_filename_component(_htp_tools_ver "${GGML_HEXAGON_HTP_TOOLS_ROOT}" NAME)
-set(_htp_yield "y")
-foreach(_opt GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS GGML_HEXAGON_HTP_YIELD_IN_CPY GGML_HEXAGON_HTP_YIELD_IN_OPS GGML_HEXAGON_HTP_DEBUG)
-    if (${_opt})
-        string(APPEND _htp_yield "1")
-    else()
-        string(APPEND _htp_yield "0")
-    endif()
-endforeach()
-set(GGML_HEXAGON_BUILD_ID "${GGML_HEXAGON_BUILD_SRC_ID}.${_htp_yield}.sdk${_htp_sdk_ver}.tools${_htp_tools_ver}.${GGML_HEXAGON_TOOLV}")
+include(htp-build-id.cmake)
 message(STATUS "hexagon: build ID ${GGML_HEXAGON_BUILD_ID}")
 file(WRITE ${CMAKE_BINARY_DIR}/hexagon-build-id.txt "${GGML_HEXAGON_BUILD_ID}\n")
 
@@ -143,6 +159,10 @@ endif()
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
 target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="${GGML_HEXAGON_BUILD_ID}"
+    GGML_HEXAGON_BUILT_ARCHS=${_htp_arch_list}
+    GGML_HEXAGON_SERIES_ID=2
+    GGML_HEXAGON_AUTOPREEMPT_ENABLED=${_htp_ap_tag}
+    GGML_HEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION}
     $<$<BOOL:${GGML_HEXAGON_HTP_YIELD_IN_OPS}>:GGML_HEXAGON_HTP_YIELD_IN_OPS>)
 
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
@@ -168,6 +188,8 @@ function(build_htp_skel V)
             -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
             -DHEXAGON_SWIV_UTILITY=${GGML_HEXAGON_SWIV_UTILITY}
             -DHEXAGON_BUILD_ID=${GGML_HEXAGON_BUILD_ID}
+            -DHEXAGON_AUTOPREEMPT=${GGML_HEXAGON_AUTOPREEMPT}
+            -DHEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION}
             -DPREBUILT_LIB_DIR="${GGML_HEXAGON_TOOLV}_${V}")
     list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
     list(APPEND HTP_PROJECTS htp-${V})

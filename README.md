@@ -6,8 +6,10 @@ An out-of-tree build of the ggml Hexagon (HTP) backend for
 
 It builds `libggml-hexagon.so` (the host side, loaded with
 `GGML_BACKEND_DL`) and `libggml-htp-v73.so` (the DSP side) from one
-source tree, against a pinned, unmodified llama.cpp submodule. The two
-libraries always have to come from the same build.
+source tree, against a pinned, unmodified llama.cpp submodule. Use the
+matching host library, skel and `ggml-base` from the package. The main,
+NeMo and SenseVoice builds each adapt a build-tree copy of ggml's backend
+dispatcher to check session status and host buffer access.
 
 > Status: work in progress. Built and tested on an HTP v73 FuSa board and a
 > QCS9075 (v73) development kit; interfaces may still change.
@@ -118,10 +120,13 @@ scripts/package.sh build pkg          # flat directory with run.sh and BUILD_INF
 scripts/package.sh --split build pkg  # bin/ + lib/, the layout of an upstream install
 ```
 
-`libggml-hexagon.so` and `libggml-htp-v*.so` embed one build ID; the host
-aborts when the skel comes from another build. `hexagon-build-id.txt` in the
+`libggml-hexagon.so` and `libggml-htp-v*.so` embed one build ID; session
+initialization fails (throwing an exception instead of aborting the process)
+when the skel comes from another build. `hexagon-build-id.txt` in the
 build directory and `BUILD_INFO.txt` in a package carry it, and every session
-logs it (`ggml-hex: HTP0 build ...`).
+logs it (`ggml-hex: HTP0 build ...`). The first three fields identify the
+commit, source digest and yield settings. The following `f.ap0` or `f.ap1`
+identifies the fork and whether autonomous preemption is compiled in.
 
 ## Testing
 
@@ -192,6 +197,11 @@ For a run with a competing VTCM client, use
 Use one run per log. Each profiled device must report a served request.
 Both the maximum response and the greatest pending age must be strictly below
 the limit (25,000 us fails at 25 ms), including for ops with internal yields.
+Bounded in-op yields require a dedicated DSP main thread (reported via
+`HTP_PREEMPT_FLAG_DEDICATED_MAIN`). With `GGML_HEXAGON_HTP_YIELD_IN_OPS` and
+a positive op budget (the FuSa default), startup rejects callback fallback
+before submitting work. Other cooperative configurations can still use the
+callback with between-op yields. Forced mode always requires a dedicated main.
 Keep the external latency probe to cover requests outside the recorded batches.
 
 When a graph first uses an eligible weight, the host converts it in place.
@@ -296,14 +306,23 @@ The DSP main thread's timed queue wait sometimes returns QuRT's own timeout
 code (`QURT_ETIMEDOUT`, 47) instead of `AEE_EEXPIRED`; the thread took it for a
 failure and stopped, and the host then waited forever for its next batch (seen
 on v73 with two processes using one CDSP). It is now a timeout, and the thread
-keeps serving its queue after any other error too.
+keeps serving its queue after any other error too. Each batch response carries
+the count and the last code of these errors; when the count grows the host logs
+a warning and a `dsp_queue_error` trace record.
 
-Waiting on a batch that cannot complete would never end, so with
-`GGML_HEXAGON_DIAG_WAIT` set the host aborts (`cannot complete: ...`) when a
-query finds the DSP main thread gone, or when two successive queries find no
-batch completed and the DSP idle in both or its queue errors growing.
-Each batch response carries the count and the last code of these errors; when
-the count grows the host logs a warning and a `dsp_queue_error` trace record.
+When a batch stalls (`GGML_HEXAGON_DSP_STALL_MS`, default 60000 ms without
+a response or progress), the host quarantines the session. The packaged
+`ggml_backend_graph_compute` and `ggml_backend_sched_graph_compute` return
+`GGML_STATUS_FAILED` on the call that detects a DSP failure during synchronization.
+Asynchronous submission reports dispatch status. After synchronizing, check
+`ggml_backend_hexagon_compute_status` for completion errors.
+
+Host writes to quarantined allocations are rejected. Reads from failed
+sessions or quarantined allocations fill the destination with `0xff`.
+This includes ggml tensor copies with `GGML_HEXAGON_HOSTBUF=1`, even when
+a peer holds the quarantined mapping. Direct application access through a
+cached data pointer bypasses these checks. An independently built upstream
+`ggml-base` lacks both the copy guards and the completion checks.
 
 Queue records pair successful batch submissions with received DSP responses
 (`HTP_STATUS_OK=1`). `batch_submit.queued_ops` counts published descriptors;
@@ -315,9 +334,15 @@ Hexagon registry:
 
 | Name | Type | Returns |
 |---|---|---|
+| `ggml_backend_hexagon_compute_status` | `ggml_status (*)(ggml_backend_t)` | Current session status without waiting or making an RPC. Synchronize first to check completion. |
+| `ggml_backend_hexagon_host_accessible` | `bool (*)(ggml_backend_buffer_t)` | Whether a host-visible allocation is still safe for direct access. Used by the adapted dispatcher before raw-pointer copies. |
+| `ggml_backend_hexagon_copy_tensor` | `bool (*)(const ggml_tensor *, ggml_tensor *)` | Synchronized Hexagon-to-Hexagon tensor copy used by the adapted dispatcher so peer quarantines are checked after flushing both sessions and source errors propagate to the destination session. |
 | `ggml_backend_hexagon_support_reason` | `const char * (*)(ggml_backend_dev_t, const ggml_tensor *)` | why `supports_op` rejects the op, from the same checks (below) |
 | `ggml_backend_buffer_metadata_epoch` | `uint64_t (*)(ggml_backend_buffer_t)` | 1 for a Hexagon buffer, 0 otherwise. Constant since llama.cpp v1.0.0: tensor state is flag bits in the tensor, and nothing has to be initialized again after a buffer reset |
 | `ggml_backend_buffer_metadata_count` | `size_t (*)(ggml_backend_buffer_t)` | 0 for a Hexagon buffer (no per-tensor metadata since llama.cpp v1.0.0), `SIZE_MAX` otherwise |
+| `ggml_backend_hexagon_preempt_state` | `int (*)(ggml_backend_dev_t, htp_preempt_end_report *)` | `AEE_SUCCESS` (0) when `*out` is populated: snapshots current preemption mode, generation, failure/quarantine state, and live DSP stats into `*out` (`struct_size` must be set; defined in `htp/htp-preempt.h`) |
+| `ggml_backend_hexagon_preempt_end` | `int (*)(ggml_backend_dev_t, htp_preempt_end_report *)` | `AEE_SUCCESS` (0) whenever `*out` is populated (including failed or quarantined ends; callers must check `out->clean_stop` and `out->state`), or `AEE_EITEMBUSY` while backends, buffers, events, comm contexts, or pending cross-device fence references are still in use (synchronize and free all backends before ending): drains in-flight batches, stops the session with a bounded wait, releases VTCM, and records host/DSP errors or quarantine details in `*out` |
+| `ggml_backend_hexagon_preempt_stats` | `int (*)(ggml_backend_dev_t, uint32_t *, int)` | `AEE_SUCCESS` (0) on success: copies the `HTP_PREEMPT_STATS_WORDS` counter words from `htp_iface_preempt_stats` for the device session |
 
 Support reasons: `supported`, `explicit_opfilter` (`GGML_HEXAGON_OPFILTER`),
 `unsupported_op` (no kernel for the op), `max_vmem` (a tensor of the op does not
@@ -449,7 +474,7 @@ applies `asr/patches/*.patch`.
 
 | Patch | Changes |
 |---|---|
-| `0001-hexagon-asr-build` | `NEMO_SPEECH_HEXAGON_ASR`: shared libraries, the pristine ggml of an external llama.cpp, no in-tree Hexagon backend |
+| `0001-hexagon-asr-build` | `NEMO_SPEECH_HEXAGON_ASR` uses shared ggml libraries from the pinned llama.cpp with the same dispatcher checks and no in-tree Hexagon backend |
 | `0002-runtime-hexagon-backend` | loads `libggml-hexagon.so` explicitly (`--backend hexagon`, `--backend-lib`), per-role tensor storage (upstream's zero-copy mmap binding only for static weights, on buffer types that accept host memory, so not on the HTP), explicit CPU placement of named nodes, tensors bound outside the graph allocator kept valid across buffer resets (`ggml_backend_buffer_metadata_epoch`), and an optional schedule trace (`NEMO_SPEECH_SCHEDULE_TRACE`) with each node's backend and `ggml_backend_hexagon_support_reason` |
 | `0003-asr-backend-placement` | CLI and C API options for the backend, front end, position encoding and decoder placement |
 | `0004-asr-backend-tests` | `test_backend_storage` (storage roles, partial quantized uploads, graph reuse, support reasons) and an RNNT stage replay test |
@@ -561,6 +586,33 @@ keeps VTCM, HMX, mappings and threads. `GGML_HEXAGON_QRECOVER=0` turns this off.
 blocking, spins for up to 100 microseconds per batch response and then sleeps
 50 microseconds after each empty read. The sleep can add latency (about 2 ms
 per wait on the FuSa board's guest).
+
+## Autonomous preemption (opt-in)
+
+`-DGGML_HEXAGON_AUTOPREEMPT=ON` (default `OFF`) builds the v73 autonomous
+preemption runtime using the SDK's CRM VTCM-backup, thread-registration, and
+HMX `lock3`/`unlock3` APIs. Non-v73 skels (`v75`/`v79`/`v81`/`v85`) build
+unchanged with zero `crm_*` imports; on v73, configuring with
+`-DGGML_HEXAGON_AUTOPREEMPT=ON` fails at CMake configure time if the SDK
+lacks the required `HAP_compute_res.h` symbols.
+
+Both modes require an exact match between the selected skel, its compiled
+target and the architecture reported by QuRT on each DSP. The host selects
+only targets listed in `GGML_HEXAGON_HTP_ARCHS`. A FastRPC query error or a
+conflicting `ARCH_VER` prevents initialization. Some drivers report zero on
+success. In that case a single-target build tries its only skel. For a
+multi-target build, set `GGML_HEXAGON_ARCH` to a built target such as `v73`.
+This setting cannot override a known mismatch.
+
+- `GGML_HEXAGON_AUTOPREEMPT`: unset or `0` (default, cooperative VTCM yield)
+  or `1` (forced preemption). This project builds forced support into the
+  v73 skel only. The skel rejects forced mode at configuration time if
+  support was omitted or the firmware lacks the required CRM APIs or
+  capabilities.
+- `GGML_HEXAGON_DSP_STALL_MS`: bounded response/stall timeout in milliseconds
+  (default `60000`) before the host quarantines an unresponsive session.
+- `GGML_HEXAGON_BATCH_LOG=<path>`: optional per-batch structured diagnostic
+  log for preemption latency and error investigation.
 
 ## Quantization recipe (AutoRound GGUF)
 

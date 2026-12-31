@@ -312,9 +312,13 @@ int op_allreduce(struct htp_ops_context * octx) {
                 return HTP_STATUS_INTERNAL_ERR;
             }
 #ifdef HTP_YIELD_BETWEEN_OPS
-            // A peer can take longer than the FuSa self-test period. Nothing lives in VTCM
-            // across this wait (before the reduction, or after it is written out).
-            htp_vtcm_yield(octx->ctx);
+            // A peer can take longer than the FuSa self-test period. Release VTCM on demand
+            // without reacquiring mid-wait; reacquire once all peers have arrived.
+            if (!htp_vtcm_release_for_wait(octx->ctx)) {
+                htp_fence_write(my_fence, fence_seq_exit, HTP_STATUS_INTERNAL_ERR);
+                htp_trace_event_stop(tr0, HTP_TRACE_EVT_FENCE, (uint16_t) fence_seq_entry);
+                return HTP_STATUS_INTERNAL_ERR;
+            }
 #endif
             hex_pause();
         }
@@ -322,6 +326,13 @@ int op_allreduce(struct htp_ops_context * octx) {
     asm volatile ("syncht" : : : "memory");
 
     htp_trace_event_stop(tr0, HTP_TRACE_EVT_FENCE, (uint16_t) fence_seq_entry);
+
+#ifdef HTP_YIELD_BETWEEN_OPS
+    if (nelem > 0 && !htp_vtcm_reacquire_for_batch(octx->ctx, true)) {
+        htp_fence_write(my_fence, fence_seq_exit, HTP_STATUS_INTERNAL_ERR);
+        return HTP_STATUS_INTERNAL_ERR;
+    }
+#endif
 
     // 2. Multi-threaded Reduction across assigned rank chunk
     if (nelem > 0) {
@@ -401,6 +412,8 @@ int op_allreduce(struct htp_ops_context * octx) {
         asm volatile ("syncht" : : : "memory");
     }
 
+    htp_batch_sync_hmx_status(octx);
+
     htp_fence_write(my_fence, fence_seq_exit, octx->status);
 
     for (uint32_t j = 0; j < n_ranks; j++) {
@@ -429,9 +442,13 @@ int op_allreduce(struct htp_ops_context * octx) {
                 return HTP_STATUS_INTERNAL_ERR;
             }
 #ifdef HTP_YIELD_BETWEEN_OPS
-            // A peer can take longer than the FuSa self-test period. Nothing lives in VTCM
-            // across this wait (before the reduction, or after it is written out).
-            htp_vtcm_yield(octx->ctx);
+            // Release VTCM on demand while waiting without reacquiring mid-wait, so a
+            // reacquire failure cannot retroactively invalidate the published exit status.
+            if (!htp_vtcm_release_for_wait(octx->ctx)) {
+                htp_fence_write(my_fence, fence_seq_exit, HTP_STATUS_INTERNAL_ERR);
+                htp_trace_event_stop(tr0, HTP_TRACE_EVT_FENCE, (uint16_t) fence_seq_exit);
+                return HTP_STATUS_INTERNAL_ERR;
+            }
 #endif
             hex_pause();
         }

@@ -46,6 +46,8 @@ struct dma_proxy_s {
     uint32_t                idx_submit; // monotonic, private to consumer
 
     qurt_thread_t           thread;
+    _Atomic uint32_t        started;
+    bool                    start_stuck;
     htp_thread_t            th;
     void *                  stack;
 };
@@ -54,8 +56,19 @@ typedef struct dma_proxy_s * dma_proxy_t;
 
 size_t      dma_proxy_sizeof(size_t capacity, uint32_t stack_size);
 size_t      dma_proxy_alignof(void);
-dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace);
-void        dma_proxy_free(dma_proxy_t p);
+dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace);
+int         dma_proxy_free(dma_proxy_t p);
+
+static inline bool dma_proxy_has_stuck_threads(const void * ptr) {
+    return ptr != NULL && ((const struct dma_proxy_s *) ptr)->start_stuck;
+}
+
+static inline uint32_t dma_proxy_get_tid(dma_proxy_t p) {
+    if (!p || atomic_load_explicit(&p->started, memory_order_acquire) == 0u) {
+        return 0u;
+    }
+    return (uint32_t) p->thread;
+}
 
 static inline bool dma_proxy_empty(dma_proxy_t p) {
     return p->idx_pop == atomic_load_explicit(&p->idx_write, memory_order_relaxed);

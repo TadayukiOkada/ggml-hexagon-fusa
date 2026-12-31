@@ -703,8 +703,6 @@ typedef struct {
 static void hmx_w8a8_matmul_worker(const htp_thread_t * th, void * data) {
     (void) th;
     hmx_w8a8_matmul_task_t * task = (hmx_w8a8_matmul_task_t *) data;
-    FARF(HIGH, "hmx-mm-w8a8-task: n_row_tiles %u n_col_tiles %u n_dot_tiles %u n_groups %u",
-         task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles, task->n_groups);
     core_dot_chunk_w8a8_sm(task->output, task->activation, task->weight, task->weight_bias,
                            task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles, task->n_groups);
 }
@@ -727,6 +725,8 @@ static inline void hmx_w8a8_matmul_task_init(
     task->n_col_tiles = n_col_tiles;
     task->n_dot_tiles = n_dot_tiles;
     task->n_groups    = n_groups;
+    FARF(HIGH, "hmx-mm-w8a8-task: n_row_tiles %u n_col_tiles %u n_dot_tiles %u n_groups %u",
+         task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles, task->n_groups);
 }
 
 // --- W8A8 HMX Drivers ---

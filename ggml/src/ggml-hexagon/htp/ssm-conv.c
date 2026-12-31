@@ -2150,7 +2150,7 @@ int op_ssm_conv_f32(struct htp_ops_context * octx) {
 
     FARF(HIGH, "ssm-conv-f32: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : mode %s\n",
          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
-         src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+         octx->src[1]->ne[0], octx->src[1]->ne[1], octx->src[1]->ne[2], octx->src[1]->ne[3],
          dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
          kparams->n_t == 1 ? "decode" : "prefill");
 

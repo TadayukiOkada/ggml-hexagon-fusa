@@ -79,6 +79,53 @@ if (HEXAGON_BUILD_ID)
     target_compile_definitions(${HTP_LIB} PRIVATE HTP_BUILD_ID="${HEXAGON_BUILD_ID}")
 endif()
 
+if (NOT DEFINED HEXAGON_AUTOPREEMPT_VERSION OR HEXAGON_AUTOPREEMPT_VERSION STREQUAL "")
+    set(HEXAGON_AUTOPREEMPT_VERSION 2)
+endif()
+set(_htp_ap_supported 0)
+if (HEXAGON_AUTOPREEMPT AND DSP_VERSION STREQUAL "v73")
+    if (NOT EXISTS "${HEXAGON_SDK_ROOT}/incs/HAP_compute_res.h")
+        message(FATAL_ERROR "htp-${DSP_VERSION}: HEXAGON_AUTOPREEMPT=ON requires ${HEXAGON_SDK_ROOT}/incs/HAP_compute_res.h")
+    endif()
+    file(READ "${HEXAGON_SDK_ROOT}/incs/HAP_compute_res.h" _hap_crm_hdr)
+    set(_htp_ap_missing "")
+    foreach(_sym
+            HAP_COMPUTE_RES_AUTONOMOUS_PREEMPTION
+            HAP_COMPUTE_RES_THREADS_FOR_AUTONOMOUS_PREEMPTION
+            crm_query_capability
+            crm_attr_set_vtcm_backup
+            crm_attr_set_threads
+            crm_cached_set_threads
+            crm_hmx_lock3
+            crm_hmx_unlock3
+            crm_get_preempt_data
+            crm_tid_preemption_lock
+            crm_tid_preemption_unlock)
+        string(FIND "${_hap_crm_hdr}" "${_sym}" _sym_pos)
+        if (_sym_pos LESS 0)
+            list(APPEND _htp_ap_missing "${_sym}")
+        endif()
+    endforeach()
+    if (_htp_ap_missing STREQUAL "")
+        set(_htp_ap_supported 1)
+    else()
+        message(FATAL_ERROR "htp-${DSP_VERSION}: HEXAGON_AUTOPREEMPT=ON requires autonomous preemption SDK symbols (missing: ${_htp_ap_missing})")
+    endif()
+endif()
+message(STATUS "htp-${DSP_VERSION}: HTP_AUTOPREEMPT_SUPPORTED=${_htp_ap_supported} (proto v${HEXAGON_AUTOPREEMPT_VERSION})")
+target_compile_definitions(${HTP_LIB} PRIVATE
+    HTP_SERIES_ID=2
+    HTP_AUTOPREEMPT_SUPPORTED=${_htp_ap_supported}
+    HTP_AUTOPREEMPT_VERSION=${HEXAGON_AUTOPREEMPT_VERSION})
+if (_htp_ap_supported)
+    # Every part of forced mode is built in: main.c accepts it at start. All FARF output goes through
+    # htp-preempt-log.c.
+    target_compile_definitions(${HTP_LIB} PRIVATE
+        HTP_AUTOPREEMPT_RUNTIME_READY=1
+        HAP_debug_v2=htp_preempt_debug_v2)
+    target_sources(${HTP_LIB} PRIVATE htp-preempt-log.c)
+endif()
+
 # Keep build-machine paths out of the skel (__FILE__ in asserts).
 target_compile_options(${HTP_LIB} PRIVATE
     -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=htp/

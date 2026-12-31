@@ -5,27 +5,74 @@
 #include <qurt_thread.h>
 #include <qurt_futex.h>
 #include <qurt_hvx.h>
+#include <qurt_timer.h>
 
 #include <HAP_compute_res.h>
+#include <HAP_perf.h>
 
 #include "hmx-queue.h"
 
 #define QURT_LOWEST_PRIO (254)
 
-static inline void hmx_lock(hmx_queue_t q) {
-    if (!q->hmx_locked) {
-        if (HAP_compute_res_hmx_lock(q->hap_rctx) == 0) {
-            q->hmx_locked = true;
-        } else {
-            FARF(ERROR, "hmx-queue: HAP_compute_res_hmx_lock failed\n");
-        }
+static int hmx_coop_lock(uint32_t rctx) {
+    return HAP_compute_res_hmx_lock(rctx);
+}
+
+static int hmx_coop_unlock(uint32_t rctx) {
+    return HAP_compute_res_hmx_unlock(rctx);
+}
+
+static uint64_t hmx_get_time_us(void) {
+    return HAP_perf_get_time_us();
+}
+
+#if defined(HTP_AUTOPREEMPT_SUPPORTED) && (HTP_AUTOPREEMPT_SUPPORTED)
+static int hmx_lock3(uint32_t rctx, struct htp_preempt_hmx_mutex * mutex, uint32_t timeout_us) {
+    compute_res_hmx_mutex_t m = { 0 };
+    const int err = HAP_compute_res_hmx_lock3(rctx, HAP_COMPUTE_RES_HMX_NON_SHARED, &m, timeout_us);
+    mutex->mutex  = m.mutex;
+    mutex->lock   = m.lock;
+    mutex->unlock = m.unlock;
+    return err;
+}
+
+static int hmx_unlock3(uint32_t rctx, struct htp_preempt_hmx_mutex * mutex) {
+    compute_res_hmx_mutex_t m = { 0 };
+    m.mutex  = mutex->mutex;
+    m.lock   = mutex->lock;
+    m.unlock = mutex->unlock;
+    return HAP_compute_res_hmx_unlock3(rctx, HAP_COMPUTE_RES_HMX_NON_SHARED, &m);
+}
+
+static void hmx_clear_acc(void) {
+    asm volatile("mxclracc.hf" ::: "memory");
+}
+#endif
+
+static const struct htp_preempt_hmx_ops hmx_ops = {
+    .coop_lock   = hmx_coop_lock,
+    .coop_unlock = hmx_coop_unlock,
+    .get_time_us = hmx_get_time_us,
+#if defined(HTP_AUTOPREEMPT_SUPPORTED) && (HTP_AUTOPREEMPT_SUPPORTED)
+    .lock3       = hmx_lock3,
+    .unlock3     = hmx_unlock3,
+    .clear_acc   = hmx_clear_acc,
+#endif
+};
+
+static inline bool hmx_lock(hmx_queue_t q) {
+    const bool had_error = hmx_queue_error(q) != 0;
+    const int  err       = htp_preempt_hmx_lock(&q->hmx);
+    if (err != 0 && !had_error) {
+        FARF(ERROR, "hmx-queue: failed to lock HMX: 0x%x (forced %d)", (unsigned) err, (int) q->hmx.forced);
     }
+    return err == 0;
 }
 
 static inline void hmx_unlock(hmx_queue_t q) {
-    if (q->hmx_locked) {
-        HAP_compute_res_hmx_unlock(q->hap_rctx);
-        q->hmx_locked = false;
+    const int err = htp_preempt_hmx_unlock(&q->hmx);
+    if (err != 0) {
+        FARF(ERROR, "hmx-queue: failed to unlock HMX: 0x%x (forced %d)", (unsigned) err, (int) q->hmx.forced);
     }
 }
 
@@ -50,12 +97,16 @@ static inline void hmx_queue_process(hmx_queue_t q, bool * killed) {
                 hmx_lock(q);
                 break;
             default:
-                hmx_lock(q);
+                if (!hmx_lock(q)) {
+                    break;  // skipped: idx_read still advances, and the error is sticky
+                }
+                htp_preempt_hmx_enter(&q->hmx);
                 htp_trace_event_start(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
                 d->func(&q->th, d->data);
                 // drain HMX VTCM stores before signaling completion to HVX workers
                 asm volatile("syncht" ::: "memory");
                 htp_trace_event_stop(q->th.trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                htp_preempt_hmx_leave(&q->hmx);
                 break;
         }
 
@@ -71,13 +122,18 @@ static inline void hmx_queue_process(hmx_queue_t q, bool * killed) {
 static void hmx_queue_thread(void * arg) {
     hmx_queue_t q = (hmx_queue_t) arg;
 
+    atomic_store_explicit(&q->started, 1u, memory_order_release);
+    if (atomic_load_explicit(&q->killed, memory_order_acquire)) {
+        FARF(HIGH, "hmx-queue-thread (tid %u): aborted on late start", q->th.tid);
+        return;
+    }
     FARF(HIGH, "hmx-queue-thread (tid %u): started", q->th.tid);
 
     bool killed = false;
 
     unsigned int poll_cnt  = HMX_QUEUE_POLL_COUNT;
     unsigned int prev_seqn = 0;
-    while (!killed) {
+    while (!killed && !atomic_load_explicit(&q->killed, memory_order_acquire)) {
         unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
         if (seqn == prev_seqn) {
             // drop HVX context before spinning/sleeping
@@ -116,7 +172,10 @@ size_t hmx_queue_alignof(void) {
     return HEX_L2_LINE_SIZE;
 }
 
-hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, dma_queue_t * dma, struct htp_thread_trace * trace) {
+hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uint32_t hap_rctx, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace) {
+    if (!ptr || !tid_alloc) {
+        return NULL;
+    }
     capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
     size_t size_q    = hex_align_up(sizeof(struct hmx_queue_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct hmx_queue_desc), HEX_L2_LINE_SIZE);
@@ -130,10 +189,12 @@ hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uin
     q->capacity = capacity;
     q->idx_mask = capacity - 1;
     q->idx_pop  = 0;
-    q->hap_rctx = hap_rctx;
+    htp_preempt_hmx_init(&q->hmx, &hmx_ops, hap_rctx);
     atomic_init(&q->idx_write, 0);
     atomic_init(&q->idx_read,  0);
     atomic_init(&q->seqn,      0);
+    atomic_init(&q->started,   0u);
+    atomic_init(&q->killed,    false);
 
     q->desc = (struct hmx_queue_desc *) block;
     block += size_desc;
@@ -142,7 +203,10 @@ hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uin
     q->stack = block;
     memset(q->stack, 0, stack_size);
 
-    htp_thread_init(&q->th, dma, trace);
+    if (!htp_thread_init_ctx(&q->th, tid_alloc, dma, trace)) {
+        FARF(ERROR, "hmx-queue: thread slot allocation overflow");
+        return NULL;
+    }
 
     // Match caller thread priority (same pattern as work-queue.c).
     int prio = qurt_thread_get_priority(qurt_thread_get_id());
@@ -166,21 +230,57 @@ hmx_queue_t hmx_queue_init(void * ptr, size_t capacity, uint32_t stack_size, uin
         return NULL;
     }
 
+    for (unsigned int wait = 0; wait < 5000u; wait++) {
+        if (atomic_load_explicit(&q->started, memory_order_acquire) != 0u) {
+            break;
+        }
+        qurt_timer_sleep(200);
+    }
+    if (atomic_load_explicit(&q->started, memory_order_acquire) == 0u) {
+        FARF(ERROR, "hmx-queue: timed out waiting for worker thread to start");
+        atomic_store_explicit(&q->killed, true, memory_order_release);
+        unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_relaxed) + 1u;
+        atomic_store_explicit(&q->seqn, seqn, memory_order_release);
+        qurt_futex_wake(&q->seqn, 1);
+        q->start_stuck = true;
+        return NULL;
+    }
+
     FARF(HIGH, "hmx-queue: capacity %u\n", capacity);
 
     return q;
 }
 
-void hmx_queue_free(hmx_queue_t q) {
+int hmx_queue_free(hmx_queue_t q) {
     if (!q) {
-        return;
+        return 0;
     }
 
-    // Tell the worker to exit.
-    hmx_queue_flush(q);
-    hmx_queue_signal(q, HMX_QUEUE_KILL);
-    hmx_queue_flush(q);
+    if (q->thread) {
+        if (atomic_load_explicit(&q->started, memory_order_acquire) == 0u) {
+            // Worker never entered its body: do not block in flush/join; caller must quarantine.
+            atomic_store_explicit(&q->killed, true, memory_order_release);
+            unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_relaxed) + 1u;
+            atomic_store_explicit(&q->seqn, seqn, memory_order_release);
+            qurt_futex_wake(&q->seqn, 1);
+            return -1;
+        }
+        // Tell the worker to exit.
+        hmx_queue_flush(q);
+        hmx_queue_control(q, HMX_QUEUE_KILL);
+        hmx_queue_flush(q);
 
-    int status;
-    qurt_thread_join(q->thread, &status);
+        int status = 0;
+        int jrc = qurt_thread_join(q->thread, &status);
+        // Under QuRT's default LEGACY detach state, QURT_ENOTHREAD means the thread already exited.
+        if (jrc != 0
+#ifdef QURT_ENOTHREAD
+            && jrc != QURT_ENOTHREAD
+#endif
+        ) {
+            return jrc;
+        }
+        q->thread = 0;
+    }
+    return 0;
 }
