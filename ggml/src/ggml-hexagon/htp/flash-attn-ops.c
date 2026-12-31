@@ -1444,7 +1444,7 @@ static __attribute__((noinline)) void fa_hvx_scores_sfm_f32(
         m_new                     = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
         const HVX_Vector diff_b2  = HVX_OP_MUL_F32(HVX_OP_SUB_F32(m_prev, m_new), v_log2e);
         const HVX_Vector diff_f16 = htp_fa_rescale_diff(diff_b2, diff_b2);
-        const HVX_Vector ms_f16   = hvx_vec_exp2_neg_f16(diff_f16);
+        const HVX_Vector ms_f16   = htp_fa_rescale_exp2(diff_f16);
         ms                        = hvx_vec_get_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16)));
     }
 
@@ -1512,7 +1512,7 @@ static inline __attribute__((always_inline)) void fa_hvx_scores_sfm_impl(
     const HVX_Vector m_new    = Q6_Vsf_vmax_VsfVsf(v_max, m_prev);
     const HVX_Vector diff_vec = HVX_OP_SUB_F32(m_prev, m_new);
     const HVX_Vector diff_f16 = htp_fa_rescale_diff(diff_vec, diff_vec);
-    const HVX_Vector ms_f16   = hvx_vec_exp2_neg_f16(hvx_vec_mul_f16_f16(htp_fa_log2_input(diff_f16), v_log2e));
+    const HVX_Vector ms_f16   = htp_fa_rescale_exp2(hvx_vec_mul_f16_f16(htp_fa_log2_input(diff_f16), v_log2e));
     const HVX_Vector ms_vec   = Q6_V_lo_W(hvx_vec_f16_to_f32(ms_f16));
 
     const HVX_Vector v_m_f16 = hvx_vec_f32_to_f16(m_new, m_new);

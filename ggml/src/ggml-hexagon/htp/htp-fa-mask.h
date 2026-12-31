@@ -135,6 +135,15 @@ static inline HVX_Vector htp_fa_rescale_diff(HVX_Vector lo, HVX_Vector hi) {
     return hvx_vec_f32_to_f16(Q6_Vsf_vmax_VsfVsf(lo, floor), Q6_Vsf_vmax_VsfVsf(hi, floor));
 }
 
+// Keep the rescale of a row whose maximum did not change exactly 1.0 (0x3c00)
+// so unchanged-max blocks do not compound hvx_vec_exp2_neg_f16(0) rounding
+// across long KV caches (e.g. kv=20001 -> 313 blocks).
+static inline HVX_Vector htp_fa_rescale_exp2(HVX_Vector diff_f16) {
+    const HVX_Vector     res    = hvx_vec_exp2_neg_f16(diff_f16);
+    const HVX_VectorPred q_same = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(diff_f16, Q6_Vh_vsplat_R(0x7fff)), Q6_V_vzero());
+    return Q6_V_vmux_QVV(q_same, Q6_Vh_vsplat_R(0x3c00), res);
+}
+
 // F32 indexed bias uses two private gather vectors per chunk. After their
 // last read we can keep the full scores there until the row maximum is known.
 // The keep predicate includes both the mask and the final partial chunk.

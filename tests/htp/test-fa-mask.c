@@ -786,6 +786,11 @@ static int verify_softmax_bounds(void) {
     HVX_Vector jump = hvx_vec_splat_f32(-131008.f);
     hvx_vmem(lanes) = hvx_vec_exp2_neg_f16(htp_fa_rescale_diff(jump, zero));
     if ((float) lanes[0] != 0 || !((float) lanes[63] > 0.99f)) return 107;
+    // Unchanged-max rescale must be exact 1.0 (0x3c00) for both +0 and -0.
+    hvx_vmem(lanes) = htp_fa_rescale_exp2(htp_fa_rescale_diff(jump, zero));
+    if ((float) lanes[0] != 0.f || ((const uint16_t *) lanes)[63] != 0x3c00) return 107;
+    hvx_vmem(lanes) = htp_fa_rescale_exp2(Q6_Vh_vsplat_R(0x8000));
+    if (((const uint16_t *) lanes)[0] != 0x3c00) return 107;
     for (int sign = -1; sign <= 1; sign += 2) {
         HVX_Vector z = hvx_vec_splat_f16(sign * 50000.f);
         hvx_vmem(lanes) = htp_fa_add_score(z, z);

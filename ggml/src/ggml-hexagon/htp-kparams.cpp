@@ -3981,7 +3981,9 @@ static bool htp_kparams_solve_pool_2d(
     kparams->pool_op          = (uint32_t) params[0];
 
     const bool exact_tiling = (kparams->pad_x == 0 && kparams->pad_y == 0 &&
-                               kparams->stride_x == kparams->kernel_x && kparams->stride_y == kparams->kernel_y);
+                               kparams->stride_x == kparams->kernel_x && kparams->stride_y == kparams->kernel_y &&
+                               (uint64_t) kparams->dst_x * kparams->kernel_x <= kparams->src_x &&
+                               (uint64_t) kparams->dst_y * kparams->kernel_y <= kparams->src_y);
     const bool fast_ok      = exact_tiling && (kparams->kernel_x == 1 || kparams->kernel_x == 2);
     const bool narrow_ok    = fast_ok && ((uint64_t) kparams->dst_x * kparams->kernel_x <= 32);
     const bool global_ok    = exact_tiling &&

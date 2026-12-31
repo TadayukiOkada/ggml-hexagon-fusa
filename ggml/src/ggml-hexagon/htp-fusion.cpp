@@ -326,6 +326,7 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
     const htp_op_code base_op = is_id ? HTP_OP_MUL_MAT_ID : HTP_OP_MUL_MAT;
     const htp_op_code nx_op   = is_id ? HTP_OP_MUL_MAT_ID_NX : HTP_OP_MUL_MAT_NX;
     if (prev.opcode != base_op && prev.opcode != nx_op) return false;
+    if (htp_mm_nx_conflicts(prev, cur)) return false;
 
     const uint32_t curr_n     = (uint32_t) prev.outputs.size();
     const uint32_t new_n      = curr_n + 1;

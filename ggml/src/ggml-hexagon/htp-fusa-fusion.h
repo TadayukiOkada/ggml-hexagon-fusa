@@ -140,3 +140,45 @@ static int htp_private_reads(const htp_ptr_map & uses, const ggml_tensor * node,
     }
     return reads;
 }
+
+// fork: MUL_MAT_NX / MUL_MAT_ID_NX run prev and cur as independent parallel matmuls.
+// Reject fusion if cur reads any output of prev (e.g. gate output used as up scale)
+// or if cur's output aliases any input or output of prev.
+static bool htp_mm_nx_conflicts(const htp_opnode & prev, const htp_opnode & cur) {
+    auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!a || !b) {
+            return false;
+        }
+        for (const ggml_tensor * t = a; t != nullptr; t = t->view_src) {
+            if (t == b) {
+                return true;
+            }
+        }
+        for (const ggml_tensor * t = b; t != nullptr; t = t->view_src) {
+            if (t == a) {
+                return true;
+            }
+        }
+        return htp_tensors_overlap(a, b);
+    };
+    for (const ggml_tensor * out : prev.outputs) {
+        for (const ggml_tensor * in : cur.inputs) {
+            if (aliases(in, out)) {
+                return true;
+            }
+        }
+        for (const ggml_tensor * cur_out : cur.outputs) {
+            if (aliases(cur_out, out)) {
+                return true;
+            }
+        }
+    }
+    for (const ggml_tensor * in : prev.inputs) {
+        for (const ggml_tensor * cur_out : cur.outputs) {
+            if (aliases(cur_out, in)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}

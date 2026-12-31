@@ -131,7 +131,10 @@ static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, 
     const bool hvx_tiled = (kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW || kernel_type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) &&
                            ggml_nrows(src1) > 32;
     const double flops = 2.0 * src0->ne[0] * src0->ne[1] * ggml_nrows(src1);
-    const double rate  = src0_weight && !hvx_float && !hvx_smallk && !hvx_tiled ? 5.0e9 : htp_mm_flop_per_ms(kernel_type);
+    // Batched F8_E4M3 on the HVX tiled kernel reaches ~50 GFLOP/s on v73 (2048x640x3 x 512: 80.7 ms);
+    // estimate at 0.7 of that (35 GFLOP/s) rather than the 80 GFLOP/s of F16/quantized HVX-tiled.
+    const double hvx_rate = (hvx_tiled && src0->type == GGML_TYPE_F8_E4M3) ? 35.0e6 : htp_mm_flop_per_ms(kernel_type);
+    const double rate  = src0_weight && !hvx_float && !hvx_smallk && !hvx_tiled ? 5.0e9 : hvx_rate;
     double       est   = (std::max)(flops / rate, (double) ggml_nbytes(src0) / 45.0e6);
     // With a short K the HVX float kernels are bound by the number of dot products, not by FLOP:
     // the depthwise 3x3 convolution of NeMo's offline pre-encoder (K = 9, one weight row x 49533 x

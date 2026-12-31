@@ -87,7 +87,7 @@ if [ $ops -eq 1 ]; then
         echo "ops: the support run failed (rc=$rc), no list of tests" | tee -a "$summary"
         exit 1
     fi
-    # 0033-support-whole-graph.patch makes the support run list the whole-graph tests (fusions) too; the names
+    # 0001-common-and-main.patch makes the support run list the whole-graph tests (fusions) too; the names
     # below are the runs with another setting
     # LORA_FUSION_UNFUSED: the LORA_FUSION cases with the chains left unfused (GGML_HEXAGON_LORA_UNFUSED),
     # the adapter weights flat on the flat-weight matmuls, as when a fused op does not fit
@@ -96,10 +96,11 @@ if [ $ops -eq 1 ]; then
     # *_FWHT0: the matmuls with GGML_HEXAGON_MM_FWHT=0. The FWHT rotation of the default clips the uniform
     # random test weights, so tests/known-failures.txt allows larger errors there; these runs keep upstream's limit
     variants="FLASH_ATTN_EXT_HVX FLASH_ATTN_EXT_W8A8 LORA_FUSION_UNFUSED MUL_MAT_FWHT0 MUL_MAT_ID_FWHT0 MUL_MAT_GLU_FWHT0
-        MUL_MAT_ADD_RESIDUAL_FWHT0 NORM_MUL_MAT_FWHT0 MUL_MAT_FUSION_FWHT0 MUL_MAT_ADD_FWHT0 MUL_MAT_ID_SHARED_FWHT0"
+        MUL_MAT_ADD_RESIDUAL_FWHT0 NORM_MUL_MAT_FWHT0 MUL_MAT_FUSION_FWHT0 MUL_MAT_ADD_FWHT0 MUL_MAT_ID_SHARED_FWHT0
+        MUL_MAT_EPILOGUE_FWHT0 MUL_MAT_GROUP_FWHT0"
     { grep -aoE '^  [A-Za-z_0-9]+\(' "$out/support.log" | tr -d ' ('; printf '%s\n' $variants; } | sort -u > "$out/ops.txt"
     if ! grep -q '^MUL_MAT_FUSION$' "$out/ops.txt"; then
-        echo "ops: the support run lists no whole-graph tests (0033-support-whole-graph.patch missing?)" | tee -a "$summary"
+        echo "ops: the support run lists no whole-graph tests (0001-common-and-main.patch missing?)" | tee -a "$summary"
         exit 1
     fi
     echo "ops: $(wc -l < "$out/ops.txt")" | tee -a "$summary"
