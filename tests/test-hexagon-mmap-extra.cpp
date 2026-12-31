@@ -914,7 +914,10 @@ int main(int argc, char ** argv) {
     // takes the physical HTP_OP_CPY_FENCE path.
     setenv("GGML_HEXAGON_DEVICES", "HTP0,HTP1,HTP2", 1);
 
-    setenv("GGML_HEXAGON_ARCH", "v73", 1);
+    // Keep small buffers distinct in size (no 2 MiB DMA64 padding) and use
+    // device buffers on every built architecture without forcing v73.
+    setenv("GGML_HEXAGON_DMA64", "0", 1);
+    setenv("GGML_HEXAGON_HOSTBUF", "0", 1);
     setenv("GGML_HEXAGON_OPBATCH", std::to_string(BATCH_SIZE).c_str(), 1);
     setenv("GGML_HEXAGON_OPFUSION", "1", 1);
     setenv("GGML_HEXAGON_AR_SELECT", "2", 1);

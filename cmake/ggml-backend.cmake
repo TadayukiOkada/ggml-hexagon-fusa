@@ -20,6 +20,27 @@ function(hexagon_adapt_backend)
 #include "ggml-backend-hexagon-hooks.h"]=])
     replace_backend_hook("return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));"
                          "return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer)) && hexagon_host_accessible(buffer);")
+    replace_backend_hook([=[bool ggml_backend_buffer_is_multi_buffer(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+    return buffer->iface.free_buffer == ggml_backend_multi_buffer_free_buffer;
+}]=]
+                         [=[bool ggml_backend_buffer_is_multi_buffer(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+    return buffer->iface.free_buffer == ggml_backend_multi_buffer_free_buffer;
+}
+
+static bool hexagon_multi_buffer_host_accessible(ggml_backend_buffer_t buffer) {
+    ggml_backend_multi_buffer_context * ctx = (ggml_backend_multi_buffer_context *) buffer->context;
+    if (!ctx || ctx->n_buffers == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->n_buffers; i++) {
+        if (!ggml_backend_buffer_is_host(ctx->buffers[i])) {
+            return false;
+        }
+    }
+    return true;
+}]=])
     replace_backend_hook("ggml_backend_synchronize(backend);\n    return err;"
                          "ggml_backend_synchronize(backend);\n    return hexagon_sync_status(err, &backend, 1);")
     replace_backend_hook("ggml_backend_sched_synchronize(sched);\n    return err;"

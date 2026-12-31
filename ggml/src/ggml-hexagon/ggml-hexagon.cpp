@@ -784,6 +784,8 @@ inline ggml_tensor ggml_hexagon_session::make_fence_tensor(const volatile void *
 
 static bool htp_session_mem_unsafe(const ggml_hexagon_session * sess,
                                    const ggml_hexagon_shared_buffer * sbuf);  // htp-preempt-session.h
+static bool htp_session_tensor_unsafe(const ggml_hexagon_session * sess,
+                                      const ggml_tensor * t);  // htp-preempt-session.h
 static void htp_session_sync_failed(ggml_hexagon_session * sess, const char * api, uint32_t status);
 static bool htp_session_poison_buf(ggml_hexagon_session * sess, const ggml_hexagon_shared_buffer * sbuf,
                                    void * data, size_t size, size_t n_copies = 1,
@@ -1042,6 +1044,11 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
         if (sizes[i] == 0) {
             continue;
         }
+        if (htp_session_tensor_unsafe(sess, tensors[i])) {
+            htp_session_sync_failed(sess, "set_tensor_n",
+                                    sess->last_error > HTP_STATUS_OK ? sess->last_error.load() : (uint32_t) HTP_STATUS_INTERNAL_ERR);
+            continue;
+        }
         if (is_weights) {
             ggml_hexagon_tensor_set_flags(tensors[i], HTP_TENSOR_WEIGHT);
         }
@@ -1159,6 +1166,11 @@ static void ggml_backend_hexagon_host_buffer_set_tensor_n(ggml_backend_buffer_t 
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
+            continue;
+        }
+        if (htp_session_tensor_unsafe(sess, tensors[i])) {
+            htp_session_sync_failed(sess, "host_set_tensor_n",
+                                    sess->last_error > HTP_STATUS_OK ? sess->last_error.load() : (uint32_t) HTP_STATUS_INTERNAL_ERR);
             continue;
         }
         if (htp_tensor_is_stored_f16(tensors[i])) {

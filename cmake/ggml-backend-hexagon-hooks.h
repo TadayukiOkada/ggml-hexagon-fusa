@@ -7,9 +7,14 @@ static void * hexagon_backend_proc(ggml_backend_dev_t dev, const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+static bool hexagon_multi_buffer_host_accessible(ggml_backend_buffer_t buffer);
+
 // A host-visible allocation can become unsafe even when the owning session
 // is healthy. Force copies through get_tensor/set_tensor in that case.
 static bool hexagon_host_accessible(ggml_backend_buffer_t buffer) {
+    if (ggml_backend_buffer_is_multi_buffer(buffer)) {
+        return hexagon_multi_buffer_host_accessible(buffer);
+    }
     using query = bool (*)(ggml_backend_buffer_t);
     auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
     auto fn = reinterpret_cast<query>(hexagon_backend_proc(dev, "ggml_backend_hexagon_host_accessible"));

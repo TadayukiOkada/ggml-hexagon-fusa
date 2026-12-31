@@ -162,10 +162,29 @@ static bool htp_session_mem_unsafe(const ggml_hexagon_session * sess, const ggml
                      (sbuf->mem && sbuf->mem->quarantined_refs.load(std::memory_order_acquire) != 0u)));
 }
 
+// Accept direct Hexagon allocations (shared_buffer) and internal fence buffers,
+// rejecting wrapper buffers such as ggml_backend_multi_buffer that inherit buft.
+static const ggml_hexagon_shared_buffer * htp_session_buffer_sbuf(const ggml_backend_buffer * buffer) {
+    if (!buffer || !buffer->context || !ggml_backend_buffer_is_hexagon(buffer)) {
+        return nullptr;
+    }
+    if (buffer->iface.free_buffer != ggml_backend_hexagon_buffer_free_buffer &&
+        buffer->iface.free_buffer != nullptr) {
+        return nullptr;
+    }
+    return static_cast<const ggml_hexagon_shared_buffer *>(buffer->context);
+}
+
 // The build-tree ggml-base queries individual allocations before using raw
 // host pointers. A quarantined clone can belong to a different device.
 static bool ggml_backend_hexagon_host_accessible(ggml_backend_buffer_t buffer) {
-    if (!buffer || !ggml_backend_buffer_is_hexagon(buffer) || !buffer->context) {
+    if (!buffer || !ggml_backend_buffer_is_hexagon(buffer)) {
+        return false;
+    }
+    if (buffer->size == 0 && !buffer->context && !buffer->iface.free_buffer) {
+        return true;
+    }
+    if (!buffer->context || buffer->iface.free_buffer != ggml_backend_hexagon_buffer_free_buffer) {
         return false;
     }
     const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(buffer->context);
@@ -186,8 +205,7 @@ static bool htp_session_tensor_unsafe(const ggml_hexagon_session * sess, const g
         return true;
     }
     for (; t != nullptr; t = t->view_src) {
-        if (t->buffer && ggml_backend_buffer_is_hexagon(t->buffer)) {
-            const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(t->buffer->context);
+        if (const auto * sbuf = htp_session_buffer_sbuf(t->buffer)) {
             if (htp_session_mem_unsafe(sess, sbuf)) {
                 return true;
             }
@@ -265,10 +283,7 @@ struct htp_assembled_fence_pins {
     std::vector<htp_session_guard::fence> entries;
 
     bool add(ggml_hexagon_session * sess, const ggml_tensor * sync_tensor, uint32_t seq, bool is_writer) {
-        if (!sync_tensor || !sync_tensor->buffer || !ggml_backend_buffer_is_hexagon(sync_tensor->buffer)) {
-            return true;
-        }
-        const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(sync_tensor->buffer->context);
+        const auto * sbuf = sync_tensor ? htp_session_buffer_sbuf(sync_tensor->buffer) : nullptr;
         if (!sbuf || !sbuf->fence_pool || !sync_tensor->data) {
             return true;
         }

@@ -758,13 +758,18 @@ static void suite_multi_dev_fences() {
 
 static void suite_quarantine_isolation(bool host_buffers) {
     setenv("GGML_HEXAGON_HOSTBUF", host_buffers ? "1" : "0", 1);
+    if (host_buffers) {
+        setenv("GGML_HEXAGON_MBUF", "512,4k", 1);
+    }
     setenv("GGML_HEXAGON_DEVICES", "HTP0,HTP1,HTP2", 1);
     setenv("GGML_HEXAGON_DSP_STALL_MS", "200", 1);
     setenv("GGML_HEXAGON_DIAG_WAIT", "0", 1);
 
     ggml_backend_reg_t reg = load_hexagon_and_bind();
     auto fn_state = reinterpret_cast<preempt_state_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_preempt_state"));
-    CHECK(fn_state != nullptr);
+    using host_accessible_fn = bool (*)(ggml_backend_buffer_t);
+    auto fn_host_acc = reinterpret_cast<host_accessible_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_host_accessible"));
+    CHECK(fn_state != nullptr && fn_host_acc != nullptr);
 
     ggml_backend_dev_t dev0 = ggml_backend_dev_by_name("HTP0");
     ggml_backend_dev_t dev1 = ggml_backend_dev_by_name("HTP1");
@@ -776,13 +781,14 @@ static void suite_quarantine_isolation(bool host_buffers) {
     CHECK(b0 && b1 && b2);
 
     const size_t ctx_sz = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2;
-    std::vector<uint8_t> m0(ctx_sz), mw(ctx_sz), m1(ctx_sz), mok(ctx_sz), m2(ctx_sz);
+    std::vector<uint8_t> m0(ctx_sz), mw(ctx_sz), m1(ctx_sz), mok(ctx_sz), m2(ctx_sz), mmb(ctx_sz);
     ggml_context * ctx0  = ggml_init({ ctx_sz, m0.data(), true });
     ggml_context * ctxw  = ggml_init({ ctx_sz, mw.data(), true });
     ggml_context * ctx1  = ggml_init({ ctx_sz, m1.data(), true });
     ggml_context * ctxok = ggml_init({ ctx_sz, mok.data(), true });
     ggml_context * ctx2  = ggml_init({ ctx_sz, m2.data(), true });
-    CHECK(ctx0 && ctxw && ctx1 && ctxok && ctx2);
+    ggml_context * ctxmb = host_buffers ? ggml_init({ ctx_sz, mmb.data(), true }) : nullptr;
+    CHECK(ctx0 && ctxw && ctx1 && ctxok && ctx2 && (!host_buffers || ctxmb));
 
     ggml_tensor * a0     = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 64);
     ggml_tensor * w0     = ggml_new_tensor_2d(ctxw, GGML_TYPE_Q4_0, 256, 64);
@@ -793,6 +799,9 @@ static void suite_quarantine_isolation(bool host_buffers) {
     ggml_tensor * act1   = ggml_new_tensor_2d(ctxok, GGML_TYPE_F32, 256, 4);
     ggml_tensor * x2     = ggml_new_tensor_1d(ctx2, GGML_TYPE_F32, 64);
     ggml_tensor * y2     = ggml_add(ctx2, x2, x2);
+    ggml_tensor * mb_a   = host_buffers ? ggml_new_tensor_1d(ctxmb, GGML_TYPE_F32, 1024) : nullptr;
+    ggml_tensor * mb_b   = host_buffers ? ggml_new_tensor_1d(ctxmb, GGML_TYPE_F32, 1024) : nullptr;
+    ggml_tensor * mb_av  = host_buffers ? ggml_view_1d(ctxmb, mb_a, 64, 0) : nullptr;
 
     ggml_backend_buffer_t buf0  = host_buffers
         ? ggml_backend_alloc_ctx_tensors_from_buft(ctx0, ggml_backend_dev_host_buffer_type(dev0))
@@ -803,9 +812,24 @@ static void suite_quarantine_isolation(bool host_buffers) {
         : ggml_backend_alloc_ctx_tensors(ctx1, b1);
     ggml_backend_buffer_t bufok = ggml_backend_alloc_ctx_tensors(ctxok, b1);
     ggml_backend_buffer_t buf2  = ggml_backend_alloc_ctx_tensors(ctx2, b2);
-    CHECK(buf0 && bufw && buf1 && bufok && buf2);
+    ggml_backend_buffer_t bufmb = host_buffers
+        ? ggml_backend_alloc_ctx_tensors_from_buft(ctxmb, ggml_backend_dev_host_buffer_type(dev1))
+        : nullptr;
+    CHECK(buf0 && bufw && buf1 && bufok && buf2 && (!host_buffers || bufmb));
     CHECK(ggml_backend_buffer_is_host(buf0) == host_buffers);
     CHECK(ggml_backend_buffer_is_host(buf1) == host_buffers);
+    if (host_buffers) {
+        CHECK(ggml_backend_buffer_is_multi_buffer(bufmb));
+        CHECK(mb_a->buffer != mb_b->buffer);
+        CHECK(ggml_backend_buffer_is_host(mb_a->buffer));
+        CHECK(ggml_backend_buffer_is_host(mb_b->buffer));
+        CHECK(ggml_backend_buffer_is_host(bufmb));
+        // Direct proc calls must never misinterpret wrapper buffer contexts.
+        CHECK(!fn_host_acc(bufmb));
+        ggml_backend_buffer_t zero_buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev1), 0);
+        CHECK(zero_buf && ggml_backend_buffer_is_host(zero_buf));
+        ggml_backend_buffer_free(zero_buf);
+    }
     ggml_backend_buffer_set_usage(bufw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     std::vector<uint8_t> pat_a0(ggml_nbytes(a0), 0x42);
@@ -824,8 +848,14 @@ static void suite_quarantine_isolation(bool host_buffers) {
     ggml_backend_tensor_set(ok_dst, pat_ok.data(), 0, pat_ok.size());
     ggml_backend_tensor_set(x2, pat_x2.data(), 0, pat_x2.size());
 
-    // Share buf1 (HTP1) and buf2 (HTP2) with HTP0 via cross-session copies where HTP0 is src
-    // (so HTP0 clones buf1 and buf2 into its cloned_buffers) while all devices are healthy.
+    // Share buf1 (HTP1), buf2 (HTP2), and mb_a's child buffer with HTP0 via cross-session copies
+    // where HTP0 is src (so HTP0 clones them into its cloned_buffers) while all devices are healthy.
+    std::vector<uint8_t> pat_mb(host_buffers ? ggml_nbytes(mb_a) : 0, 0x55);
+    if (host_buffers) {
+        ggml_backend_tensor_set(mb_a, pat_mb.data(), 0, pat_mb.size());
+        ggml_backend_tensor_set(mb_b, pat_mb.data(), 0, pat_mb.size());
+        ggml_backend_tensor_copy_async(b0, b1, a0, mb_av);
+    }
     ggml_backend_tensor_copy_async(b0, b1, a0, x1);
     ggml_backend_tensor_copy_async(b0, b2, a0, x2);
     ggml_backend_synchronize(b0);
@@ -833,6 +863,9 @@ static void suite_quarantine_isolation(bool host_buffers) {
     ggml_backend_synchronize(b2);
     ggml_backend_tensor_set(x1, pat_x1.data(), 0, pat_x1.size());
     ggml_backend_tensor_set(x2, pat_x2.data(), 0, pat_x2.size());
+    if (host_buffers) {
+        ggml_backend_tensor_set(mb_a, pat_mb.data(), 0, pat_mb.size());
+    }
 
     // Enqueue an unflushed batch on HTP2 touching buf2 + an event BEFORE HTP0 is quarantined,
     // to exercise flush_batch() defense-in-depth on late peer quarantine.
@@ -900,6 +933,11 @@ static void suite_quarantine_isolation(bool host_buffers) {
     // 3. cpy_tensor_async must reject quarantined dst (leaving a0 bytes intact).
     CHECK(!ggml_backend_buffer_is_host(buf0));
     CHECK(!ggml_backend_buffer_is_host(buf1));
+    if (host_buffers) {
+        CHECK(!ggml_backend_buffer_is_host(mb_a->buffer));
+        CHECK(ggml_backend_buffer_is_host(mb_b->buffer));
+        CHECK(!ggml_backend_buffer_is_host(bufmb));
+    }
     ggml_backend_tensor_copy_async(b1, b0, ok_src, a0);
     CHECK(std::memcmp(a0->data, pat_a0.data(), pat_a0.size()) == 0);
     ggml_backend_tensor_copy(ok_src, a0);
@@ -944,6 +982,18 @@ static void suite_quarantine_isolation(bool host_buffers) {
     ggml_backend_tensor_copy(x1, a0);
     CHECK(std::memcmp(a0->data, pat_a0.data(), pat_a0.size()) == 0);
 
+    // Mixed healthy + peer-quarantined set_tensor_n on the same host buft must not mutate mb_a.
+    if (host_buffers) {
+        std::vector<uint8_t> batch_data(pat_mb.size() * 2, 0x66);
+        ggml_tensor * const batch_t[2] = { mb_b, mb_a };
+        const size_t offs[2] = { 0, 0 };
+        const size_t szs[2]  = { pat_mb.size(), pat_mb.size() };
+        const size_t doffs[2] = { 0, pat_mb.size() };
+        ggml_backend_tensor_set_n(batch_t, batch_data.data(), offs, szs, doffs, 2);
+        CHECK(std::memcmp(mb_b->data, batch_data.data(), pat_mb.size()) == 0);
+        CHECK(std::memcmp(mb_a->data, pat_mb.data(), pat_mb.size()) == 0);
+    }
+
     // 6. HTP2's pre-enqueued batch referencing newly quarantined buf2 must be dropped at flush_batch()
     //    without submitting to DSP, while directly publishing INTERNAL_ERR on ev2's slot.
     const int writes_before_b2 = g_write_calls.load();
@@ -964,6 +1014,12 @@ static void suite_quarantine_isolation(bool host_buffers) {
 
     ggml_backend_buffer_free(buf_mm);
     ggml_free(ctx_mm);
+    if (bufmb) {
+        ggml_backend_buffer_free(bufmb);
+    }
+    if (ctxmb) {
+        ggml_free(ctxmb);
+    }
     ggml_backend_buffer_free(buf2);
     ggml_backend_buffer_free(bufok);
     ggml_backend_buffer_free(buf1);

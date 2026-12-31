@@ -34,6 +34,20 @@ constexpr size_t STUB_VTCM_SIZE      = 8ull * 1024 * 1024;
 constexpr size_t STUB_MAX_PINNED_MEM = 4ull * 1024 * 1024 * 1024;
 constexpr size_t STUB_PAGE_SIZE      = 4096;
 
+static int stub_default_arch() {
+#ifdef GGML_HEXAGON_BUILT_ARCHS
+    static constexpr int built[] = { GGML_HEXAGON_BUILT_ARCHS };
+    for (int arch : built) {
+        if (arch == STUB_DEFAULT_ARCH) {
+            return STUB_DEFAULT_ARCH;
+        }
+    }
+    return built[0];
+#else
+    return STUB_DEFAULT_ARCH;
+#endif
+}
+
 struct stub_alloc_info {
     int    fd;
     size_t size;
@@ -314,7 +328,7 @@ int htpdrv_get_arch(int domain_id, int * arch) {
     if (!arch) {
         return AEE_EFAILED;
     }
-    *arch = STUB_DEFAULT_ARCH;
+    *arch = stub_default_arch();
     return AEE_SUCCESS;
 }
 
@@ -471,7 +485,8 @@ HTPDRV_API int remote_handle_control(uint32_t req, void * data, uint32_t datalen
     if (req == DSPRPC_GET_DSP_INFO && data && datalen >= sizeof(struct remote_dsp_capability)) {
         auto * cap = static_cast<struct remote_dsp_capability *>(data);
         if (cap->attribute_ID == ARCH_VER) {
-            cap->capability = ((STUB_DEFAULT_ARCH / 10) << 4) | (STUB_DEFAULT_ARCH % 10);
+            const int arch = stub_default_arch();
+            cap->capability = ((arch / 10) << 4) | (arch % 10);
             return AEE_SUCCESS;
         }
     }
