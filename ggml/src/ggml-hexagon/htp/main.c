@@ -2172,6 +2172,7 @@ static void htp_main_thread(void * context) {
     struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
 
     FARF(HIGH, "htp-main-thread: started");
+    unsigned n_err = 0;
 
     // Sample own TID and register full thread set BEFORE reading any queue packets or acquiring VTCM.
     int reg_rc = htp_preempt_rt_main_enter(&ctx->preempt, &ops);
@@ -2186,18 +2187,25 @@ static void htp_main_thread(void * context) {
             if (ctx->diag.phase != HTP_DIAG_IDLE) diag_phase(ctx, HTP_DIAG_IDLE);
             int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
             if (err == 0) {
+                n_err = 0;
                 process_ops(ctx);
             } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
                 // The timed wait sometimes returns QuRT's own timeout code instead of AEE_EEXPIRED
                 // (seen on v73 while another process used the same CDSP)
                 continue;
             } else {
-                // Keep serving the queue: the host waits for every batch it sent, and nothing else
-                // would answer it once this thread is gone. Treating QURT_ETIMEDOUT as an error
-                // stopped this thread for good.
+                ++n_err;
                 ctx->diag.peek_errors++;
                 ctx->diag.peek_err = (uint32_t) err;
-                htp_batch_queue_error(ctx, err);
+                htp_preempt_handle_count_queue_error(ctx->preempt.hstate, (uint32_t) err);
+                if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
+                    FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
+                    break;
+                }
+                // Retry transient dspqueue_peek errors so the host queue stays drained
+                if (n_err <= 8 || (n_err % 100) == 0) {
+                    FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
+                }
                 qurt_sleep(1000);
             }
         }

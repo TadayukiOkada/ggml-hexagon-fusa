@@ -16,6 +16,17 @@ static inline bool htp_same_shape_and_contiguity(const ggml_tensor * a, const gg
     return ggml_are_same_shape(a, b) && (ggml_is_contiguous(a) == ggml_is_contiguous(b));
 }
 
+static inline bool htp_same_shape_and_stride(const ggml_tensor * a, const ggml_tensor * b) {
+    return ggml_are_same_shape(a, b) && ggml_are_same_stride(a, b);
+}
+
+static inline bool htp_same_shape_and_layout(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!htp_same_shape_and_contiguity(a, b) || ggml_is_permuted(a) || ggml_is_permuted(b)) {
+        return false;
+    }
+    return ggml_is_contiguous(a) || ggml_are_same_stride(a, b);
+}
+
 static inline bool htp_inplace_overlap_unsafe(const ggml_tensor * dst, const ggml_tensor * in) {
     return htp_tensors_overlap(dst, in) &&
            (dst->data != in->data || dst->type != in->type ||
@@ -82,14 +93,20 @@ static bool fuse_allreduce_add(const ggml_hexagon_session * sess, htp_opnode & p
     const ggml_tensor * cur_src0   = cur.inputs[0];
     const ggml_tensor * cur_src1   = cur.inputs[1];
     const ggml_tensor * add_dst    = cur.dst();
+    const ggml_tensor * ar_input   = nullptr;
     const ggml_tensor * res_tensor = nullptr;
     if (htp_same_tensor_data(cur_src0, ar_local)) {
+        ar_input   = cur_src0;
         res_tensor = cur_src1;
     } else if (htp_same_tensor_data(cur_src1, ar_local)) {
+        ar_input   = cur_src1;
         res_tensor = cur_src0;
     } else {
         return false;
     }
+
+    // the fused kernel walks ar_local in its own layout, so the add must read it with the same layout
+    if (ar_input->type != ar_local->type || !htp_same_shape_and_stride(ar_input, ar_local)) return false;
 
     if (ar_local->type != res_tensor->type || ar_local->type != add_dst->type) return false;
 
@@ -100,7 +117,7 @@ static bool fuse_allreduce_add(const ggml_hexagon_session * sess, htp_opnode & p
     if (is_same_shape && !ggml_are_same_stride(ar_local, res_tensor)) {
         return false;
     }
-    if (ggml_is_contiguous(ar_local) != ggml_is_contiguous(add_dst)) return false;
+    if (!htp_same_shape_and_layout(ar_local, add_dst)) return false;
 
     const bool is_shard_ok = n_ranks <= HTP_OP_MAX_OUTPUTS && add_dst->data == ar_local->data;
 
@@ -140,7 +157,7 @@ static bool fuse_rms_norm_mul(const ggml_hexagon_session * sess, htp_opnode & pr
     const ggml_tensor * dst  = cur.dst();
     if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
         (weight->type != GGML_TYPE_F32 && weight->type != GGML_TYPE_F16) ||
-        src0->ne[0] != weight->ne[0] || !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
+        src0->ne[0] != weight->ne[0] || !htp_same_shape_and_layout(prev.dst(), dst)) return false;
     if (htp_inputs_overlap_unsafe(prev, dst, weight)) return false;
 
     const bool is_row_bcast  = ggml_is_vector(weight);
@@ -173,7 +190,7 @@ static bool fuse_rms_norm_mul_add(const ggml_hexagon_session * sess, htp_opnode 
     const ggml_tensor * dst  = cur.dst();
     if (r->type != GGML_TYPE_F32 && r->type != GGML_TYPE_F16) return false;
     if (!ggml_are_same_shape(src0, r) || (ggml_is_contiguous(src0) != ggml_is_contiguous(r)) ||
-        !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
+        !htp_same_shape_and_layout(prev.dst(), dst)) return false;
     if (htp_inputs_overlap_unsafe(prev, dst, r)) return false;
 
     htp_opnode cand = prev;
@@ -194,7 +211,7 @@ static bool fuse_rms_norm_scale(const ggml_hexagon_session * sess, htp_opnode & 
 
     const ggml_tensor * src0 = prev.src0();
     const ggml_tensor * dst  = cur.dst();
-    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) || !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) || !htp_same_shape_and_layout(prev.dst(), dst)) return false;
     if (htp_inputs_overlap_unsafe(prev, dst)) return false;
 
     float scale = 0.0f;
@@ -221,15 +238,14 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     const ggml_tensor * src2 = nullptr;
     if (!htp_match_consumer(prev, cur, /*commutative=*/ true, &src2)) return false;
     if ((src2->type != GGML_TYPE_F32 && src2->type != GGML_TYPE_F16) ||
-        !ggml_is_contiguous_to_2(src2) ||
-        src2->ne[0] != cur.dst()->ne[0]) {
+        !ggml_is_contiguous_to_2(src2) || ggml_is_permuted(src2)) {
         return false;
     }
 
     const ggml_tensor * src0 = prev.node->src[0];
     const ggml_tensor * src1 = prev.node->src[1];
     const ggml_tensor * dst  = cur.node;
-    if (!ggml_are_same_shape(prev.node, dst)) return false;
+    if (!htp_same_shape_and_layout(prev.node, dst)) return false;
 
     // Require matching ne[0], valid broadcast dims (1 or equal), and no unsafe overlap.
     if (src2->ne[0] != dst->ne[0] ||
@@ -650,7 +666,7 @@ static bool fuse_scale_unary(const ggml_hexagon_session * sess, htp_opnode & pre
     const ggml_tensor * src0 = prev.src0();
     const ggml_tensor * dst  = cur.dst();
     if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
-        dst->type != src0->type || !htp_same_shape_and_contiguity(prev.dst(), dst)) {
+        dst->type != src0->type || !htp_same_shape_and_layout(prev.dst(), dst)) {
         return false;
     }
     if (htp_inputs_overlap_unsafe(prev, dst)) return false;
@@ -685,7 +701,7 @@ static bool fuse_unary_scale(const ggml_hexagon_session * sess, htp_opnode & pre
     const ggml_tensor * src0 = prev.src0();
     const ggml_tensor * dst  = cur.dst();
     if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
-        dst->type != src0->type || !htp_same_shape_and_contiguity(prev.dst(), dst)) {
+        dst->type != src0->type || !htp_same_shape_and_layout(prev.dst(), dst)) {
         return false;
     }
     if (htp_inputs_overlap_unsafe(prev, dst)) return false;
@@ -764,7 +780,7 @@ static bool fuse_mul_mul_scalar(const ggml_hexagon_session * sess, htp_opnode & 
     const ggml_tensor * src1 = prev.src1();
     const ggml_tensor * dst  = cur.dst();
     if (prev.src0()->type != src1->type || prev.dst()->type != src1->type || src2->type != src1->type || dst->type != src1->type) return false;
-    if (!ggml_are_same_shape(src1, src2) || !htp_same_shape_and_contiguity(prev.dst(), dst)) return false;
+    if (!ggml_are_same_shape(src1, src2) || !htp_same_shape_and_layout(prev.dst(), dst)) return false;
     if (htp_inputs_overlap_unsafe(prev, dst, src2)) return false;
 
     htp_opnode cand = prev;
@@ -803,7 +819,7 @@ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev,
     }
     if (!ggml_are_same_shape(src0, prev.inputs[1]) ||
         !ggml_are_same_shape(src0, new_src) ||
-        !htp_same_shape_and_contiguity(prev.dst(), dst)) {
+        !htp_same_shape_and_layout(prev.dst(), dst)) {
         return false;
     }
     if (htp_inputs_overlap_unsafe(prev, dst, new_src)) return false;
