@@ -21,6 +21,10 @@ interface htp_iface : remote_handle64 {
     AEEResult build_id(rout string id);
     AEEResult requeue(in uint64 dsp_queue_id);
     AEEResult diag(rout sequence<uint32> words);
+    AEEResult preempt_config(in uint32 version, in uint32 requested_mode, in uint32 flags,
+                             rout uint32 effective_version, rout uint32 effective_mode,
+                             rout uint32 reason, rout uint32 cap_mask);
+    AEEResult preempt_stats(in uint32 version, rout sequence<uint32> words);
 };
 
 #endif /* HTP_IDL */

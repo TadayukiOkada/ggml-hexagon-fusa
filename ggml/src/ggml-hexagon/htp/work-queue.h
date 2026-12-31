@@ -14,8 +14,12 @@ typedef struct work_queue_s * work_queue_t;
 
 size_t       work_queue_sizeof(uint32_t n_threads, uint32_t stack_size);
 size_t       work_queue_alignof(void);
-work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace);
-void         work_queue_free(work_queue_t q);
+work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace);
+int          work_queue_free(work_queue_t q);
+bool         work_queue_has_stuck_threads(const void * ptr, uint32_t n_threads, uint32_t stack_size);
+
+// Copy started worker QuRT TIDs into out_tids; returns count or UINT32_MAX on error.
+uint32_t     work_queue_get_tids(work_queue_t q, uint32_t * out_tids, uint32_t max_tids);
 
 void work_queue_wakeup(work_queue_t q);
 void work_queue_suspend(work_queue_t q);

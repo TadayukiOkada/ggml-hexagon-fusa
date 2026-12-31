@@ -30,11 +30,29 @@ static inline void htp_fence_read(const void * fence_ptr, uint32_t * seq, uint32
     *status = atomic_load(&fence[1]);
 }
 
+// Flush pending HMX descriptors and fold any asynchronous HMX or batch error into octx->status
+// before publishing a synchronization fence or barrier.
+static inline void htp_batch_sync_hmx_status(struct htp_ops_context * octx) {
+    struct htp_context * ctx = octx->ctx;
+    if (ctx->preempt.batch_err == 0u && ctx->hmx_queue) {
+        hmx_queue_flush(ctx->hmx_queue);
+        const uint32_t hmx_err = hmx_queue_error(ctx->hmx_queue);
+        if (hmx_err != 0u) {
+            ctx->preempt.batch_err = hmx_err;
+        }
+    }
+    if (ctx->preempt.batch_err != 0u) {
+        htp_ops_context_set_status(octx, HTP_STATUS_INTERNAL_ERR);
+    }
+}
+
 static inline void htp_mdev_group_barrier(struct htp_ops_context * octx) {
     struct htp_context * ctx = octx->ctx;
     if (ctx->mdev.count <= 1) {
         return;
     }
+
+    htp_batch_sync_hmx_status(octx);
 
     const uint32_t seq = ++ctx->mdev.fence_seq;
 
@@ -48,6 +66,9 @@ static inline void htp_mdev_group_barrier(struct htp_ops_context * octx) {
     atomic_uint * my_fence = htp_mdev_fence_slot(fence_base, mdev_idx);
     htp_fence_write(my_fence, seq, octx->status);
 
+#ifdef HTP_YIELD_BETWEEN_OPS
+    bool release_failed = false;
+#endif
     for (uint32_t d = 0; d < mdev_count; d++) {
         if (d == mdev_idx) continue;
         atomic_uint * peer_fence = htp_mdev_fence_slot(fence_base, d);
@@ -75,12 +96,21 @@ static inline void htp_mdev_group_barrier(struct htp_ops_context * octx) {
                 break;
             }
 #ifdef HTP_YIELD_BETWEEN_OPS
-            // Every caller is between ops (no live VTCM data). A peer can be held up by its
-            // own release, so honor release requests while waiting, as in the fence wait.
-            htp_vtcm_yield(ctx);
+            // Release VTCM on demand while waiting without reacquiring mid-wait, so a
+            // reacquire failure cannot retroactively invalidate an already-published arrival.
+            if (!htp_vtcm_release_for_wait(ctx)) {
+                htp_ops_context_set_status(octx, HTP_STATUS_INTERNAL_ERR);
+                release_failed = true;
+                break;
+            }
 #endif
             hex_pause();
         }
+#ifdef HTP_YIELD_BETWEEN_OPS
+        if (release_failed) {
+            break;
+        }
+#endif
     }
     asm volatile ("syncht" : : : "memory");
 

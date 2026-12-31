@@ -118,8 +118,9 @@ scripts/package.sh build pkg          # flat directory with run.sh and BUILD_INF
 scripts/package.sh --split build pkg  # bin/ + lib/, the layout of an upstream install
 ```
 
-`libggml-hexagon.so` and `libggml-htp-v*.so` embed one build ID; the host
-aborts when the skel comes from another build. `hexagon-build-id.txt` in the
+`libggml-hexagon.so` and `libggml-htp-v*.so` embed one build ID; session
+initialization fails (throwing an exception instead of aborting the process)
+when the skel comes from another build. `hexagon-build-id.txt` in the
 build directory and `BUILD_INFO.txt` in a package carry it, and every session
 logs it (`ggml-hex: HTP0 build ...`).
 
@@ -192,6 +193,9 @@ For a run with a competing VTCM client, use
 Use one run per log. Each profiled device must report a served request.
 Both the maximum response and the greatest pending age must be strictly below
 the limit (25,000 us fails at 25 ms), including for ops with internal yields.
+Bounded in-op yields require a dedicated DSP main thread (reported via
+`HTP_PREEMPT_FLAG_DEDICATED_MAIN`); in callback-fallback mode, in-op yields are
+suppressed while between-op yields remain active.
 Keep the external latency probe to cover requests outside the recorded batches.
 
 When a graph first uses an eligible weight, the host converts it in place.
@@ -299,9 +303,14 @@ on v73 with two processes using one CDSP). It is now a timeout, and the thread
 keeps serving its queue after any other error too.
 
 Waiting on a batch that cannot complete would never end, so with
-`GGML_HEXAGON_DIAG_WAIT` set the host aborts (`cannot complete: ...`) when a
-query finds the DSP main thread gone, or when two successive queries find no
-batch completed and the DSP idle in both or its queue errors growing.
+`GGML_HEXAGON_DIAG_WAIT` set (or when `GGML_HEXAGON_DSP_STALL_MS`, default
+60000 ms, elapses with no response or progress) the host marks the session
+lost/quarantined and fails the call cleanly instead of aborting the process:
+pending and subsequent compute or event waits return an error, host writes to
+quarantined buffers are rejected without modifying shared memory, and reads
+from failed/quarantined buffers fill the caller's destination with `0xff`
+(note that direct CPU dereferencing of host-visible buffers where `is_host` is
+true bypasses `get_tensor`).
 Each batch response carries the count and the last code of these errors; when
 the count grows the host logs a warning and a `dsp_queue_error` trace record.
 
@@ -318,6 +327,9 @@ Hexagon registry:
 | `ggml_backend_hexagon_support_reason` | `const char * (*)(ggml_backend_dev_t, const ggml_tensor *)` | why `supports_op` rejects the op, from the same checks (below) |
 | `ggml_backend_buffer_metadata_epoch` | `uint64_t (*)(ggml_backend_buffer_t)` | 1 for a Hexagon buffer, 0 otherwise. Constant since llama.cpp v1.0.0: tensor state is flag bits in the tensor, and nothing has to be initialized again after a buffer reset |
 | `ggml_backend_buffer_metadata_count` | `size_t (*)(ggml_backend_buffer_t)` | 0 for a Hexagon buffer (no per-tensor metadata since llama.cpp v1.0.0), `SIZE_MAX` otherwise |
+| `ggml_backend_hexagon_preempt_state` | `int (*)(ggml_backend_dev_t, htp_preempt_end_report *)` | `AEE_SUCCESS` (0) when `*out` is populated: snapshots current preemption mode, generation, failure/quarantine state, and live DSP stats into `*out` (`struct_size` must be set; defined in `htp/htp-preempt.h`) |
+| `ggml_backend_hexagon_preempt_end` | `int (*)(ggml_backend_dev_t, htp_preempt_end_report *)` | `AEE_SUCCESS` (0) whenever `*out` is populated (including failed or quarantined ends; callers must check `out->clean_stop` and `out->state`), or `AEE_EITEMBUSY` while backends, buffers, events, comm contexts, or pending cross-device fence references are still in use (synchronize and free all backends before ending): drains in-flight batches, stops the session with a bounded wait, releases VTCM, and records host/DSP errors or quarantine details in `*out` |
+| `ggml_backend_hexagon_preempt_stats` | `int (*)(ggml_backend_dev_t, uint32_t *, int)` | `AEE_SUCCESS` (0) on success: copies the `HTP_PREEMPT_STATS_WORDS` counter words from `htp_iface_preempt_stats` for the device session |
 
 Support reasons: `supported`, `explicit_opfilter` (`GGML_HEXAGON_OPFILTER`),
 `unsupported_op` (no kernel for the op), `max_vmem` (a tensor of the op does not
@@ -561,6 +573,24 @@ keeps VTCM, HMX, mappings and threads. `GGML_HEXAGON_QRECOVER=0` turns this off.
 blocking, spins for up to 100 microseconds per batch response and then sleeps
 50 microseconds after each empty read. The sleep can add latency (about 2 ms
 per wait on the FuSa board's guest).
+
+## Autonomous preemption (opt-in)
+
+`-DGGML_HEXAGON_AUTOPREEMPT=ON` (default `OFF`) builds the v73 autonomous
+preemption runtime using the SDK's CRM VTCM-backup, thread-registration, and
+HMX `lock3`/`unlock3` APIs. Non-v73 skels (`v75`/`v79`/`v81`/`v85`) build
+unchanged with zero `crm_*` imports; on v73, configuring with
+`-DGGML_HEXAGON_AUTOPREEMPT=ON` fails at CMake configure time if the SDK
+lacks the required `HAP_compute_res.h` symbols.
+
+- `GGML_HEXAGON_AUTOPREEMPT`: unset or `0` (default, cooperative VTCM yield)
+  or `1` (fail-closed autonomous preemption; fails session initialization
+  instead of falling back if the build, arch, or firmware does not support
+  forced preemption).
+- `GGML_HEXAGON_DSP_STALL_MS`: bounded response/stall timeout in milliseconds
+  (default `60000`) before the host quarantines an unresponsive session.
+- `GGML_HEXAGON_BATCH_LOG=<path>`: optional per-batch structured diagnostic
+  log for preemption latency and error investigation.
 
 ## Quantization recipe (AutoRound GGUF)
 

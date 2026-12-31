@@ -34,9 +34,20 @@
 #include "allreduce-ops.h"
 #include "dsv4-hc-ops.h"
 #include "htp-fence.h"
+#define HTP_PREEMPT_DSP_DEFAULT_OPS
+#include "htp-preempt-state.h"
+#include "htp-preempt-log.h"
 #if __HVX_ARCH__ == 73
 #include "htp-v73-norm-rope.h"
 #endif
+
+#ifndef HTP_SERIES_ID
+#define HTP_SERIES_ID HTP_PREEMPT_SERIES_FUSA
+#endif
+#ifndef HTP_AUTOPREEMPT_VERSION
+#define HTP_AUTOPREEMPT_VERSION HTP_PREEMPT_PROTO_VERSION
+#endif
+_Static_assert(HTP_AUTOPREEMPT_VERSION == HTP_PREEMPT_PROTO_VERSION, "HTP_AUTOPREEMPT_VERSION mismatch");
 
 #define DMA_PROXY_CAPACITY     64
 #define DMA_PROXY_STACK_SIZE   16384
@@ -45,10 +56,10 @@
 #define WORK_QUEUE_STACK_SIZE  16384
 #define MAIN_THREAD_STACK_SIZE 32768
 
-atomic_uint htp_thread_count = 0;
-
 struct htp_handle {
-    struct htp_context * ctx;
+    qurt_mutex_t                    ctrl_lock;
+    struct htp_context *            ctx;
+    struct htp_preempt_handle_state preempt;
 };
 
 static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
@@ -88,7 +99,7 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
 #else
         if (size > HTP_MMAP_MAX_VMEM) {
             FARF(ERROR, "mmap failed : size %llu exceeds 2GB limit for HAP_mmap", (unsigned long long) size);
-            abort();
+            return 0;  // fork: the batch fails, see htp_batch_prep_bufs()
         }
         va = HAP_mmap(NULL, (int) size, HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
 #endif
@@ -131,6 +142,8 @@ AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
     if (h == NULL) {
         return AEE_ENOMEMORY;
     }
+    qurt_mutex_init(&h->ctrl_lock);
+    htp_preempt_handle_init(&h->preempt);
 
     *handle = (remote_handle64) h;
     return AEE_SUCCESS;
@@ -196,10 +209,19 @@ AEEResult htp_iface_close(remote_handle64 handle) {
         return AEE_EBADPARM;
     }
 
+    qurt_mutex_lock(&h->ctrl_lock);
+
+    if (htp_preempt_handle_is_quarantined(&h->preempt)) {
+        FARF(ERROR, "Closing quarantined handle refused to preserve thread/VTCM ownership");
+        qurt_mutex_unlock(&h->ctrl_lock);
+        return AEE_EBADSTATE;
+    }
+
     struct htp_context * ctx = h->ctx;
     if (ctx) {
-        if (ctx->dsp_queue) {
+        if (ctx->dsp_queue || ctx->preempt.quarantined_queue) {
             FARF(ERROR, "Closing handle with queue still open");
+            qurt_mutex_unlock(&h->ctrl_lock);
             return AEE_EITEMBUSY;
         }
 
@@ -227,14 +249,25 @@ AEEResult htp_iface_close(remote_handle64 handle) {
         h->ctx = NULL;
     }
 
+    qurt_mutex_unlock(&h->ctrl_lock);
+    qurt_mutex_destroy(&h->ctrl_lock);
     free(h);
     return AEE_SUCCESS;
+}
+
+// Refuse explicit DSP map/unmap RPCs once handle ownership is uncertain or quarantined.
+static inline bool htp_map_rpc_allowed(const struct htp_handle * h) {
+    return !htp_preempt_handle_is_quarantined(&h->preempt) &&
+           atomic_load_explicit(&h->ctx->preempt.vtcm_uncertain, memory_order_acquire) == 0u;
 }
 
 AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h || !h->ctx) {
         return AEE_EBADPARM;
+    }
+    if (!htp_map_rpc_allowed(h)) {
+        return AEE_EBADSTATE;
     }
     struct htp_context * ctx = h->ctx;
 
@@ -270,10 +303,15 @@ AEEResult htp_iface_mmap(remote_handle64 handle, uint32_t fd, uint64_t size) {
     return AEE_ENOMEMORY;
 }
 
+static void htp_batch_unmapped(struct htp_context * ctx, int err);
+
 AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h || !h->ctx) {
         return AEE_EBADPARM;
+    }
+    if (!htp_map_rpc_allowed(h)) {
+        return AEE_EBADSTATE;
     }
     struct htp_context * ctx = h->ctx;
     AEEResult res = AEE_SUCCESS; // fork: first error, after visiting every entry of this fd
@@ -284,6 +322,7 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
             FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
             int err = htp_munmap(m->base, m->size, m->flags);
             if (err != AEE_SUCCESS) {
+                htp_batch_unmapped(ctx, err);
                 m->flags |= HTP_MMAP_RELEASE_PENDING;
                 if (res == AEE_SUCCESS) res = err;
                 continue;
@@ -303,141 +342,42 @@ static inline void diag_phase(struct htp_context * ctx, uint32_t phase) {
     ctx->diag.phase    = phase;
 }
 
-static void vtcm_acquire(struct htp_context * ctx) {
-    if (!atomic_load(&ctx->vtcm_valid)) {
-        uint32_t t0 = (uint32_t) HAP_perf_get_time_us();
-        ctx->diag.acquire_us = t0 ? t0 : 1;
-        // Clear before asking, not after: a release request can come as soon as the resources
-        // are granted, and clearing it afterwards lost it, so the holder kept them until its
-        // batch ran out (about 0.5 s for a 512-token prefill) while the requester waited.
-        atomic_store(&ctx->vtcm_needs_release, false);
-        if (ctx->profiler) htp_request_arm(&ctx->resource_request, ctx->vtcm_epoch);
-        // The resource manager takes the caller's thread priority as the request priority. Ask at
-        // the lowered priority the resources are held with (below), so that two sessions on one
-        // CDSP do not take them from each other at every op boundary: a client above both (the
-        // NSP self-test on FuSa firmware) then kept losing the handover to the other session and
-        // waited up to 0.5 s. Sessions now hand over when the holder runs out of work or when a
-        // higher-priority client asks; waiting behind a whole batch is why the wait is retried.
-        qurt_thread_t self = qurt_thread_get_id();
-        const int prio = qurt_thread_get_priority(self);
-        const int low  = ctx->thread_prio + 10;
-        if (prio < low) qurt_thread_set_priority(self, low);
-        int err = 0;
-        for (int i = 0; i < 6; i++) {
-            ctx->diag.acquire_tries++;
-            err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
-            if (err == 0) break;
-            ctx->diag.acquire_err = (uint32_t) err;
-            FARF(ERROR, "ggml-hex: VTCM not acquired in 10 s (try %d): 0x%08x", i + 1, (unsigned)err);
-        }
-        if (prio < low) qurt_thread_set_priority(self, prio);
-        if (err != 0) {
-            FARF(ERROR, "ggml-hex: failed to acquire VTCM: 0x%08x", (unsigned)err);
-            abort();
-        }
-
-        atomic_store(&ctx->vtcm_valid, true);
-        ctx->vtcm_epoch++;
-        ctx->diag.acquire_us = 0;
-        if (ctx->profiler) {
-            ctx->resource_acquired_us = HAP_perf_get_time_us();
-        }
-
-        // Drop the priority to make sure we get the release callback from other GGML-HTP and QNN-HTP sessions
-        HAP_compute_res_update_priority(ctx->vtcm_rctx, ctx->thread_prio + 10);
-    }
-}
-
-static void vtcm_release(struct htp_context * ctx) {
-    if (atomic_load(&ctx->vtcm_valid)) {
-        atomic_store(&ctx->vtcm_valid, false);
-        atomic_store(&ctx->vtcm_needs_release, false);
-        HAP_compute_res_release_cached(ctx->vtcm_rctx);
-        if (ctx->profiler) {
-            const uint64_t request = atomic_exchange(&ctx->resource_request, 0);
-            const uint64_t now = HAP_perf_get_time_us();
-            const uint64_t span = now - ctx->resource_acquired_us;
-            const uint32_t bounded = span > UINT32_MAX ? UINT32_MAX : (uint32_t) span;
-            if (bounded > ctx->resource_hold_max_us) ctx->resource_hold_max_us = bounded;
-            if (request & HTP_REQUEST_PENDING) {
-                const uint32_t delay = htp_request_age(request, (uint32_t) now);
-                if (delay > ctx->resource_response_max_us) ctx->resource_response_max_us = delay;
-                ctx->resource_requests_served++;
-            }
-            ctx->resource_releases++;
-            ctx->resource_acquired_us = 0;
-        }
-    }
-}
+static void htp_main_thread(void * context);
+static void htp_packet_callback(dspqueue_t queue, int error, void * context);
+static void htp_error_callback(dspqueue_t queue, int error, void * context);
+static int  htp_start_main_thread(struct htp_context * ctx);
+static AEEResult htp_stop_locked(struct htp_handle * h, bool mark_clean_stop);
+static bool htp_batch_unmap_all(struct htp_context * ctx);
+#ifdef HTP_YIELD_BETWEEN_OPS
+static void htp_vtcm_yield_impl(struct htp_context * ctx, bool must_hold);
+#endif
 
 static int vtcm_release_callback(unsigned int rctx, void * state) {
+    (void) rctx;
     struct htp_context * ctx = (struct htp_context *) state;
     if (ctx->profiler) {
         const uint64_t ticket = atomic_load(&ctx->resource_request);
         htp_request_record(&ctx->resource_request, ticket, (uint32_t) HAP_perf_get_time_us());
     }
+    atomic_store_explicit(&ctx->preempt.vtcm_needs_release, 1u, memory_order_release);
     atomic_store(&ctx->vtcm_needs_release, true);
+    htp_preempt_handle_coop_request(ctx->preempt.hstate, HAP_perf_get_time_us());
     ctx->diag.n_release_cb++;
     return 0;
 }
 
 static unsigned int vtcm_query_size(void) {
     unsigned int vtcm_size = 8 * 1024 * 1024;  // 8MB default
-    unsigned int vtcm_avail;
+    unsigned int vtcm_avail = 0;
     compute_res_vtcm_page_t total_layout, avail_layout;
+    memset(&total_layout, 0, sizeof(total_layout));
+    memset(&avail_layout, 0, sizeof(avail_layout));
     // some images (e.g. FuSa cDSP) fail the query when the layout out-params are NULL
     HAP_compute_res_query_VTCM(0, &vtcm_size, &total_layout, &vtcm_avail, &avail_layout);
     return vtcm_size;
 }
 
-static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
-    unsigned int vtcm_size = vtcm_query_size();
-    if (size_override) {
-        vtcm_size = (unsigned int) size_override;
-    }
-
-    compute_res_attr_t attr;
-    HAP_compute_res_attr_init(&attr);
-    HAP_compute_res_attr_set_serialize(&attr, 0);
-    HAP_compute_res_attr_set_cache_mode(&attr, 1);
-    HAP_compute_res_attr_set_vtcm_param_v2(&attr, vtcm_size, vtcm_size, vtcm_size); // single page
-    HAP_compute_res_attr_set_release_callback(&attr, vtcm_release_callback, (void *) ctx);
-    HAP_compute_res_attr_set_hmx_param(&attr, 1);
-
-    // Allocate VTCM for scratch pads
-    uint32_t rctx = HAP_compute_res_acquire(&attr, 1000000 /* timeout */);
-    if (!rctx) {
-        FARF(ERROR, "failed to allocate %zu bytes VTCM\n", ctx->vtcm_size);
-        return AEE_ENOMEMORY;
-    }
-
-    void * vtcm_ptr;
-    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vtcm_ptr, &vtcm_size) != 0 || vtcm_size < 2 * HTP_VTCM_GUARD_SIZE) {
-        HAP_compute_res_release(rctx);
-        FARF(ERROR, "failed to allocate %zu bytes VTCM (new)\n", ctx->vtcm_size);
-        return AEE_ENOMEMORY;
-    }
-
-    ctx->vtcm_base          = (uint8_t *) vtcm_ptr;
-    ctx->vtcm_size          = htp_vtcm_usable_size(vtcm_size);
-    ctx->vtcm_rctx          = rctx;
-    atomic_store(&ctx->vtcm_valid, false);
-    atomic_store(&ctx->vtcm_needs_release, false);
-
-    return 0;
-}
-
-static void vtcm_free(struct htp_context * ctx) {
-    if (ctx->vtcm_rctx) {
-        HAP_compute_res_release(ctx->vtcm_rctx);
-        ctx->vtcm_base = 0;
-        ctx->vtcm_rctx = 0;
-    }
-}
-
-static void htp_main_thread(void * context);
-static void htp_packet_callback(dspqueue_t queue, int error, void * context);
-static void htp_error_callback(dspqueue_t queue, int error, void * context);
+#include "htp-fusa-preempt-ops.h"
 
 // Non-BURST modes leave DCVS enabled and keep the HTP awake.
 // BURST pins all corners to MAX and disables DCVS.
@@ -523,19 +463,20 @@ static int htp_start_main_thread(struct htp_context * ctx) {
     return err;
 }
 
-static void htp_stop_main_thread(struct htp_context * ctx) {
-    if (ctx->main_thread) {
-        atomic_store(&ctx->killed, true);
-        int status;
-        (void) qurt_thread_join(ctx->main_thread, &status);
-        ctx->main_thread = 0;
+// Start failed before the context exists, so the handle is all that refers to the queue
+static void htp_start_drop_queue(struct htp_handle * h, dspqueue_t queue) {
+    int err = dspqueue_close(queue);
+    if (err != 0) {
+        // The queue may still call back into this handle: never free it
+        htp_preempt_handle_mark_fatal(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err,
+                                      HTP_PREEMPT_REASON_RELEASE_FAILED, true);
     }
 }
 
-AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
-    struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h) {
-        return AEE_EBADPARM;
+static AEEResult htp_start_locked(struct htp_handle * h, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
+    if (htp_preempt_handle_is_quarantined(&h->preempt)) {
+        FARF(ERROR, "Start refused on quarantined handle");
+        return AEE_EBADSTATE;
     }
 
     if (power_mode >= HTP_POWER_MODE_COUNT) {
@@ -575,7 +516,33 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
     if (err) {
         FARF(ERROR, "Queue import failed with 0x%08x", (unsigned) err);
+        htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
         return err;
+    }
+
+    {
+        const struct htp_preempt_dsp_ops pops = htp_preempt_make_dsp_ops();
+        uint32_t preempt_reason = HTP_PREEMPT_REASON_OK;
+        const bool ap_supported =
+#if defined(HTP_AUTOPREEMPT_SUPPORTED) && (HTP_AUTOPREEMPT_SUPPORTED)
+            true;
+#else
+            false;
+#endif
+        const bool ap_runtime_ready =
+#if defined(HTP_AUTOPREEMPT_RUNTIME_READY) && (HTP_AUTOPREEMPT_RUNTIME_READY)
+            true;
+#else
+            false;
+#endif
+        AEEResult perr = htp_preempt_handle_start_check(&h->preempt, &pops, ap_supported,
+                                                        ap_runtime_ready, use_callbacks, &preempt_reason);
+        if (perr != AEE_SUCCESS) {
+            FARF(ERROR, "ggml-hex: preempt start check rejected (reason=%u, err=0x%08x)",
+                 (unsigned) preempt_reason, (unsigned) perr);
+            htp_start_drop_queue(h, dsp_queue);
+            return perr;
+        }
     }
 
     qurt_sysenv_max_hthreads_t hw_threads;
@@ -649,14 +616,24 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     void * block = memalign(4096, footprint);
     if (!block) {
         FARF(ERROR, "Unable to allocate unified block of size %zu\n", footprint);
-        dspqueue_close(dsp_queue);
+        htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) AEE_ENOMEMORY);
+        htp_start_drop_queue(h, dsp_queue);
         return AEE_ENOMEMORY;
     }
     memset(block, 0, footprint);
 
     h->ctx = (struct htp_context *) block;
     struct htp_context * ctx = h->ctx;
-    ctx->footprint = footprint;
+    ctx->footprint          = footprint;
+    ctx->owner_handle       = (void *) h;
+    ctx->vtcm_size_override = vtcm_size;
+
+    const bool forced_mode =
+        atomic_load_explicit(&h->preempt.effective_mode, memory_order_acquire) == HTP_PREEMPT_MODE_FORCED;
+    htp_preempt_rt_init(&ctx->preempt, &h->preempt, forced_mode);
+    if (forced_mode) {
+        htp_preempt_log_guard(true);
+    }
 
     ctx->thread_id   = fastrpc_tid;
     ctx->thread_prio = main_prio;
@@ -666,11 +643,15 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     err = vtcm_alloc(ctx, vtcm_size);
     if (err != AEE_SUCCESS) {
         FARF(ERROR, "Unable to allocate VTCM");
-        htp_iface_stop(handle);
-        return AEE_ENOMEMORY;
+        htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_VTCM_ALLOC, (uint32_t) err);
+        (void) htp_stop_locked(h, false);
+        return err;
     }
 
-    HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
+    // Forced mode: CRM logs each suspend and resume at runtime level while this session is stopped.
+    if (!forced_mode) {
+        HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
+    }
 
     // Set client class
     {
@@ -680,7 +661,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
 
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
+            htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
+            (void) htp_stop_locked(h, false);
             return err;
         }
     }
@@ -711,7 +693,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         }
 #endif
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
+            htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
+            (void) htp_stop_locked(h, false);
             return err;
         }
 
@@ -719,7 +702,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         request.type         = HAP_power_set_HVX;
         request.hvx.power_up = TRUE;
         if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
+            htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
+            (void) htp_stop_locked(h, false);
             return err;
         }
     }
@@ -741,7 +725,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         err = HAP_power_set((void *) ctx, &request);
         if (err != AEE_SUCCESS) {
             FARF(ERROR, "ggml-hex: error setting HMX clock.");
-            htp_iface_stop(handle);
+            htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
+            (void) htp_stop_locked(h, false);
             return err;
         }
     }
@@ -756,7 +741,8 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         err = HAP_power_set((void *) ctx, &request);
         if (err != AEE_SUCCESS) {
             FARF(ERROR, "ggml-hex: error powering on HMX.");
-            htp_iface_stop(handle);
+            htp_preempt_record_first_error(&h->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) err);
+            (void) htp_stop_locked(h, false);
             return err;
         }
     }
@@ -770,7 +756,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     uint8_t * dma_ptr_curr = (uint8_t *) ((uintptr_t) block + offset_dma);
     size_t size_dma_q = dma_queue_sizeof(256);
 
-    for (int i = 0; i < ctx->n_threads; i++) {
+    for (int i = 0; i < (int) ctx->n_threads; i++) {
         dma_ptr_curr = (uint8_t *) hex_align_up((uintptr_t) dma_ptr_curr, dma_queue_alignof());
         ctx->dma[i] = dma_queue_init(dma_ptr_curr, 256, &ctx->trace[i]);
         dma_ptr_curr += size_dma_q;
@@ -785,35 +771,96 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     ctx->fa_mask_flags      = memalign(128, ctx->fa_mask_flags_size);
     ctx->fa_mask_n          = 0;
 
-    htp_thread_reset();
+    if (!ctx->ddr_spad_base || !ctx->fa_mask_flags) {
+        FARF(ERROR, "ggml-hex: failed to allocate scratch buffers");
+        htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) AEE_ENOMEMORY,
+                                  HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+        (void) htp_stop_locked(h, false);
+        return AEE_ENOMEMORY;
+    }
+
+    htp_thread_alloc_init(&ctx->tid_alloc, ctx->n_threads);
 
     void * wq_ptr = (void *) ((uintptr_t) block + offset_wq);
-    ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_STACK_SIZE, ctx->dma, ctx->trace);
+    ctx->hvx_queue = work_queue_init(wq_ptr, n_hvx, WORK_QUEUE_STACK_SIZE, &ctx->tid_alloc, ctx->dma, ctx->trace);
+    if (!ctx->hvx_queue) {
+        FARF(ERROR, "ggml-hex: work_queue_init failed");
+        if (work_queue_has_stuck_threads(wq_ptr, n_hvx, WORK_QUEUE_STACK_SIZE)) {
+            htp_preempt_rt_quarantine(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_EEXPIRED,
+                                      HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+        } else {
+            htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_ENOMEMORY,
+                                      HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+        }
+        (void) htp_stop_locked(h, false);
+        return AEE_ENOMEMORY;
+    }
 
     ctx->hmx_enabled = n_hmx;
     ctx->hmx_queue   = NULL;
     if (n_hmx) {
         void * hmx_ptr = (void *) ((uintptr_t) block + offset_hmx);
-        ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, ctx->dma, ctx->trace);
+        ctx->hmx_queue = hmx_queue_init(hmx_ptr, HMX_QUEUE_CAPACITY, HMX_QUEUE_STACK_SIZE, ctx->vtcm_rctx, &ctx->tid_alloc, ctx->dma, ctx->trace);
+        if (!ctx->hmx_queue) {
+            FARF(ERROR, "ggml-hex: hmx_queue_init failed");
+            if (hmx_queue_has_stuck_threads(hmx_ptr)) {
+                htp_preempt_rt_quarantine(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_EEXPIRED,
+                                          HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+            } else {
+                htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_ENOMEMORY,
+                                          HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+            }
+            (void) htp_stop_locked(h, false);
+            return AEE_ENOMEMORY;
+        }
+        htp_preempt_hmx_attach(&ctx->hmx_queue->hmx, forced_mode, &h->preempt,
+                               &ctx->preempt.vtcm_held, &ctx->preempt.stop_req);
     }
     FARF(HIGH, "HMX %s (n_hmx=%d)", ctx->hmx_enabled ? "enabled" : "disabled", n_hmx);
 
     void * dp_ptr  = (void *) ((uintptr_t) block + offset_dma_proxy);
-    ctx->dma_proxy = dma_proxy_init(dp_ptr, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE, ctx->dma, ctx->trace);
+    ctx->dma_proxy = dma_proxy_init(dp_ptr, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE, &ctx->tid_alloc, ctx->dma, ctx->trace);
+    if (!ctx->dma_proxy) {
+        FARF(ERROR, "ggml-hex: dma_proxy_init failed");
+        if (dma_proxy_has_stuck_threads(dp_ptr)) {
+            htp_preempt_rt_quarantine(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_EEXPIRED,
+                                      HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+        } else {
+            htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_WORKER_INIT, (uint32_t) AEE_ENOMEMORY,
+                                      HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+        }
+        (void) htp_stop_locked(h, false);
+        return AEE_ENOMEMORY;
+    }
 
     ctx->main_stack = NULL;
     ctx->main_thread = 0;
     atomic_store(&ctx->killed, false);
 
+    uint32_t started_gen = 0u;
     if (!use_callbacks) {
-        // Start main compute thread
+        // Start main compute thread; bump generation BEFORE spawn and wait for TID registration.
         ctx->main_stack = (void *) ((uintptr_t) block + offset_main_stack);
+        started_gen = htp_preempt_rt_begin_generation(&ctx->preempt);
 
         if (htp_start_main_thread(ctx)) {
-            htp_iface_stop(handle);
+            htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_START, (uint32_t) AEE_ENOMEMORY,
+                                      HTP_PREEMPT_REASON_WORKER_INIT_FAILED);
+            (void) htp_stop_locked(h, false);
             return AEE_ENOMEMORY;
         }
+
+        struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
+        int wrc = htp_preempt_rt_wait_registered(&ctx->preempt, &ops, started_gen);
+        if (wrc != AEE_SUCCESS) {
+            FARF(ERROR, "ggml-hex: main thread registration failed (gen=%u, rc=0x%08x)",
+                 (unsigned) started_gen, (unsigned) wrc);
+            (void) htp_stop_locked(h, false);
+            return wrc;
+        }
     }
+
+    htp_preempt_handle_mark_started_gen(&h->preempt, use_callbacks, started_gen, ctx->preempt.reg_n_tids);
 
     FARF(HIGH, "session %u started: n-hvx %u vtcm-size %zu vtcm-rctx %u n-threads %u thread-id %d thread-prio %d \n",
          sess_id, ctx->n_hvx, ctx->vtcm_size, ctx->vtcm_rctx, ctx->n_threads, ctx->thread_id, ctx->thread_prio);
@@ -821,39 +868,103 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     return AEE_SUCCESS;
 }
 
-AEEResult htp_iface_stop(remote_handle64 handle) {
+AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h) {
+        return AEE_EBADPARM;
+    }
+    qurt_mutex_lock(&h->ctrl_lock);
+    AEEResult rc = htp_start_locked(h, sess_id, dsp_queue_id, n_hvx, n_hmx, vtcm_size, max_vmem, power_mode);
+    qurt_mutex_unlock(&h->ctrl_lock);
+    return rc;
+}
+
+// On failure ctx->dsp_queue is kept, so htp_iface_close() refuses to free what the queue refers to.
+static int htp_close_queue_locked(struct htp_handle * h, struct htp_context * ctx) {
+    int err = ctx->dsp_queue ? dspqueue_close(ctx->dsp_queue) : 0;
+    if (err != 0) {
+        FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
+        htp_preempt_rt_quarantine(&ctx->preempt, HTP_PREEMPT_STAGE_STOP, (uint32_t) err,
+                                  HTP_PREEMPT_REASON_RELEASE_FAILED);
+        htp_preempt_handle_mark_stopped(&h->preempt, false);
+        return err;
+    }
+    ctx->dsp_queue = NULL;
+    return 0;
+}
+
+static AEEResult htp_stop_locked(struct htp_handle * h, bool mark_clean_stop) {
     if (!h || !h->ctx) {
         return AEE_EBADPARM;
     }
     struct htp_context * ctx = h->ctx;
+    struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
 
-    htp_stop_main_thread(ctx);
+    atomic_store(&ctx->killed, true);
 
-    int err = dspqueue_close(ctx->dsp_queue); ctx->dsp_queue = NULL;
-    if (err != 0) {
-        FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
-        return err;
+    if (!ctx->main_stack) {
+        // Callback mode: a callback may be running a batch, closing the queue waits for it
+        int cerr = htp_close_queue_locked(h, ctx);
+        if (cerr != 0) {
+            return cerr;
+        }
     }
 
-    work_queue_free(ctx->hvx_queue);
+    // Safe teardown: park main -> snapshot CRM stats -> final release(rctx) while
+    // all registered threads remain alive -> only then allow main to exit, join, and free workers.
+    bool safe_workers = false;
+    int src = htp_preempt_rt_stop_and_release(&ctx->preempt, &ops, ctx->main_thread != 0, &safe_workers);
+    ctx->vtcm_rctx = ctx->preempt.vtcm_rctx;
+    ctx->vtcm_base = ctx->preempt.vtcm_base;
+    atomic_store(&ctx->vtcm_valid, atomic_load_explicit(&ctx->preempt.vtcm_held, memory_order_acquire) != 0u);
+
+    if (src != AEE_SUCCESS || !safe_workers) {
+        FARF(ERROR, "ggml-hex: stop quarantined (rc=0x%08x); preserving threads and resources", (unsigned) src);
+        htp_preempt_handle_mark_stopped(&h->preempt, false);
+        return AEE_EBADSTATE;
+    }
+
+    int wjoin_err = 0;
+    if (ctx->hvx_queue) {
+        int jrc = work_queue_free(ctx->hvx_queue);
+        if (jrc != 0) {
+            if (wjoin_err == 0) wjoin_err = jrc;
+        } else {
+            ctx->hvx_queue = NULL;
+        }
+    }
 
     if (ctx->hmx_queue) {
-        hmx_queue_free(ctx->hmx_queue);
-        ctx->hmx_queue = NULL;
+        int jrc = hmx_queue_free(ctx->hmx_queue);
+        if (jrc != 0) {
+            if (wjoin_err == 0) wjoin_err = jrc;
+        } else {
+            ctx->hmx_queue = NULL;
+        }
     }
     ctx->hmx_enabled = false;
 
     if (ctx->dma_proxy) {
-        dma_proxy_free(ctx->dma_proxy);
-        ctx->dma_proxy = NULL;
+        int jrc = dma_proxy_free(ctx->dma_proxy);
+        if (jrc != 0) {
+            if (wjoin_err == 0) wjoin_err = jrc;
+        } else {
+            ctx->dma_proxy = NULL;
+        }
     }
 
-    for (int i = 0; i < ctx->n_threads; i++) {
+    if (wjoin_err != 0) {
+        FARF(ERROR, "ggml-hex: worker thread join failed (rc=0x%08x); quarantining context", (unsigned) wjoin_err);
+        htp_preempt_rt_quarantine(&ctx->preempt, HTP_PREEMPT_STAGE_STOP, (uint32_t) wjoin_err,
+                                  HTP_PREEMPT_REASON_RELEASE_FAILED);
+        htp_preempt_handle_mark_stopped(&h->preempt, false);
+        return AEE_EBADSTATE;
+    }
+
+    for (int i = 0; i < (int) ctx->n_threads; i++) {
         dma_queue_free(ctx->dma[i]);
+        ctx->dma[i] = NULL;
     }
-
-    vtcm_free(ctx);
 
     if (ctx->fa_mask_flags) {
         free(ctx->fa_mask_flags);
@@ -881,10 +992,31 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     }
 #endif
 
+    int err = htp_close_queue_locked(h, ctx);
+    if (err != 0) {
+        return err;
+    }
+
+    if (ctx->preempt.forced) {
+        htp_preempt_log_guard(false);
+    }
+    mark_clean_stop = htp_batch_unmap_all(ctx) && mark_clean_stop;
     free(ctx);
     h->ctx = NULL;
+    htp_preempt_handle_mark_stopped(&h->preempt, mark_clean_stop);
 
     return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_stop(remote_handle64 handle) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h) {
+        return AEE_EBADPARM;
+    }
+    qurt_mutex_lock(&h->ctrl_lock);
+    AEEResult rc = htp_stop_locked(h, true);
+    qurt_mutex_unlock(&h->ctrl_lock);
+    return rc;
 }
 
 // Switch the session to a new dspqueue created by the host. VTCM, HMX, the mappings and the
@@ -894,36 +1026,28 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 // batches are outstanding.
 AEEResult htp_iface_requeue(remote_handle64 handle, uint64_t dsp_queue_id) {
     struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h || !h->ctx) {
+    if (!h) {
         return AEE_EBADPARM;
     }
+    qurt_mutex_lock(&h->ctrl_lock);
     struct htp_context * ctx = h->ctx;
+    if (!ctx) {
+        qurt_mutex_unlock(&h->ctrl_lock);
+        return AEE_EBADPARM;
+    }
 
     // Callbacks could still run on the old queue while the new one is imported
     if (!ctx->main_stack) {
+        qurt_mutex_unlock(&h->ctrl_lock);
         return AEE_EUNSUPPORTED;
     }
 
-    dspqueue_t dsp_queue = NULL;
-    int err = dspqueue_import(dsp_queue_id, NULL, NULL, (void *) h, &dsp_queue);
-    if (err) {
-        FARF(ERROR, "Queue import failed with 0x%08x", (unsigned) err);
-        return err == AEE_EBADSTATE ? AEE_EFAILED : err;
-    }
-
-    htp_stop_main_thread(ctx);
-
-    err = dspqueue_close(ctx->dsp_queue);
-    if (err != 0) {
-        FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
-    }
-    ctx->dsp_queue = dsp_queue;
-
-    // AEE_EBADSTATE tells the host that the session is lost
-    if (htp_start_main_thread(ctx)) {
-        return AEE_EBADSTATE;
-    }
-    return AEE_SUCCESS;
+    struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
+    void * cur_queue = (void *) ctx->dsp_queue;
+    int rc = htp_preempt_rt_requeue(&ctx->preempt, &ops, dsp_queue_id, ctx->vtcm_size_override, &cur_queue);
+    // The new main thread may already be running: ctx was updated by the hooks before it was spawned
+    qurt_mutex_unlock(&h->ctrl_lock);
+    return rc;
 }
 
 AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_t * n_hvx, uint32_t * n_hmx, uint64_t * vtcm_size) {
@@ -967,10 +1091,18 @@ AEEResult htp_iface_hwinfo(remote_handle64 handle, uint32_t * n_threads, uint32_
 // Runs on a FastRPC thread while the main thread may be stuck, so it only reads.
 AEEResult htp_iface_diag(remote_handle64 handle, uint32_t * words, int n_words) {
     struct htp_handle * h = (struct htp_handle *) handle;
-    if (!h || !h->ctx || !words || n_words < HTP_DIAG_WORDS) {
+    if (!h || !words || n_words < HTP_DIAG_WORDS) {
         return AEE_EBADPARM;
     }
+    // The stop frees what is read here. It does not wait for a host that has given up on this call.
+    if (qurt_mutex_try_lock(&h->ctrl_lock) != 0) {
+        return AEE_EITEMBUSY;
+    }
     struct htp_context * ctx = h->ctx;
+    if (!ctx) {
+        qurt_mutex_unlock(&h->ctrl_lock);
+        return AEE_EBADPARM;
+    }
     const struct htp_diag * d = &ctx->diag;
 
     memset(words, 0, n_words * sizeof(uint32_t));
@@ -999,7 +1131,7 @@ AEEResult htp_iface_diag(remote_handle64 handle, uint32_t * words, int n_words) 
         words[23] = atomic_load(&q->idx_write);
         words[24] = atomic_load(&q->idx_read);
         words[25] = q->idx_pop;
-        words[26] = q->hmx_locked;
+        words[26] = !hmx_queue_is_unlocked(q);
         words[27] = atomic_load(&q->seqn);
     }
     words[28] = ctx->main_stack ? (uint32_t) qurt_thread_get_priority(ctx->main_thread) : 0;  // -1: no main thread
@@ -1008,6 +1140,7 @@ AEEResult htp_iface_diag(remote_handle64 handle, uint32_t * words, int n_words) 
     words[31] = d->read_errors;
     words[32] = d->read_err;
     words[33] = d->main_exits;
+    qurt_mutex_unlock(&h->ctrl_lock);
     return AEE_SUCCESS;
 }
 
@@ -1022,6 +1155,38 @@ AEEResult htp_iface_build_id(remote_handle64 handle, char * id, int id_len) {
     }
     memcpy(id, HTP_BUILD_ID, sizeof(HTP_BUILD_ID));
     return AEE_SUCCESS;
+}
+
+AEEResult htp_iface_preempt_config(remote_handle64 handle, uint32_t version, uint32_t requested_mode,
+                                   uint32_t flags, uint32_t * effective_version, uint32_t * effective_mode,
+                                   uint32_t * reason, uint32_t * cap_mask) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h) {
+        return AEE_EBADPARM;
+    }
+    qurt_mutex_lock(&h->ctrl_lock);
+    const struct htp_preempt_dsp_ops pops = htp_preempt_make_dsp_ops();
+    const bool ap_supported =
+#if defined(HTP_AUTOPREEMPT_SUPPORTED) && (HTP_AUTOPREEMPT_SUPPORTED)
+        true;
+#else
+        false;
+#endif
+    AEEResult rc = htp_preempt_handle_config(&h->preempt, &pops, ap_supported,
+                                             version, requested_mode, flags,
+                                             effective_version, effective_mode, reason, cap_mask);
+    qurt_mutex_unlock(&h->ctrl_lock);
+    return rc;
+}
+
+AEEResult htp_iface_preempt_stats(remote_handle64 handle, uint32_t version, uint32_t * words, int n_words) {
+    struct htp_handle * h = (struct htp_handle *) handle;
+    if (!h) {
+        return AEE_EBADPARM;
+    }
+    const struct htp_preempt_dsp_ops pops = htp_preempt_make_dsp_ops();
+    return htp_preempt_handle_fill_stats(&h->preempt, &pops, (uint32_t) HTP_SERIES_ID,
+                                         htp_preempt_dsp_build_flags(), version, words, n_words);
 }
 
 static void htp_error_callback(dspqueue_t queue, int error, void * context) {
@@ -1112,8 +1277,11 @@ static int op_fence(struct htp_ops_context * octx) {
         }
 #ifdef HTP_YIELD_BETWEEN_OPS
         // A peer can take longer than the FuSa self-test period. Fence waits
-        // have no live VTCM scratch; honor release requests while waiting too.
-        htp_vtcm_yield(ctx);
+        // have no live VTCM scratch; release on demand without reacquiring mid-wait.
+        if (!htp_vtcm_release_for_wait(ctx)) {
+            status = HTP_STATUS_INTERNAL_ERR;
+            break;
+        }
 #endif
         hex_pause();
     }
@@ -1336,7 +1504,9 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+_Static_assert(HTP_MAX_MMAPS <= 64, "m_reuse mask width");
+
+static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
     if (b->fd == ctx->shm.fd) {
         b->base = ctx->shm.base;
         return true;
@@ -1348,7 +1518,7 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct 
         struct htp_mmap *m = ctx->mmap + i;
         if (m->size && m->fd == b->fd && m->flags == b->flags) {
             b->base   = m->base;
-            *m_reuse |= (1 << i);
+            *m_reuse |= (UINT64_C(1) << i);
             return true;
         }
     }
@@ -1359,7 +1529,12 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct 
 static inline void drop_mmap(struct htp_context *ctx, struct htp_mmap *m) {
     if (m->size) {
         FARF(ALWAYS, "unmap : fd %u base 0x%llx size %llu", m->fd, (unsigned long long) m->base, (unsigned long long) m->size);
-        htp_munmap(m->base, m->size, m->flags);
+        const int err = htp_munmap(m->base, m->size, m->flags);
+        htp_batch_unmapped(ctx, err);
+        if (err != 0) {
+            m->flags |= HTP_MMAP_RELEASE_PENDING;
+            return;
+        }
         m->size = 0;
         m->base = 0;
         m->fd   = -1;
@@ -1394,8 +1569,9 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
     return false;
 }
 
-static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
-    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+// fork: returns false if a buffer cannot be mapped, its base is 0 then
+static bool prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
+    uint64_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
     uint32_t b_reuse = 0; // buf reuse count
 
     uint64_t m_vmem  = 0; // mapped vmem
@@ -1412,7 +1588,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
         FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
     }
 
-    if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
+    if (b_reuse == n_bufs) return true; // all bufs reuse existing mappings
 
     // See how much vmem we have mmaped right now
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
@@ -1427,7 +1603,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     if ((m_vmem + e_vmem) > ctx->max_vmem) {
         // Drop unused mappings
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            bool used = m_reuse & (1<<i);
+            bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
             if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                 drop_mmap(ctx, ctx->mmap + i);
             }
@@ -1459,13 +1635,18 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
             if (!(b->flags & HTP_BUF_EXTENDED) && b->fd != ctx->shm.fd) {
                 b->base = 0;
             }
+        }
+
+        for (uint32_t i=0; i < n_bufs; i++) {
+            struct htp_buf_desc *b = bufs + i;
             if (!mmap_buf(ctx, b)) {
                 FARF(ERROR, "prep-bufs : mmap failed after defragmentation (fd %u size %llu)", b->fd, (unsigned long long) b->size);
-                abort();
+                return false;
             }
             FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
         }
     }
+    return true;
 }
 
 static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
@@ -1488,6 +1669,8 @@ static void mdev_group_init(struct htp_context * ctx, const struct htp_opbatch_r
     memset(&ctx->mdev, 0, sizeof(ctx->mdev));
     ctx->mdev.fence_seq = (uint32_t)((req->seq & 0xfffff) << 12);
 }
+
+#include "htp-preempt-batch.h"
 
 static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs, uint32_t n_bufs,
                        struct htp_tensor * tens, uint32_t idx, struct htp_op_desc * op) {
@@ -1549,7 +1732,7 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
 
     htp_mdev_group_barrier(octx);
 
-    int status = execute_op(octx);
+    int status = htp_batch_execute_op(octx);
 
     htp_ops_context_set_status(octx, status);
 
@@ -1561,8 +1744,13 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
 // Give VTCM and HMX to other clients between ops, not only between batches.
 // A batch can be a whole graph. Some clients (e.g. the NSP self-test on FuSa firmware) fail if they wait that long.
 // VTCM only holds per-op scratch, so this is safe.
-void htp_vtcm_yield(struct htp_context * ctx) {
-    if (!ctx->vtcm_needs_release) {
+static void htp_vtcm_yield_impl(struct htp_context * ctx, bool must_hold) {
+    if (ctx->preempt.forced || !ctx->vtcm_needs_release || !htp_vtcm_held(ctx)) {
+        return;
+    }
+    if (must_hold && !ctx->main_stack) {
+        // Callback-fallback mode has no dedicated main thread to park if vtcm_release fails mid-kernel.
+        // Between-op yields (must_hold == false) remain active and stop cleanly via batch_err.
         return;
     }
 
@@ -1587,8 +1775,35 @@ void htp_vtcm_yield(struct htp_context * ctx) {
         work_queue_suspend(ctx->hvx_queue);
     }
 
-    vtcm_release(ctx);
-    vtcm_acquire(ctx);
+    if (vtcm_release(ctx) != AEE_SUCCESS) {
+        ctx->preempt.batch_err = (uint32_t) AEE_EBADSTATE;
+        if (ctx->hmx_queue) {
+            htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) AEE_EBADSTATE, HTP_PREEMPT_REASON_OK);
+        }
+        ctx->diag.phase_us = phase_us;
+        ctx->diag.phase    = phase;
+        if (must_hold && ctx->main_stack) {
+            // Ownership is uncertain inside an active kernel: park main alive so the kernel
+            // never resumes on uncertain VTCM and stop sees the quarantine immediately.
+            struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
+            htp_preempt_rt_main_park(&ctx->preempt, &ops);
+        }
+        return;
+    }
+    if (must_hold) {
+        vtcm_reacquire(ctx);
+    } else {
+        int rc = vtcm_acquire(ctx);
+        if (rc != AEE_SUCCESS) {
+            ctx->preempt.batch_err = (uint32_t) rc;
+            if (ctx->hmx_queue) {
+                htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) rc, HTP_PREEMPT_REASON_OK);
+            }
+            ctx->diag.phase_us = phase_us;
+            ctx->diag.phase    = phase;
+            return;
+        }
+    }
 
     diag_phase(ctx, HTP_DIAG_YIELD_WAKEUP);
     if (active) {
@@ -1600,11 +1815,86 @@ void htp_vtcm_yield(struct htp_context * ctx) {
     ctx->diag.phase_us = phase_us;
     ctx->diag.phase    = phase;
 }
+
+void htp_vtcm_yield(struct htp_context * ctx) {
+    htp_vtcm_yield_impl(ctx, true);
+}
+
+void htp_vtcm_yield_bounded(struct htp_context * ctx) {
+    htp_vtcm_yield_impl(ctx, false);
+}
+
+bool htp_vtcm_release_for_wait(struct htp_context * ctx) {
+    if (!atomic_load(&ctx->vtcm_needs_release) || !htp_vtcm_held(ctx)) {
+        return true;
+    }
+    const uint32_t phase    = ctx->diag.phase;
+    const uint32_t phase_us = ctx->diag.phase_us;
+    ctx->diag.n_yields++;
+    diag_phase(ctx, HTP_DIAG_YIELD_SUSPEND);
+
+    const bool active = work_queue_is_active(ctx->hvx_queue);
+    if (ctx->dma_proxy) {
+        dma_proxy_flush(ctx->dma_proxy);
+    }
+    if (active) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
+    }
+
+    const int rc = vtcm_release(ctx);
+    ctx->diag.phase_us = phase_us;
+    ctx->diag.phase    = phase;
+    if (rc != AEE_SUCCESS) {
+        ctx->preempt.batch_err = (uint32_t) AEE_EBADSTATE;
+        if (ctx->hmx_queue) {
+            htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) AEE_EBADSTATE, HTP_PREEMPT_REASON_OK);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool htp_vtcm_reacquire_for_batch(struct htp_context * ctx, bool wake_queues) {
+    if (htp_vtcm_held(ctx)) {
+        return true;
+    }
+    const uint32_t phase    = ctx->diag.phase;
+    const uint32_t phase_us = ctx->diag.phase_us;
+    diag_phase(ctx, HTP_DIAG_YIELD_SUSPEND);
+    const int rc = vtcm_acquire(ctx);
+    if (rc != AEE_SUCCESS) {
+        ctx->preempt.batch_err = (uint32_t) rc;
+        if (ctx->hmx_queue) {
+            htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) rc, HTP_PREEMPT_REASON_OK);
+        }
+        ctx->diag.phase_us = phase_us;
+        ctx->diag.phase    = phase;
+        return false;
+    }
+    if (wake_queues && !work_queue_is_active(ctx->hvx_queue)) {
+        diag_phase(ctx, HTP_DIAG_YIELD_WAKEUP);
+        work_queue_wakeup(ctx->hvx_queue);
+        if (ctx->hmx_queue) {
+            hmx_queue_wakeup(ctx->hmx_queue);
+        }
+    }
+    ctx->diag.phase_us = phase_us;
+    ctx->diag.phase    = phase;
+    return true;
+}
 #endif // HTP_YIELD_BETWEEN_OPS
 
 static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req, const struct dspqueue_buffer * dbuf) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
+
+    if (htp_batch_reject(ctx, req, dbuf)) {
+        return;
+    }
 
     const uint32_t n_bufs = req->n_bufs;
     const uint32_t n_tens = req->n_tensors;
@@ -1615,11 +1905,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     const uint32_t o_size = sizeof(struct htp_op_desc)   * n_ops;
     const uint32_t p_size = sizeof(struct htp_prof_desc) * n_ops;
     const uint32_t tr_size = ctx->n_threads * req->n_traces * sizeof(struct htp_trace_desc);
-
-    if (dbuf->size < b_size + t_size + o_size + p_size + tr_size) {
-        FARF(ERROR, "invalid opbatch memory block size %u (req %u)", dbuf->size, b_size + t_size + o_size + p_size + tr_size);
-        return;
-    }
+    (void) tr_size;  // dbuf->size was already validated in 64-bit by htp_batch_reject()
 
     FARF(HIGH, "processing opbatch #%llu: n-bufs %u n-tensors %u n-ops %u n-traces %u : m-size %u b-size %u t-size %u o-size %u", (unsigned long long) req->seq,
             n_bufs, n_tens, n_ops, req->n_traces, dbuf->size, b_size, t_size, o_size);
@@ -1660,7 +1946,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
 
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
-    prep_op_bufs(ctx, bufs, n_bufs);
+    htp_batch_prep_bufs(ctx, bufs, n_bufs);
     htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
 
     prep_tensors(ctx, bufs, tens, n_tens);
@@ -1669,6 +1955,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     htp_ops_context_reset(octx, ctx);
 
     mdev_group_init(ctx, req);
+
+    htp_batch_begin(ctx, &batch_prof.usecs);
 
     work_queue_wakeup(ctx->hvx_queue);
     if (ctx->hmx_queue) {
@@ -1718,13 +2006,13 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
 
 #ifdef HTP_YIELD_BETWEEN_OPS
-        if (i + 1 < n_ops) {
+        if (i + 1 < n_ops && ctx->preempt.batch_err == 0u) {
 #if __HVX_ARCH__ == 73
             if (octx->qk_rows && !htp_v73_qk_can_yield(octx)) {
                 continue;
             }
 #endif
-            htp_vtcm_yield(ctx);
+            htp_vtcm_yield_impl(ctx, false);
         }
 #endif
     }
@@ -1733,11 +2021,14 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     if (ctx->dma_proxy) {
         dma_proxy_flush(ctx->dma_proxy);
     }
-    if (ctx->hmx_queue) {
-        hmx_queue_suspend(ctx->hmx_queue);
-        hmx_queue_flush(ctx->hmx_queue);
+    if (work_queue_is_active(ctx->hvx_queue)) {
+        if (ctx->hmx_queue) {
+            hmx_queue_suspend(ctx->hmx_queue);
+            hmx_queue_flush(ctx->hmx_queue);
+        }
+        work_queue_suspend(ctx->hvx_queue);
     }
-    work_queue_suspend(ctx->hvx_queue);
+    htp_batch_end(ctx, octx);
 
     // Flush remaining dirty tensors at the end of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
@@ -1787,9 +2078,9 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
     write_dbuf.flags = DSPQUEUE_BUFFER_FLAG_FLUSH_SENDER | DSPQUEUE_BUFFER_FLAG_INVALIDATE_RECIPIENT;
 
     diag_phase(ctx, HTP_DIAG_RESPONSE);
-    err = dspqueue_write(queue, 0, 1, &write_dbuf, sizeof(rsp), (const uint8_t *) &rsp, DSPQUEUE_TIMEOUT_NONE);
+    err = htp_batch_write_rsp(ctx, queue, &write_dbuf, &rsp);
     if (err != 0) {
-        FARF(ERROR, "dspqueue_write failed: 0x%08x", (unsigned) err);
+        FARF(ERROR, "no answer for opbatch #%llu: 0x%08x", (unsigned long long) req->seq, (unsigned) err);
     }
     ctx->diag.n_batches++;
     diag_phase(ctx, HTP_DIAG_POLL);
@@ -1806,9 +2097,12 @@ static void process_ops(struct htp_context * ctx) {
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
     diag_phase(ctx, HTP_DIAG_POLL);
-    vtcm_acquire(ctx);
+    htp_batch_poll_begin(ctx);
 
-    while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
+    while (!atomic_load(&ctx->vtcm_needs_release) &&
+           !atomic_load(&ctx->killed) &&
+           !atomic_load_explicit(&ctx->preempt.stop_req, memory_order_acquire) &&
+           !atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire)) {
         struct htp_opbatch_req req;
         uint32_t r_size = sizeof(req);
 
@@ -1822,7 +2116,9 @@ static void process_ops(struct htp_context * ctx) {
             // Do not hold VTCM/HMX while the queue is empty. A release request that arrives while
             // polling is not reliably seen, so another client could otherwise wait for the whole
             // stream of short batches (up to 51 ms measured on v73 with back-to-back small graphs).
-            vtcm_release(ctx);
+            if (vtcm_release(ctx) != AEE_SUCCESS) {
+                break;
+            }
 #endif
             if (--poll_count) {
                 qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
@@ -1834,25 +2130,23 @@ static void process_ops(struct htp_context * ctx) {
         if (err != 0) {
             ctx->diag.read_errors++;
             ctx->diag.read_err = (uint32_t) err;
-            FARF(ERROR, "dspqueue_read_noblock failed: 0x%08x", (unsigned) err);
+            htp_batch_queue_error(ctx, err);
             break;
         }
 
         if (r_size < sizeof(req) || n_dbufs != 1) {
             FARF(ERROR, "invalid request : size %u n-dbufs %u", r_size, n_dbufs);
+            htp_batch_bad_request(ctx);
             continue;
         }
 
         // Reset poll count for valid requests
         poll_count = DSPQUEUE_POLL_COUNT;
 
-#ifdef HTP_YIELD_BETWEEN_OPS
-        vtcm_acquire(ctx);
-#endif
         process_opbatch(ctx, &req, &dbuf);
     }
 
-    vtcm_release(ctx);
+    (void) vtcm_release(ctx);
 }
 
 static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
@@ -1861,37 +2155,52 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     struct htp_handle * h = (struct htp_handle *) context;
     if (h && h->ctx) {
         process_ops(h->ctx);
+        htp_batch_answer_pending(h->ctx);
     }
 }
 
 static void htp_main_thread(void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
+    struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
 
     FARF(HIGH, "htp-main-thread: started");
 
-    while (!atomic_load(&ctx->killed)) {
-        uint32_t flags = 0;
-        uint32_t num_buffers = 0;
-        uint32_t message_length = 0;
+    // Sample own TID and register full thread set BEFORE reading any queue packets or acquiring VTCM.
+    int reg_rc = htp_preempt_rt_main_enter(&ctx->preempt, &ops);
+    if (reg_rc == AEE_SUCCESS) {
+        while (!atomic_load(&ctx->killed) &&
+               !atomic_load_explicit(&ctx->preempt.stop_req, memory_order_acquire) &&
+               !atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire)) {
+            uint32_t flags = 0;
+            uint32_t num_buffers = 0;
+            uint32_t message_length = 0;
 
-        if (ctx->diag.phase != HTP_DIAG_IDLE) diag_phase(ctx, HTP_DIAG_IDLE);
-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
-        if (err == 0) {
-            process_ops(ctx);
-        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
-            // The timed wait sometimes returns QuRT's own timeout code instead of AEE_EEXPIRED
-            // (seen on v73 while another process used the same CDSP)
-            continue;
-        } else {
-            // Keep serving the queue: the host waits for every batch it sent, and nothing else
-            // would answer it once this thread is gone. Treating QURT_ETIMEDOUT as an error
-            // stopped this thread for good.
-            ctx->diag.peek_errors++;
-            ctx->diag.peek_err = (uint32_t) err;
-            FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
-            qurt_sleep(1000);
+            if (ctx->diag.phase != HTP_DIAG_IDLE) diag_phase(ctx, HTP_DIAG_IDLE);
+            int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
+            if (err == 0) {
+                process_ops(ctx);
+            } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
+                // The timed wait sometimes returns QuRT's own timeout code instead of AEE_EEXPIRED
+                // (seen on v73 while another process used the same CDSP)
+                continue;
+            } else {
+                // Keep serving the queue: the host waits for every batch it sent, and nothing else
+                // would answer it once this thread is gone. Treating QURT_ETIMEDOUT as an error
+                // stopped this thread for good.
+                ctx->diag.peek_errors++;
+                ctx->diag.peek_err = (uint32_t) err;
+                htp_batch_queue_error(ctx, err);
+                qurt_sleep(1000);
+            }
         }
     }
+
+    if (reg_rc == AEE_SUCCESS) {
+        htp_batch_serve_failed(ctx);  // returns at once unless the session has failed
+    }
+
+    // Park ALIVE until control thread detaches/releases CRM context and grants exit.
+    htp_preempt_rt_main_park(&ctx->preempt, &ops);
 
     ctx->diag.main_exits++;
     FARF(HIGH, "htp-main-thread: stopped");

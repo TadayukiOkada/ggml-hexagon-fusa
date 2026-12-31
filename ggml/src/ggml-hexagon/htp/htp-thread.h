@@ -2,6 +2,7 @@
 #define HTP_THREAD_H
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "dma-queue.h"
@@ -13,21 +14,35 @@ typedef struct {
     struct htp_thread_trace * trace;
 } htp_thread_t;
 
-extern atomic_uint htp_thread_count;
+// Per-context DMA/trace thread slot allocator (eliminates cross-session global counter races).
+typedef struct {
+    _Atomic uint32_t next_id;
+    uint32_t         max_id;
+} htp_thread_alloc_t;
 
-static inline void htp_thread_reset(void) {
-    atomic_store_explicit(&htp_thread_count, 0, memory_order_relaxed);
+static inline void htp_thread_alloc_init(htp_thread_alloc_t * a, uint32_t max_id) {
+    atomic_store_explicit(&a->next_id, 0u, memory_order_relaxed);
+    a->max_id = max_id;
 }
 
-static inline unsigned int htp_thread_alloc_id(void) {
-    return atomic_fetch_add_explicit(&htp_thread_count, 1, memory_order_relaxed);
-}
-
-static inline void htp_thread_init(htp_thread_t * th, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    unsigned int tid = htp_thread_alloc_id();
-    th->tid   = tid;
+static inline bool htp_thread_init_ctx(htp_thread_t * th,
+                                       htp_thread_alloc_t * a,
+                                       dma_queue_t * dma,
+                                       struct htp_thread_trace * trace) {
+    if (!th || !a) {
+        return false;
+    }
+    uint32_t tid = atomic_fetch_add_explicit(&a->next_id, 1u, memory_order_relaxed);
+    if (tid >= a->max_id) {
+        th->tid   = 0u;
+        th->dma_q = NULL;
+        th->trace = NULL;
+        return false;
+    }
+    th->tid   = (unsigned int) tid;
     th->dma_q = dma   ? dma[tid]    : NULL;
     th->trace = trace ? &trace[tid] : NULL;
+    return true;
 }
 
 #endif /* HTP_THREAD_H */

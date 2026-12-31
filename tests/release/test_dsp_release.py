@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 MAIN = HERE.parents[1] / "ggml/src/ggml-hexagon/htp/main.c"
 SECTIONS = [("#define HTP_MMAP_RELEASE_PENDING", "AEEResult htp_iface_open"),
             ("AEEResult htp_iface_mmap", "static inline void diag_phase"),
-            ("static inline bool reuse_buf", "static void prep_op_bufs")]
+            ("static inline bool reuse_buf", "static bool prep_op_bufs")]
 
 
 @unittest.skipUnless(shutil.which("cc"), "no host C compiler")

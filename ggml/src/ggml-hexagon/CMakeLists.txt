@@ -20,8 +20,18 @@ set(HEXAGON_HOST_SOURCES
     htp-repack.h
     htp-fusa-repack.h
     htp-fusa-mmap.h
+    htp-preempt-host.h
+    htp-preempt-session.h
     htp-drv.h
     ../../include/ggml-hexagon.h)
+
+option(GGML_HEXAGON_AUTOPREEMPT "ggml-hexagon: enable autonomous preemption protocol and v73 implementation" OFF)
+set(GGML_HEXAGON_AUTOPREEMPT_VERSION 2)
+if (GGML_HEXAGON_AUTOPREEMPT)
+    set(_htp_ap_tag "1")
+else()
+    set(_htp_ap_tag "0")
+endif()
 
 if (GGML_HEXAGON_STUB)
     message(STATUS "hexagon: building with stubbed HTP/FastRPC (no Hexagon SDK)")
@@ -34,7 +44,12 @@ if (GGML_HEXAGON_STUB)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/stub
         ${CMAKE_CURRENT_SOURCE_DIR}/htp)
-    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="stub")
+    target_compile_definitions(${TARGET_NAME} PRIVATE
+        GGML_HEXAGON_STUB=1
+        GGML_HEXAGON_BUILD_ID="f.stub.ap${_htp_ap_tag}"
+        GGML_HEXAGON_SERIES_ID=2
+        GGML_HEXAGON_AUTOPREEMPT_ENABLED=${_htp_ap_tag}
+        GGML_HEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION})
     return()
 endif()
 
@@ -105,7 +120,7 @@ foreach(_opt GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS GGML_HEXAGON_HTP_YIELD_IN_CPY GG
         string(APPEND _htp_yield "0")
     endif()
 endforeach()
-set(GGML_HEXAGON_BUILD_ID "${GGML_HEXAGON_BUILD_SRC_ID}.${_htp_yield}.sdk${_htp_sdk_ver}.tools${_htp_tools_ver}.${GGML_HEXAGON_TOOLV}")
+set(GGML_HEXAGON_BUILD_ID "f.${GGML_HEXAGON_BUILD_SRC_ID}.${_htp_yield}.ap${_htp_ap_tag}.sdk${_htp_sdk_ver}.tools${_htp_tools_ver}.${GGML_HEXAGON_TOOLV}")
 message(STATUS "hexagon: build ID ${GGML_HEXAGON_BUILD_ID}")
 file(WRITE ${CMAKE_BINARY_DIR}/hexagon-build-id.txt "${GGML_HEXAGON_BUILD_ID}\n")
 
@@ -143,6 +158,9 @@ endif()
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
 target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="${GGML_HEXAGON_BUILD_ID}"
+    GGML_HEXAGON_SERIES_ID=2
+    GGML_HEXAGON_AUTOPREEMPT_ENABLED=${_htp_ap_tag}
+    GGML_HEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION}
     $<$<BOOL:${GGML_HEXAGON_HTP_YIELD_IN_OPS}>:GGML_HEXAGON_HTP_YIELD_IN_OPS>)
 
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/htp ${CMAKE_CURRENT_BINARY_DIR})
@@ -168,6 +186,8 @@ function(build_htp_skel V)
             -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
             -DHEXAGON_SWIV_UTILITY=${GGML_HEXAGON_SWIV_UTILITY}
             -DHEXAGON_BUILD_ID=${GGML_HEXAGON_BUILD_ID}
+            -DHEXAGON_AUTOPREEMPT=${GGML_HEXAGON_AUTOPREEMPT}
+            -DHEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION}
             -DPREBUILT_LIB_DIR="${GGML_HEXAGON_TOOLV}_${V}")
     list(APPEND HTP_SKELS ${CMAKE_CURRENT_BINARY_DIR}/libggml-htp-${V}.so)
     list(APPEND HTP_PROJECTS htp-${V})

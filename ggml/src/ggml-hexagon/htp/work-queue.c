@@ -34,6 +34,9 @@ struct work_queue_s {
 
     // Cold metadata
     uint32_t          last_seqn;
+    _Atomic uint32_t  started_workers;
+    atomic_bool       started_flags[HTP_MAX_NTHREADS];
+    bool              start_stuck;
     qurt_thread_t     thread[HTP_MAX_NTHREADS];
     worker_context_t  context[HTP_MAX_NTHREADS];
     void *            stack[HTP_MAX_NTHREADS];
@@ -46,6 +49,10 @@ static void work_queue_thread(void * context) {
     work_queue_t       q  = me->queue;
     unsigned int       id = (unsigned int) (me - q->context);
 
+    if (id > 0u && id <= HTP_MAX_NTHREADS) {
+        atomic_store_explicit(&q->started_flags[id - 1u], true, memory_order_release);
+    }
+    atomic_fetch_add_explicit(&q->started_workers, 1u, memory_order_release);
     FARF(HIGH, "work-queue: thread %u (tid %u) started", id, me->th.tid);
 
     unsigned int prev_seqn = 0;
@@ -126,8 +133,8 @@ size_t work_queue_alignof(void) {
     return 4096;
 }
 
-work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
-    if (n_threads == 0 || n_threads > HTP_MAX_NTHREADS) {
+work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace) {
+    if (n_threads == 0 || n_threads > HTP_MAX_NTHREADS || !tid_alloc) {
         FARF(ERROR, "work-queue: invalid n_threads %u (max %u)", n_threads, HTP_MAX_NTHREADS);
         return NULL;
     }
@@ -142,9 +149,13 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size
     q->n_threads = n_threads;
     q->n_workers = n_workers;
     q->last_seqn = 0;
+    atomic_init(&q->started_workers, 0u);
 
     for (unsigned int i = 0; i < n_threads; i++) {
-        htp_thread_init(&q->context[i].th, dma, trace);
+        if (!htp_thread_init_ctx(&q->context[i].th, tid_alloc, dma, trace)) {
+            FARF(ERROR, "work-queue: thread slot allocation overflow at %u", i);
+            return NULL;
+        }
         q->context[i].queue = q;
         atomic_init(&q->context[i].busy, 0);
     }
@@ -186,17 +197,74 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t stack_size
         int err = qurt_thread_create(&q->thread[i], &attr, work_queue_thread, (void *) &q->context[i + 1]);
         if (err) {
             FARF(ERROR, "Could not launch worker threads!");
-            work_queue_free(q);
+            atomic_store_explicit(&q->killed, true, memory_order_release);
+            atomic_store_explicit(&q->active, 1,    memory_order_release);
+            if (i > 0u) {
+                qurt_futex_wake(&q->active, i);
+                for (unsigned int wait = 0; wait < 5000u; wait++) {
+                    if (atomic_load_explicit(&q->started_workers, memory_order_acquire) >= i) {
+                        break;
+                    }
+                    qurt_timer_sleep(200);
+                }
+            }
+            if (work_queue_free(q) != 0) {
+                q->start_stuck = true;
+            }
             return NULL;
         }
+    }
+
+    // Confirm all worker threads have entered their body before returning.
+    for (unsigned int wait = 0; wait < 5000u; wait++) {
+        if (atomic_load_explicit(&q->started_workers, memory_order_acquire) == n_workers) {
+            break;
+        }
+        qurt_timer_sleep(200);
+    }
+    if (atomic_load_explicit(&q->started_workers, memory_order_acquire) != n_workers) {
+        FARF(ERROR, "work-queue: timed out waiting for %u workers to start", n_workers);
+        if (work_queue_free(q) != 0) {
+            q->start_stuck = true;
+        }
+        return NULL;
     }
 
     return q;
 }
 
-void work_queue_free(work_queue_t q) {
+bool work_queue_has_stuck_threads(const void * ptr, uint32_t n_threads, uint32_t stack_size) {
+    if (!ptr || n_threads <= 1u) {
+        return false;
+    }
+    const size_t size_stacks = (size_t) (n_threads - 1u) * stack_size;
+    const struct work_queue_s * q = (const struct work_queue_s *) ((const uint8_t *) ptr + size_stacks);
+    return q->start_stuck;
+}
+
+uint32_t work_queue_get_tids(work_queue_t q, uint32_t * out_tids, uint32_t max_tids) {
     if (!q) {
-        return;
+        return UINT32_MAX;
+    }
+    if (atomic_load_explicit(&q->started_workers, memory_order_acquire) != q->n_workers) {
+        return UINT32_MAX;
+    }
+    if (q->n_workers > max_tids || (q->n_workers > 0u && !out_tids)) {
+        return UINT32_MAX;
+    }
+    for (unsigned int i = 0; i < q->n_workers; i++) {
+        uint32_t tid = (uint32_t) q->thread[i];
+        if (tid == 0u) {
+            return UINT32_MAX;
+        }
+        out_tids[i] = tid;
+    }
+    return (uint32_t) q->n_workers;
+}
+
+int work_queue_free(work_queue_t q) {
+    if (!q) {
+        return 0;
     }
 
     atomic_store_explicit(&q->killed, true, memory_order_release);
@@ -205,12 +273,33 @@ void work_queue_free(work_queue_t q) {
         qurt_futex_wake(&q->active, q->n_workers);
     }
 
+    int first_err = 0;
     for (unsigned int i = 0; i < q->n_workers; i++) {
         if (q->thread[i]) {
-            int status;
-            (void) qurt_thread_join(q->thread[i], &status);
+            if (!atomic_load_explicit(&q->started_flags[i], memory_order_acquire)) {
+                // Never entered thread body: do not block indefinitely in join; leave slot intact.
+                if (first_err == 0) {
+                    first_err = -1;
+                }
+                continue;
+            }
+            int status = 0;
+            int jrc = qurt_thread_join(q->thread[i], &status);
+            // Under QuRT's default LEGACY detach state, QURT_ENOTHREAD means the thread already exited.
+            if (jrc != 0
+#ifdef QURT_ENOTHREAD
+                && jrc != QURT_ENOTHREAD
+#endif
+            ) {
+                if (first_err == 0) {
+                    first_err = jrc;
+                }
+                continue;
+            }
+            q->thread[i] = 0;
         }
     }
+    return first_err;
 }
 
 void work_queue_wakeup(work_queue_t q) {

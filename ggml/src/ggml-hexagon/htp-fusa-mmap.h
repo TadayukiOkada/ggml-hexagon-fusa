@@ -6,27 +6,29 @@ static void htp_drop_batch(ggml_hexagon_session * sess) {
     // Batches in flight may still signal an older sequence on the same slots.
     // Let them finish first, or the DSP overwrites the values stored below.
     sess->flush_pending(true);
-    auto & batch = *sess->op_batch;
-    // A copy wait can already be queued in another session. Complete its
-    // notification and any recorded events so unwinding can synchronize.
-    // The host exception reports the error. A DSP error would abort cleanup.
-    for (unsigned i = 0; i < batch.n_ops; ++i) {
-        const auto & op = batch.h_ops[i];
-        uint16_t ti;
-        if (op.opcode == HTP_OP_CPY_FENCE) {
-            ti = op.src[1];
-        } else if (op.opcode == HTP_OP_FENCE && op.params[1] == 1) {
-            ti = op.src[0];
-        } else {
-            continue;
-        }
-        const auto & t = batch.h_tens[ti];
-        auto * fence = reinterpret_cast<volatile std::atomic<uint32_t> *>(
-            static_cast<uintptr_t>(batch.h_bufs[t.bi].base + t.data));
-        fence[1].store(HTP_STATUS_OK, std::memory_order_relaxed);
-        fence[0].store((uint32_t) op.params[0], std::memory_order_release);
+    if (sess->last_error > HTP_STATUS_OK || htp_session_refuses(sess)) {
+        htp_session_drop_batch(sess);  // the session stays failed, and so does everybody who waits for it
+        sess->phys_peers.clear();
+        sess->virt_peers.clear();
+        return;
     }
-    batch.reset();
+    // A copy wait, collective peer, or recorded event can already be queued in another session.
+    // Signal HTP_STATUS_INTERNAL_ERR so no waiting consumer treats uncopied/uncomputed data as valid,
+    // while keeping this healthy session recoverable after the caller handles the host exception.
+    htp_session_each_signal(sess, [&](const std::shared_ptr<htp_fence_pool_state> &,
+                                      volatile uint32_t * slot, uint32_t seq, uint32_t opcode) {
+        htp_session_signal_error(slot, seq);
+        if (opcode == HTP_OP_FENCE) {
+            std::lock_guard<std::mutex> lock(sess->guard.fences_mtx);
+            auto & drops = sess->guard.recoverable_drops;
+            drops.erase(std::remove_if(drops.begin(), drops.end(),
+                                       [slot](const auto & p) { return p.first == slot; }),
+                        drops.end());
+            drops.push_back({ slot, seq });
+        }
+    });
+    htp_session_release_assembled_fences(sess, /*quarantine=*/false);
+    sess->op_batch->reset();
     sess->phys_peers.clear();
     sess->virt_peers.clear();
 }
@@ -58,7 +60,22 @@ static void htp_reserve_collective(const std::vector<ggml_backend_t> & backends,
 // entry or exit signal for data that was never reduced.
 static void htp_prepare_collective(ggml_hexagon_session * root) {
     std::vector<ggml_hexagon_session *> group { root };
+    bool bad_group = false;
+    uint32_t bad_err = HTP_STATUS_INTERNAL_ERR;
     auto visit = [&](ggml_hexagon_session * peer) {
+        if (!peer) {
+            return;
+        }
+        if (peer->guard.ended || !peer->op_batch) {
+            // Do not traverse or drop an ended peer whose op_batch was freed, but propagate any error.
+            if (peer->guard.lost || peer->last_error > HTP_STATUS_OK) {
+                bad_group = true;
+                if (peer->last_error > HTP_STATUS_OK) {
+                    bad_err = peer->last_error.load();
+                }
+            }
+            return;
+        }
         if (std::find(group.begin(), group.end(), peer) == group.end()) {
             group.push_back(peer);
         }
@@ -67,6 +84,28 @@ static void htp_prepare_collective(ggml_hexagon_session * root) {
         auto * sess = group[i];
         for (auto * peer : sess->phys_peers) visit(peer);
         for (auto * peer : sess->virt_peers) visit(peer);
+    }
+    for (auto * sess : group) {
+        const bool unsafe_data = htp_session_batch_has_unsafe_data(sess);
+        if (unsafe_data) {
+            htp_session_note_failure(sess, "prepare_collective", (uint32_t) AEE_EBADSTATE,
+                                     "collective references a quarantined buffer");
+        }
+        if (htp_session_refuses(sess) || sess->last_error > HTP_STATUS_OK || unsafe_data) {
+            bad_group = true;
+            if (sess->last_error > HTP_STATUS_OK) {
+                bad_err = sess->last_error.load();
+            }
+        }
+    }
+    if (bad_group) {
+        for (auto * sess : group) {
+            htp_session_set_error(sess, bad_err);
+            htp_session_drop_batch(sess);
+            sess->phys_peers.clear();
+            sess->virt_peers.clear();
+        }
+        return;
     }
     try {
         for (auto * sess : group) {
@@ -94,6 +133,9 @@ static void htp_map_largest_first(ggml_hexagon_session * sess,
         // A large late allocation can fail in a fragmented IOVA space.
         // Drain in-flight batches before releasing their mappings.
         sess->flush_pending(true);
+        if (htp_session_refuses(sess)) {
+            throw;  // not drained: the DSP may still use every one of them
+        }
     }
 
     buffers.clear();

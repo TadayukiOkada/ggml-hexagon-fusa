@@ -794,8 +794,6 @@ typedef struct {
 static void hmx_f16_matmul_worker(const htp_thread_t * th, void * data) {
     (void) th;
     hmx_f16_matmul_task_t * task = (hmx_f16_matmul_task_t *) data;
-    FARF(HIGH, "hmx-mm-f16-task: n_row_tiles %u n_col_tiles %u n_dot_tiles %u",
-         task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles);
     core_dot_chunk_fp16(task->output, task->activation, task->weight, task->scales,
                         task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles);
 }
@@ -816,6 +814,8 @@ static inline void hmx_f16_matmul_task_init(
     task->n_row_tiles = n_row_tiles;
     task->n_col_tiles = n_col_tiles;
     task->n_dot_tiles = n_dot_tiles;
+    FARF(HIGH, "hmx-mm-f16-task: n_row_tiles %u n_col_tiles %u n_dot_tiles %u",
+         task->n_row_tiles, task->n_col_tiles, task->n_dot_tiles);
 }
 
 // --- F16 HMX Drivers ---

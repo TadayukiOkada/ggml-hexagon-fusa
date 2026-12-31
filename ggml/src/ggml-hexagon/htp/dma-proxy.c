@@ -6,6 +6,7 @@
 
 #include <qurt_thread.h>
 #include <qurt_futex.h>
+#include <qurt_timer.h>
 
 #define QURT_LOWEST_PRIO (254)
 
@@ -41,6 +42,11 @@ static bool __attribute__((noinline)) dma_proxy_reap_completed(dma_proxy_t p, bo
 static void dma_proxy_thread(void * arg) {
     dma_proxy_t p = (dma_proxy_t) arg;
 
+    atomic_store_explicit(&p->started, 1u, memory_order_release);
+    if (atomic_load_explicit(&p->killed, memory_order_acquire)) {
+        FARF(HIGH, "dma-proxy-thread (tid %u): aborted on late start", p->th.tid);
+        return;
+    }
     FARF(HIGH, "dma-proxy-thread (tid %u): started", p->th.tid);
 
     const uint32_t max_inflight = dma_queue_capacity(p->th.dma_q) - 1;
@@ -113,7 +119,10 @@ size_t dma_proxy_alignof(void) {
     return HEX_L2_LINE_SIZE;
 }
 
-dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma_queue_t * dma, struct htp_thread_trace * trace) {
+dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, htp_thread_alloc_t * tid_alloc, dma_queue_t * dma, struct htp_thread_trace * trace) {
+    if (!ptr || !tid_alloc) {
+        return NULL;
+    }
     capacity = hex_ceil_pow2(capacity > 0 ? capacity : 1);
     size_t size_p    = hex_align_up(sizeof(struct dma_proxy_s), HEX_L2_LINE_SIZE);
     size_t size_desc = hex_align_up(capacity * sizeof(struct dma_proxy_desc), HEX_L2_LINE_SIZE);
@@ -132,6 +141,7 @@ dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma
     atomic_init(&p->idx_done,  0);
     atomic_init(&p->seqn,      0);
     atomic_init(&p->killed,    false);
+    atomic_init(&p->started,   0u);
 
     p->desc = (struct dma_proxy_desc *) block;
     block += size_desc;
@@ -140,7 +150,10 @@ dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma
     p->stack = block;
     memset(p->stack, 0, stack_size);
 
-    htp_thread_init(&p->th, dma, trace);
+    if (!htp_thread_init_ctx(&p->th, tid_alloc, dma, trace)) {
+        FARF(ERROR, "dma-proxy: thread slot allocation overflow");
+        return NULL;
+    }
 
     int prio = qurt_thread_get_priority(qurt_thread_get_id());
     if (prio < 1) {
@@ -163,14 +176,39 @@ dma_proxy_t dma_proxy_init(void * ptr, size_t capacity, uint32_t stack_size, dma
         return NULL;
     }
 
+    for (unsigned int wait = 0; wait < 5000u; wait++) {
+        if (atomic_load_explicit(&p->started, memory_order_acquire) != 0u) {
+            break;
+        }
+        qurt_timer_sleep(200);
+    }
+    if (atomic_load_explicit(&p->started, memory_order_acquire) == 0u) {
+        FARF(ERROR, "dma-proxy: timed out waiting for worker thread to start");
+        atomic_store_explicit(&p->killed, true, memory_order_release);
+        unsigned int seqn = atomic_load_explicit(&p->seqn, memory_order_relaxed) + 1u;
+        atomic_store_explicit(&p->seqn, seqn, memory_order_release);
+        qurt_futex_wake(&p->seqn, 1);
+        p->start_stuck = true;
+        return NULL;
+    }
+
     FARF(HIGH, "dma-proxy: capacity %u\n", (unsigned) capacity);
 
     return p;
 }
 
-void dma_proxy_free(dma_proxy_t p) {
+int dma_proxy_free(dma_proxy_t p) {
     if (!p) {
-        return;
+        return 0;
+    }
+
+    if (p->thread && atomic_load_explicit(&p->started, memory_order_acquire) == 0u) {
+        // Worker never entered its body: do not block in flush/join; caller must quarantine.
+        atomic_store_explicit(&p->killed, true, memory_order_release);
+        unsigned int seqn = atomic_load_explicit(&p->seqn, memory_order_relaxed) + 1u;
+        atomic_store_explicit(&p->seqn, seqn, memory_order_release);
+        qurt_futex_wake(&p->seqn, 1);
+        return -1;
     }
 
     dma_proxy_flush(p);
@@ -182,7 +220,16 @@ void dma_proxy_free(dma_proxy_t p) {
 
     if (p->thread) {
         int status = 0;
-        (void) qurt_thread_join(p->thread, &status);
+        int jrc = qurt_thread_join(p->thread, &status);
+        // Under QuRT's default LEGACY detach state, QURT_ENOTHREAD means the thread already exited.
+        if (jrc != 0
+#ifdef QURT_ENOTHREAD
+            && jrc != QURT_ENOTHREAD
+#endif
+        ) {
+            return jrc;
+        }
         p->thread = 0;
     }
+    return 0;
 }

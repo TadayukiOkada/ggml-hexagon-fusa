@@ -5,6 +5,7 @@
 #include "dma-queue.h"
 #include "hmx-queue.h"
 #include "htp-ops.h"
+#include "htp-fusa-preempt.h"
 #include "htp-thread.h"
 #include "htp-trace.h"
 #include "work-queue.h"
@@ -168,6 +169,10 @@ struct htp_context {
     void *                 main_stack;
     atomic_bool            killed;
     size_t                 footprint;
+    void *                 owner_handle;
+    uint64_t               vtcm_size_override;
+    htp_thread_alloc_t     tid_alloc;
+    struct htp_preempt_rt  preempt;
 
     struct htp_diag        diag;
 };
@@ -230,6 +235,9 @@ static inline void htp_ops_context_set_status(struct htp_ops_context * octx, int
 #ifdef HTP_YIELD_BETWEEN_OPS
 // Call only when all workers and DMA jobs have finished and no live data remains in VTCM.
 void htp_vtcm_yield(struct htp_context * ctx);
+void htp_vtcm_yield_bounded(struct htp_context * ctx);
+bool htp_vtcm_release_for_wait(struct htp_context * ctx);
+bool htp_vtcm_reacquire_for_batch(struct htp_context * ctx, bool wake_queues);
 #endif
 
 int op_matmul(struct htp_ops_context * octx);

@@ -304,6 +304,9 @@ struct htp_opbatch_req {
     uint32_t n_tensors;   // Number of tensors
     uint32_t n_ops;       // Number of ops
     uint32_t n_traces;    // Number of trace descriptors per thread
+    // fork: the session has failed on the host: compute nothing, publish the error, like all later batches
+    uint32_t failed;
+    uint32_t reserved;
     // struct htp_buf_desc  bufs[];    -- dspqueue buf 0
     // struct htp_tensor    tensors[]; -- dspqueue buf 0
     // struct htp_op_desc   ops[];     -- dspqueue buf 0
@@ -347,6 +350,11 @@ struct htp_opbatch_rsp {
     uint32_t peek_err;
     uint32_t read_errors;
     uint32_t read_err;
+    // fork: for matching a batch with the requests of another client, and the state of the session
+    uint64_t dsp_start_ticks;  // HAP_perf_get_qtimer_count (19.2 MHz, common to all processes of the DSP)
+    uint64_t dsp_stop_ticks;
+    uint32_t preempt_gen;      // HTP_PREEMPT_STAT_GENERATION
+    uint32_t preempt_flags;    // HTP_PREEMPT_STAT_STATE_FLAGS
     // struct htp_prof_desc profs[];  -- dspqueue buf 0
 };
 
