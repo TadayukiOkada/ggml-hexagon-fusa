@@ -62,6 +62,7 @@ ExternalProject_Add(sensevoice-runtime
     DOWNLOAD_COMMAND ""
     CMAKE_GENERATOR "${CMAKE_GENERATOR}"
     CMAKE_ARGS "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+               "-DCMAKE_PROJECT_ggml_INCLUDE=${FUSA_ROOT}/cmake/ggml-backend.cmake"
                "-DFUSA_SOURCE_ROOT=${FUSA_ROOT}" "-DFUSA_BINARY_ROOT=${CMAKE_BINARY_DIR}"
                "-DSENSEVOICE_SOURCE_DIR=${_src}/runtime/llama.cpp"
                "-DFUSA_SENSEVOICE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"

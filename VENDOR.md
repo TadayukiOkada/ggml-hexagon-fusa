@@ -5,6 +5,11 @@
 holds the unmodified upstream files; `main` merges it. The `llama.cpp`
 submodule always points at the same commit as the latest import.
 
+The main build and the two speech runtimes apply `cmake/ggml-backend.cmake`
+to a build-tree copy of `ggml-backend.cpp`. When updating the pin, check the
+host buffer and synchronous compute hooks against the upstream dispatcher.
+The adapter requires a single match for each hook and leaves the ggml ABI intact.
+
 To import a newer upstream release (and new NeMo-Speech.cpp / SenseVoice pins):
 
 ```sh

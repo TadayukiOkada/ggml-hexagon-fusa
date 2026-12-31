@@ -477,6 +477,15 @@ static inline void htp_preempt_host_verify_post_start(remote_handle64 handle, co
         throw std::runtime_error("ggml-hex: session entered fatal/quarantined state at start");
     }
 
+#ifdef GGML_HEXAGON_HTP_YIELD_IN_OPS
+    // A callback cannot yield inside a must-hold op. The budget estimator
+    // admits long ops assuming these yield points exist.
+    if (opt_op_budget_ms > 0 && (flags & HTP_PREEMPT_FLAG_DEDICATED_MAIN) == 0u) {
+        GGML_LOG_ERROR("ggml-hex: %s in-op yield budget requires a dedicated DSP main thread\n", dev_name);
+        throw std::runtime_error("ggml-hex: no dedicated DSP main for in-op yield budget");
+    }
+#endif
+
     if (requested_mode == HTP_PREEMPT_MODE_FORCED) {
         const uint32_t need_flags = HTP_PREEMPT_FLAG_DEDICATED_MAIN |
                                     HTP_PREEMPT_FLAG_THREADS_REGISTERED |

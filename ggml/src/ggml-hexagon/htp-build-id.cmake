@@ -1,0 +1,16 @@
+# GGML_HEXAGON_BUILD_SRC_ID identifies the sources (set by the top-level project); the rest is the skel configuration.
+if (NOT GGML_HEXAGON_BUILD_SRC_ID)
+    set(GGML_HEXAGON_BUILD_SRC_ID "unknown")
+endif()
+get_filename_component(_htp_sdk_ver "${GGML_HEXAGON_HTP_SDK_ROOT}" NAME)
+get_filename_component(_htp_tools_ver "${GGML_HEXAGON_HTP_TOOLS_ROOT}" NAME)
+set(_htp_yield "y")
+foreach(_opt GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS GGML_HEXAGON_HTP_YIELD_IN_CPY GGML_HEXAGON_HTP_YIELD_IN_OPS GGML_HEXAGON_HTP_DEBUG)
+    if (${_opt})
+        string(APPEND _htp_yield "1")
+    else()
+        string(APPEND _htp_yield "0")
+    endif()
+endforeach()
+# Release tooling reads the commit, source digest and yield flags at fixed positions.
+set(GGML_HEXAGON_BUILD_ID "${GGML_HEXAGON_BUILD_SRC_ID}.${_htp_yield}.f.ap${_htp_ap_tag}.sdk${_htp_sdk_ver}.tools${_htp_tools_ver}.${GGML_HEXAGON_TOOLV}")

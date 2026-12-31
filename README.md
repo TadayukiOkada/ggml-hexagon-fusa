@@ -6,8 +6,10 @@ An out-of-tree build of the ggml Hexagon (HTP) backend for
 
 It builds `libggml-hexagon.so` (the host side, loaded with
 `GGML_BACKEND_DL`) and `libggml-htp-v73.so` (the DSP side) from one
-source tree, against a pinned, unmodified llama.cpp submodule. The two
-libraries always have to come from the same build.
+source tree, against a pinned, unmodified llama.cpp submodule. Use the
+matching host library, skel and `ggml-base` from the package. The main,
+NeMo and SenseVoice builds each adapt a build-tree copy of ggml's backend
+dispatcher to check session status and host buffer access.
 
 > Status: work in progress. Built and tested on an HTP v73 FuSa board and a
 > QCS9075 (v73) development kit; interfaces may still change.
@@ -122,7 +124,9 @@ scripts/package.sh --split build pkg  # bin/ + lib/, the layout of an upstream i
 initialization fails (throwing an exception instead of aborting the process)
 when the skel comes from another build. `hexagon-build-id.txt` in the
 build directory and `BUILD_INFO.txt` in a package carry it, and every session
-logs it (`ggml-hex: HTP0 build ...`).
+logs it (`ggml-hex: HTP0 build ...`). The first three fields identify the
+commit, source digest and yield settings. The following `f.ap0` or `f.ap1`
+identifies the fork and whether autonomous preemption is compiled in.
 
 ## Testing
 
@@ -194,8 +198,10 @@ Use one run per log. Each profiled device must report a served request.
 Both the maximum response and the greatest pending age must be strictly below
 the limit (25,000 us fails at 25 ms), including for ops with internal yields.
 Bounded in-op yields require a dedicated DSP main thread (reported via
-`HTP_PREEMPT_FLAG_DEDICATED_MAIN`); in callback-fallback mode, in-op yields are
-suppressed while between-op yields remain active.
+`HTP_PREEMPT_FLAG_DEDICATED_MAIN`). With `GGML_HEXAGON_HTP_YIELD_IN_OPS` and
+a positive op budget (the FuSa default), startup rejects callback fallback
+before submitting work. Other cooperative configurations can still use the
+callback with between-op yields. Forced mode always requires a dedicated main.
 Keep the external latency probe to cover requests outside the recorded batches.
 
 When a graph first uses an eligible weight, the host converts it in place.
@@ -302,15 +308,19 @@ failure and stopped, and the host then waited forever for its next batch (seen
 on v73 with two processes using one CDSP). It is now a timeout, and the thread
 keeps serving its queue after any other error too.
 
-Waiting on a batch that cannot complete would never end, so with
-`GGML_HEXAGON_DIAG_WAIT` set (or when `GGML_HEXAGON_DSP_STALL_MS`, default
-60000 ms, elapses with no response or progress) the host marks the session
-lost/quarantined and fails the call cleanly instead of aborting the process:
-pending and subsequent compute or event waits return an error, host writes to
-quarantined buffers are rejected without modifying shared memory, and reads
-from failed/quarantined buffers fill the caller's destination with `0xff`
-(note that direct CPU dereferencing of host-visible buffers where `is_host` is
-true bypasses `get_tensor`).
+When a batch stalls (`GGML_HEXAGON_DSP_STALL_MS`, default 60000 ms without
+a response or progress), the host quarantines the session. The packaged
+`ggml_backend_graph_compute` and `ggml_backend_sched_graph_compute` return
+`GGML_STATUS_FAILED` on the call that detects a DSP failure during synchronization.
+Asynchronous submission reports dispatch status. After synchronizing, check
+`ggml_backend_hexagon_compute_status` for completion errors.
+
+Host writes to quarantined allocations are rejected. Reads from failed
+sessions or quarantined allocations fill the destination with `0xff`.
+This includes ggml tensor copies with `GGML_HEXAGON_HOSTBUF=1`, even when
+a peer holds the quarantined mapping. Direct application access through a
+cached data pointer bypasses these checks. An independently built upstream
+`ggml-base` lacks both the copy guards and the completion checks.
 Each batch response carries the count and the last code of these errors; when
 the count grows the host logs a warning and a `dsp_queue_error` trace record.
 
@@ -324,6 +334,8 @@ Hexagon registry:
 
 | Name | Type | Returns |
 |---|---|---|
+| `ggml_backend_hexagon_compute_status` | `ggml_status (*)(ggml_backend_t)` | Current session status without waiting or making an RPC. Synchronize first to check completion. |
+| `ggml_backend_hexagon_host_accessible` | `bool (*)(ggml_backend_buffer_t)` | Whether a host-visible allocation is still safe for direct access. The dispatcher checks the buffer type first. |
 | `ggml_backend_hexagon_support_reason` | `const char * (*)(ggml_backend_dev_t, const ggml_tensor *)` | why `supports_op` rejects the op, from the same checks (below) |
 | `ggml_backend_buffer_metadata_epoch` | `uint64_t (*)(ggml_backend_buffer_t)` | 1 for a Hexagon buffer, 0 otherwise. Constant since llama.cpp v1.0.0: tensor state is flag bits in the tensor, and nothing has to be initialized again after a buffer reset |
 | `ggml_backend_buffer_metadata_count` | `size_t (*)(ggml_backend_buffer_t)` | 0 for a Hexagon buffer (no per-tensor metadata since llama.cpp v1.0.0), `SIZE_MAX` otherwise |
@@ -461,7 +473,7 @@ applies `asr/patches/*.patch`.
 
 | Patch | Changes |
 |---|---|
-| `0001-hexagon-asr-build` | `NEMO_SPEECH_HEXAGON_ASR`: shared libraries, the pristine ggml of an external llama.cpp, no in-tree Hexagon backend |
+| `0001-hexagon-asr-build` | `NEMO_SPEECH_HEXAGON_ASR` uses shared ggml libraries from the pinned llama.cpp with the same dispatcher checks and no in-tree Hexagon backend |
 | `0002-runtime-hexagon-backend` | loads `libggml-hexagon.so` explicitly (`--backend hexagon`, `--backend-lib`), per-role tensor storage (upstream's zero-copy mmap binding only for static weights, on buffer types that accept host memory, so not on the HTP), explicit CPU placement of named nodes, tensors bound outside the graph allocator kept valid across buffer resets (`ggml_backend_buffer_metadata_epoch`), and an optional schedule trace (`NEMO_SPEECH_SCHEDULE_TRACE`) with each node's backend and `ggml_backend_hexagon_support_reason` |
 | `0003-asr-backend-placement` | CLI and C API options for the backend, front end, position encoding and decoder placement |
 | `0004-asr-backend-tests` | `test_backend_storage` (storage roles, partial quantized uploads, graph reuse, support reasons) and an RNNT stage replay test |

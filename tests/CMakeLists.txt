@@ -73,6 +73,7 @@ target_compile_features(test-hexagon-repack PRIVATE cxx_std_17)
 target_link_libraries(test-hexagon-repack PRIVATE ggml-base Threads::Threads)
 
 if (NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME hexagon-preempt-build-id COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test-hexagon-build-id.cmake)
     add_test(NAME hexagon-repack COMMAND test-hexagon-repack)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Pure C11 DSP preemption state/runtime/HMX tests (no Hexagon SDK required).
@@ -109,12 +110,18 @@ if (NOT CMAKE_CROSSCOMPILING)
             set_target_properties(test-hexagon-preempt-host PROPERTIES ENABLE_EXPORTS ON)
             target_link_libraries(test-hexagon-preempt-host PRIVATE ggml Threads::Threads ${CMAKE_DL_LIBS})
             add_dependencies(test-hexagon-preempt-host ggml-hexagon)
-            foreach(suite handshake fatal_and_quarantine multi_dev_fences quarantine_isolation unmap_and_post_start)
+            if (GGML_HEXAGON_HTP_YIELD_IN_OPS)
+                set(_callback_test callback_rejected)
+            else()
+                set(_callback_test callback_allowed)
+            endif()
+            foreach(suite handshake fatal_and_quarantine scheduler_status multi_dev_fences quarantine_isolation
+                          quarantine_hostbuf unmap_and_post_start ${_callback_test} callback_unbudgeted)
                 add_test(NAME hexagon-preempt-host-${suite} COMMAND test-hexagon-preempt-host ${suite})
                 set_tests_properties(hexagon-preempt-host-${suite} PROPERTIES TIMEOUT 25)
             endforeach()
             if (GGML_HEXAGON_AUTOPREEMPT)
-                foreach(suite handshake fatal_and_quarantine)
+                foreach(suite handshake fatal_and_quarantine callback_rejected)
                     add_test(NAME hexagon-preempt-host-forced-${suite} COMMAND test-hexagon-preempt-host ${suite})
                     set_tests_properties(hexagon-preempt-host-forced-${suite} PROPERTIES
                         TIMEOUT 25

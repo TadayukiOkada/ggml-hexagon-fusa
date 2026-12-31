@@ -58,6 +58,7 @@ std::atomic<bool>       g_inject_read_expire{false};
 std::atomic<dspqueue_t> g_fault_queue{nullptr};
 std::atomic<bool>       g_defer_reads{false};
 std::atomic<bool>       g_inject_bad_post_start{false};
+std::atomic<bool>       g_callback_main{false};
 std::atomic<bool>       g_inject_dsp_unmap_err{false};
 std::atomic<bool>       g_clear_stub_fence_writes{false};
 std::atomic<int>        g_stop_calls{0};
@@ -126,7 +127,8 @@ void flush_deferred_for(dspqueue_t q) {
     }
 }
 
-void run_tiny_add(ggml_backend_t backend, ggml_backend_buffer_t & out_buf, ggml_status & out_status) {
+void run_tiny_add(ggml_backend_t backend, ggml_backend_buffer_t & out_buf, ggml_status & out_status,
+                  ggml_backend_sched_t sched = nullptr) {
     const size_t ctx_sz = ggml_tensor_overhead() * 8 + ggml_graph_overhead();
     std::vector<uint8_t> mem(ctx_sz);
     ggml_init_params ip = { ctx_sz, mem.data(), true };
@@ -150,7 +152,14 @@ void run_tiny_add(ggml_backend_t backend, ggml_backend_buffer_t & out_buf, ggml_
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, c);
-    out_status = ggml_backend_graph_compute(backend, gf);
+    if (sched) {
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, c) == backend);
+        out_status = ggml_backend_sched_graph_compute(sched, gf);
+        ggml_backend_sched_reset(sched);
+    } else {
+        out_status = ggml_backend_graph_compute(backend, gf);
+    }
     ggml_free(ctx);
 }
 
@@ -252,6 +261,9 @@ extern "C" AEEResult htp_iface_preempt_stats(remote_handle64 h, uint32_t version
     if (rc != AEE_SUCCESS || !words || wordsLen < HTP_PREEMPT_STATS_WORDS) {
         return rc;
     }
+    if (g_callback_main.load()) {
+        words[HTP_PREEMPT_STAT_STATE_FLAGS] &= ~HTP_PREEMPT_FLAG_DEDICATED_MAIN;
+    }
     if (g_inject_bad_post_start.load() && (words[HTP_PREEMPT_STAT_STATE_FLAGS] & HTP_PREEMPT_FLAG_STARTED) != 0u) {
         if (g_post_start_faults_left.fetch_sub(1) > 0) {
             words[HTP_PREEMPT_STAT_EFFECTIVE_MODE] =
@@ -342,7 +354,7 @@ static void suite_fatal_and_quarantine() {
     CHECK(fn_state != nullptr);
 
     // Part 1 (M2): HTP_PREEMPT_FLAG_FATAL on an otherwise OK response marks HTP0 failed and
-    // causes subsequent compute to fail and reads to poison with 0xff.
+    // fails both this synchronous compute and the next one. Reads must return 0xff.
     ggml_backend_dev_t dev0 = ggml_backend_dev_by_name("HTP0");
     ggml_backend_t b0 = ggml_backend_dev_init(dev0, nullptr);
     CHECK(b0 != nullptr);
@@ -360,8 +372,7 @@ static void suite_fatal_and_quarantine() {
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, c);
         g_inject_rsp_flags.store(HTP_PREEMPT_FLAG_FATAL);
-        (void) ggml_backend_graph_compute(b0, gf);
-        ggml_backend_synchronize(b0);
+        CHECK(ggml_backend_graph_compute(b0, gf) == GGML_STATUS_FAILED);
         g_inject_rsp_flags.store(0);
 
         htp_preempt_end_report st1 = {};
@@ -408,8 +419,7 @@ static void suite_fatal_and_quarantine() {
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, c);
         g_inject_rsp_flags.store(HTP_PREEMPT_FLAG_QUARANTINED);
-        (void) ggml_backend_graph_compute(b1, gf);
-        ggml_backend_synchronize(b1);
+        CHECK(ggml_backend_graph_compute(b1, gf) == GGML_STATUS_FAILED);
         g_inject_rsp_flags.store(0);
 
         std::vector<uint8_t> bad_pat1(nbytes, 0x99);
@@ -436,6 +446,31 @@ static void suite_fatal_and_quarantine() {
         ggml_free(ctx);
     }
     ggml_backend_free(b1);
+}
+
+static void suite_scheduler_status() {
+    setenv("GGML_HEXAGON_DEVICES", "HTP0", 1);
+    load_hexagon_and_bind();
+    ggml_backend_t htp = ggml_backend_dev_init(ggml_backend_dev_by_name("HTP0"), nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(htp && cpu);
+    ggml_backend_t backends[] = {htp, cpu};
+    auto sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+    CHECK(sched != nullptr);
+
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_status st = GGML_STATUS_FAILED;
+    run_tiny_add(htp, buf, st, sched);
+    CHECK(st == GGML_STATUS_SUCCESS);
+    g_inject_rsp_flags.store(HTP_PREEMPT_FLAG_FATAL);
+    run_tiny_add(htp, buf, st, sched);
+    g_inject_rsp_flags.store(0);
+    CHECK(st == GGML_STATUS_FAILED);
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(htp);
+    ggml_backend_free(cpu);
 }
 
 static void suite_multi_dev_fences() {
@@ -717,7 +752,8 @@ static void suite_multi_dev_fences() {
     CHECK(end1.failed == 0u);
 }
 
-static void suite_quarantine_isolation() {
+static void suite_quarantine_isolation(bool host_buffers) {
+    setenv("GGML_HEXAGON_HOSTBUF", host_buffers ? "1" : "0", 1);
     setenv("GGML_HEXAGON_DEVICES", "HTP0,HTP1,HTP2", 1);
     setenv("GGML_HEXAGON_DSP_STALL_MS", "200", 1);
     setenv("GGML_HEXAGON_DIAG_WAIT", "0", 1);
@@ -754,12 +790,18 @@ static void suite_quarantine_isolation() {
     ggml_tensor * x2     = ggml_new_tensor_1d(ctx2, GGML_TYPE_F32, 64);
     ggml_tensor * y2     = ggml_add(ctx2, x2, x2);
 
-    ggml_backend_buffer_t buf0  = ggml_backend_alloc_ctx_tensors(ctx0, b0);
+    ggml_backend_buffer_t buf0  = host_buffers
+        ? ggml_backend_alloc_ctx_tensors_from_buft(ctx0, ggml_backend_dev_host_buffer_type(dev0))
+        : ggml_backend_alloc_ctx_tensors(ctx0, b0);
     ggml_backend_buffer_t bufw  = ggml_backend_alloc_ctx_tensors(ctxw, b0);
-    ggml_backend_buffer_t buf1  = ggml_backend_alloc_ctx_tensors(ctx1, b1);
+    ggml_backend_buffer_t buf1  = host_buffers
+        ? ggml_backend_alloc_ctx_tensors_from_buft(ctx1, ggml_backend_dev_host_buffer_type(dev1))
+        : ggml_backend_alloc_ctx_tensors(ctx1, b1);
     ggml_backend_buffer_t bufok = ggml_backend_alloc_ctx_tensors(ctxok, b1);
     ggml_backend_buffer_t buf2  = ggml_backend_alloc_ctx_tensors(ctx2, b2);
     CHECK(buf0 && bufw && buf1 && bufok && buf2);
+    CHECK(ggml_backend_buffer_is_host(buf0) == host_buffers);
+    CHECK(ggml_backend_buffer_is_host(buf1) == host_buffers);
     ggml_backend_buffer_set_usage(bufw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     std::vector<uint8_t> pat_a0(ggml_nbytes(a0), 0x42);
@@ -852,10 +894,19 @@ static void suite_quarantine_isolation() {
     CHECK(ggml_backend_graph_compute(b1, gf1) == GGML_STATUS_FAILED);
 
     // 3. cpy_tensor_async must reject quarantined dst (leaving a0 bytes intact).
+    CHECK(!ggml_backend_buffer_is_host(buf0));
+    CHECK(!ggml_backend_buffer_is_host(buf1));
     ggml_backend_tensor_copy_async(b1, b0, ok_src, a0);
+    CHECK(std::memcmp(a0->data, pat_a0.data(), pat_a0.size()) == 0);
+    ggml_backend_tensor_copy(ok_src, a0);
     CHECK(std::memcmp(a0->data, pat_a0.data(), pat_a0.size()) == 0);
 
     // 4. HTP1 itself stays healthy for its own unshared buffers after rejecting unsafe graphs/copies.
+    if (host_buffers) {
+        auto fresh = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev1), 4096);
+        CHECK(fresh && ggml_backend_buffer_is_host(fresh));
+        ggml_backend_buffer_free(fresh);
+    }
     ggml_backend_buffer_t fresh_buf1 = nullptr;
     ggml_status fresh_st = GGML_STATUS_FAILED;
     run_tiny_add(b1, fresh_buf1, fresh_st);
@@ -877,6 +928,17 @@ static void suite_quarantine_isolation() {
     for (size_t i = 0; i < ggml_nbytes(ok_dst); ++i) {
         CHECK(ok_dst_raw[i] == 0xff);
     }
+    ggml_backend_tensor_set(ok_dst, pat_ok.data(), 0, pat_ok.size());
+    CHECK(std::memcmp(ok_dst_raw, pat_ok.data(), pat_ok.size()) == 0);
+    ggml_backend_tensor_copy(x1, ok_dst);
+    for (size_t i = 0; i < ggml_nbytes(ok_dst); ++i) {
+        CHECK(ok_dst_raw[i] == 0xff);
+    }
+    CHECK(g_write_calls.load() == writes_before_cpy);
+
+    // Neither raw pointer is safe when both host buffers are quarantined.
+    ggml_backend_tensor_copy(x1, a0);
+    CHECK(std::memcmp(a0->data, pat_a0.data(), pat_a0.size()) == 0);
 
     // 6. HTP2's pre-enqueued batch referencing newly quarantined buf2 must be dropped at flush_batch()
     //    without submitting to DSP, while directly publishing INTERNAL_ERR on ev2's slot.
@@ -911,6 +973,28 @@ static void suite_quarantine_isolation() {
     ggml_backend_free(b2);
     ggml_backend_free(b1);
     ggml_backend_free(b0);
+}
+
+static void suite_callback_main(bool must_reject, bool budget) {
+    setenv("GGML_HEXAGON_DEVICES", "HTP0", 1);
+    setenv("GGML_HEXAGON_OP_BUDGET_MS", budget ? "25" : "0", 1);
+    load_hexagon_and_bind();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
+    g_callback_main.store(true);
+    ggml_backend_t backend = nullptr;
+    try {
+        backend = ggml_backend_dev_init(dev, nullptr);
+    } catch (const std::runtime_error &) {
+        CHECK(must_reject);
+    }
+    g_callback_main.store(false);
+    CHECK((backend == nullptr) == must_reject);
+    if (must_reject) {
+        CHECK(g_stop_calls.load() >= 1);
+        backend = ggml_backend_dev_init(dev, nullptr);
+        CHECK(backend != nullptr);
+    }
+    ggml_backend_free(backend);
 }
 
 static void suite_unmap_and_post_start() {
@@ -992,7 +1076,7 @@ static void suite_unmap_and_post_start() {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <handshake|fatal_and_quarantine|multi_dev_fences|quarantine_isolation|unmap_and_post_start>\n", argv[0]);
+        fprintf(stderr, "usage: %s <suite>\n", argv[0]);
         return 2;
     }
     const std::string suite = argv[1];
@@ -1000,10 +1084,14 @@ int main(int argc, char ** argv) {
         suite_handshake();
     } else if (suite == "fatal_and_quarantine") {
         suite_fatal_and_quarantine();
+    } else if (suite == "scheduler_status") {
+        suite_scheduler_status();
     } else if (suite == "multi_dev_fences") {
         suite_multi_dev_fences();
-    } else if (suite == "quarantine_isolation") {
-        suite_quarantine_isolation();
+    } else if (suite == "quarantine_isolation" || suite == "quarantine_hostbuf") {
+        suite_quarantine_isolation(suite == "quarantine_hostbuf");
+    } else if (suite == "callback_allowed" || suite == "callback_rejected" || suite == "callback_unbudgeted") {
+        suite_callback_main(suite == "callback_rejected", suite != "callback_unbudgeted");
     } else if (suite == "unmap_and_post_start") {
         suite_unmap_and_post_start();
     } else {

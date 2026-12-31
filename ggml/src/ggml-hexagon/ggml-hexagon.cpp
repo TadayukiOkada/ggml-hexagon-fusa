@@ -3820,12 +3820,9 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);
     auto sess_dst = static_cast<ggml_hexagon_session *>(backend_dst->context);
 
-    const bool src_unsafe = htp_session_tensor_unsafe(sess_src, src);
-    const bool dst_unsafe = htp_session_tensor_unsafe(sess_dst, dst);
-    if (src_unsafe || dst_unsafe) {
-        if (src_unsafe && src->buffer && ggml_backend_buft_is_host(src->buffer->buft)) {
-            htp_session_sync_failed(sess_dst, "cpy_tensor_async", HTP_STATUS_INTERNAL_ERR);
-        }
+    if (sess_src->last_error > HTP_STATUS_OK || htp_session_tensor_unsafe(sess_src, src) ||
+        htp_session_tensor_unsafe(sess_dst, dst)) {
+        // The synchronized fallback checks each allocation before using raw host pointers.
         return false;
     }
 
@@ -4501,6 +4498,12 @@ static int ggml_backend_hexagon_preempt_state(ggml_backend_dev_t dev, htp_preemp
 
 static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_hexagon_host_accessible") == 0) {
+        return (void *) ggml_backend_hexagon_host_accessible;
+    }
+    if (strcmp(name, "ggml_backend_hexagon_compute_status") == 0) {
+        return (void *) ggml_backend_hexagon_compute_status;
+    }
     if (strcmp(name, "ggml_backend_hexagon_preempt_stats") == 0) {
         return (void *) ggml_backend_hexagon_preempt_stats;
     }

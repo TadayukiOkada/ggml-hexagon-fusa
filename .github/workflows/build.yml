@@ -70,7 +70,7 @@ jobs:
         run: ctest --test-dir build-host -R '^hexagon-' --no-tests=error --output-on-failure
       - name: Build and run preemption host tests (AUTOPREEMPT=ON)
         run: |
-          cmake -B build-host-ap -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HEXAGON_STUB=ON -DGGML_HEXAGON_AUTOPREEMPT=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON
+          cmake -B build-host-ap -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HEXAGON_STUB=ON -DGGML_HEXAGON_AUTOPREEMPT=ON -DGGML_HEXAGON_HTP_YIELD_IN_OPS=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON
           cmake --build build-host-ap -j $(nproc) --target test-hexagon-preempt-dsp test-hexagon-preempt-host test-hexagon-mmap-extra
           ctest --test-dir build-host-ap -R '^hexagon-(preempt|mmap)-' --no-tests=error --output-on-failure
 

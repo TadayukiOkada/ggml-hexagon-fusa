@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(ggml-hexagon-fusa C CXX)
 
-# llama.cpp is built unmodified, with every backend as a loadable module.
+# Keep the pinned llama.cpp checkout untouched. Build every backend as a loadable module.
 # Its own Hexagon backend stays off; ours is built below from ggml/src/ggml-hexagon.
 set(LLAMA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp)
 
@@ -25,6 +25,7 @@ option(LLAMA_BUILD_SERVER   "llama: build server"               ON)
 option(LLAMA_BUILD_TESTS    "llama: build tests"                OFF)
 option(LLAMA_BUILD_EXAMPLES "llama: build examples"             OFF)
 
+set(CMAKE_PROJECT_ggml_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ggml-backend.cmake")
 add_subdirectory(${LLAMA_DIR} llama.cpp)
 
 # The pinned common KV parser already accepts f8_e4m3, including in llama-bench.

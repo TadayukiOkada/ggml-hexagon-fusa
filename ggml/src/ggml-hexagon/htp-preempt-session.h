@@ -162,6 +162,25 @@ static bool htp_session_mem_unsafe(const ggml_hexagon_session * sess, const ggml
                      (sbuf->mem && sbuf->mem->quarantined_refs.load(std::memory_order_acquire) != 0u)));
 }
 
+// The build-tree ggml-base queries individual allocations before using raw
+// host pointers. A quarantined clone can belong to a different device.
+static bool ggml_backend_hexagon_host_accessible(ggml_backend_buffer_t buffer) {
+    if (!buffer || !ggml_backend_buffer_is_hexagon(buffer) || !buffer->context) {
+        return false;
+    }
+    const auto * sbuf = static_cast<const ggml_hexagon_shared_buffer *>(buffer->context);
+    return sbuf->sess && sbuf->sess->last_error <= HTP_STATUS_OK && !htp_session_mem_unsafe(sbuf->sess, sbuf);
+}
+
+static ggml_status ggml_backend_hexagon_compute_status(ggml_backend_t backend) {
+    if (!ggml_backend_is_hexagon(backend)) {
+        return GGML_STATUS_FAILED;
+    }
+    const auto * sess = static_cast<const ggml_hexagon_session *>(backend->context);
+    return sess->last_error > HTP_STATUS_OK || htp_session_mem_unsafe(sess, nullptr)
+        ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+}
+
 static bool htp_session_tensor_unsafe(const ggml_hexagon_session * sess, const ggml_tensor * t) {
     if (htp_session_mem_unsafe(sess, nullptr)) {
         return true;
