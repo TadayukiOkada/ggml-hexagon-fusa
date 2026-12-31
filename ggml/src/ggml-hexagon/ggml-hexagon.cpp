@@ -4761,8 +4761,10 @@ static bool ggml_hexagon_init(ggml_backend_reg * reg) {
     size_t MiB = 1024 * 1024;
 
     // Update vmem default
-    opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    opt_vmem        = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+    opt_dma64       = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    opt_mbuf_dyn    = htp_fusa_iova32_mbuf_cap(512ul * MiB, opt_dma64);
+    opt_mbuf_static = htp_fusa_iova32_mbuf_cap(1024ul * MiB, opt_dma64);
     if (str_budget) {
         opt_op_budget_ms = atof(str_budget);
     }

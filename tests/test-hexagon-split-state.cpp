@@ -427,6 +427,13 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     auto * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, size, 1);
     auto * move = ggml_cpy(ctx, view, cell);
     ggml_build_forward_expand(graph, move);
+    if (reader == 9) {
+        // Match llama.cpp build_rs when n_rs == n_seqs: a dead 0-row extra-state
+        // view and copy referencing gather must not block moved-state fusion.
+        auto * extra_src = ggml_view_2d(ctx, gather, size, 0, gather->nb[1], gather->nb[1]);
+        auto * extra_dst = ggml_view_2d(ctx, input,  size, 0, input->nb[1],  input->nb[1]);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, extra_src, extra_dst));
+    }
     auto * state = ggml_reshape_4d(ctx, cell, hd, hd, heads, 1);
     auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, heads, 1);
     auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, 1);
@@ -465,6 +472,7 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
             break;
         }
         case 8: src = ggml_view_1d(ctx, pre_scores, size, scores * sizeof(float)); break;
+        case 9: src = ggml_view_1d(ctx, out, scores, 0); break;
         default:
             ggml_free(ctx);
             return false;
@@ -490,9 +498,9 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     if (ok && opts.check_fusion && opts.cap) {
         if (!split_enabled(opts.fusion, HTP_FUSE_GDN_CPY)) {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
-        } else if ((reader == 0 || reader == 6) && split_enabled(opts.fusion, HTP_FUSE_GDN_STATE)) {
+        } else if ((reader == 0 || reader == 6 || reader == 9) && split_enabled(opts.fusion, HTP_FUSE_GDN_STATE)) {
             fusion_ok = split ? opts.cap->has_unfused("GATED_DELTA_NET") : opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
-        } else if (reader == 1 || reader == 2 || (!split && (reader == 0 || reader == 6))) {
+        } else if (reader == 1 || reader == 2 || (!split && (reader == 0 || reader == 6 || reader == 9))) {
             fusion_ok = opts.cap->has("GATED_DELTA_NET+CPY") && !opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
         } else {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
@@ -504,7 +512,7 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     }
     int wrong = 0;
     if (ok && !opts.plan_only) {
-        const bool reads_scores = reader == 0 || reader == 6;
+        const bool reads_scores = reader == 0 || reader == 6 || reader == 9;
         wrong += mismatches(cell, [](size_t) { return 2.0f; });
         wrong += mismatches(late, [reads_scores](size_t) { return reads_scores ? 0.0f : 4.0f; });
         if (reader == 5) {
@@ -587,7 +595,7 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 10; ++i) {
             for (int si = 0; si < 2; ++si) {
                 if (!check_store(htp, cpu, i, si != 0, opts)) {
                     rc = 1;

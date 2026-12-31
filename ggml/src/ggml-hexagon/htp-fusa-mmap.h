@@ -155,3 +155,15 @@ static void htp_map_largest_first(ggml_hexagon_session * sess,
     GGML_LOG_INFO("ggml-hex: %s remapping %zu buffers largest first\n", sess->c_name(), buffers.size());
     for (auto * b : buffers) b->mmap();
 }
+
+// fork: on 32-bit IOVA (!opt_dma64), every shared buffer appends a 4 KiB guard page.
+// A power-of-two default cap (512 MiB / 1 GiB) therefore maps as 2^n + 4 KiB and
+// forces the Linux IOMMU allocator to reserve a 2^(n+1)-aligned slot (1 GiB / 2 GiB).
+// Subtracting the guard page keeps the mapped size an exact power of two and 4 KiB aligned.
+static inline size_t htp_fusa_iova32_mbuf_cap(size_t cap, bool dma64) {
+    constexpr size_t guard = 4096;
+    if (!dma64 && cap > guard && (cap & (cap - 1)) == 0) {
+        return cap - guard;
+    }
+    return cap;
+}

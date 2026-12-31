@@ -3359,11 +3359,8 @@ void htp_fusion_optimize_nodes(const struct ggml_hexagon_session * sess, const s
     htp_ptr_map graph_uses;
     if (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_MM) || htp_fusion_enabled(HTP_FUSE_SSM_CONV_L2_NORM) ||
         htp_fusion_enabled(HTP_FUSE_GDN_STATE) || htp_fusion_enabled(HTP_FUSE_CONCAT_SSM_CONV)) {
-        graph_uses.init(std::max<size_t>((size_t) graph->n_nodes * 2, 64));
-        for (int i = 0; i < graph->n_nodes; ++i) {
-            // fork: a later graph view can still need this result after an eval callback.
-            graph_uses.add(graph->nodes[i], ggml_node_get_use_count(graph, i));
-        }
+        // fork: keep cross-split use counts while pruning dead empty nodes (e.g. 0-row build_rs extra-state copies).
+        htp_fusion_build_graph_uses(graph, graph_uses);
     }
 
     htp_root_use_map root_uses;

@@ -68,6 +68,9 @@ size_t ggml_nbytes(const ggml_tensor * t) {
 int64_t ggml_nrows(const ggml_tensor * t) { return t->ne[1] * t->ne[2] * t->ne[3]; }
 int64_t ggml_nelements(const ggml_tensor * t) { return t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3]; }
 bool ggml_is_transposed(const ggml_tensor *) { return false; }
+bool ggml_is_empty(const ggml_tensor * t) {
+    return t->ne[0] == 0 || t->ne[1] == 0 || t->ne[2] == 0 || t->ne[3] == 0;
+}
 const char * ggml_op_desc(const ggml_tensor *) { return "MUL_MAT"; }
 ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t) { return GGML_BACKEND_BUFFER_USAGE_ANY; }
 size_t ggml_backend_hexagon_buffer_type_get_alignment(ggml_backend_buffer_type_t) { std::abort(); }
@@ -138,6 +141,66 @@ int main() {
     // Placeholder weight query (src0->data == nullptr) stays allowed for weight placement.
     a.data = nullptr;
     assert(htp_mul_mat_within_budget(&sess, &dst, &mm));
+
+    // 3) htp_fusion_build_graph_uses: prune dead empty nodes (build_rs 0-row extra-state copy)
+    //    while preserving cross-split consumers and output-flagged empty nodes.
+    {
+        ggml_tensor states_all   = make_tensor(GGML_TYPE_F32, 64, 1, 1, 1, buf);
+        ggml_tensor moved_view   = make_tensor(GGML_TYPE_F32, 64, 1, 1, 1, buf);
+        ggml_tensor moved_cpy    = make_tensor(GGML_TYPE_F32, 64, 1, 1, 1, buf);
+        ggml_tensor extra_view   = make_tensor(GGML_TYPE_F32, 64, 0, 1, 1, buf);
+        ggml_tensor extra_cpy    = make_tensor(GGML_TYPE_F32, 64, 0, 1, 1, buf);
+        moved_view.src[0] = &states_all;
+        moved_cpy.src[0]  = &moved_view;
+        extra_view.src[0] = &states_all;
+        extra_cpy.src[0]  = &extra_view;
+
+        ggml_tensor * nodes[5] = { &states_all, &moved_view, &moved_cpy, &extra_view, &extra_cpy };
+        constexpr size_t HSIZE = 32;
+        ggml_tensor * hkeys[HSIZE] = {};
+        ggml_bitset_t hused[1]     = {};
+        int32_t counts[HSIZE]      = {};
+        ggml_cgraph g{};
+        g.n_nodes               = 5;
+        g.nodes                 = nodes;
+        g.use_counts            = counts;
+        g.visited_hash_set.size = HSIZE;
+        g.visited_hash_set.keys = hkeys;
+        g.visited_hash_set.used = hused;
+        size_t pos[5];
+        for (int i = 0; i < 5; ++i) {
+            pos[i] = ggml_hash_insert(&g.visited_hash_set, nodes[i]);
+        }
+        auto set_counts = [&](int c0, int c1, int c2, int c3, int c4) {
+            counts[pos[0]] = c0; counts[pos[1]] = c1; counts[pos[2]] = c2;
+            counts[pos[3]] = c3; counts[pos[4]] = c4;
+        };
+
+        // Dead 0-row extra_view -> extra_cpy chain is pruned, reducing states_all uses from 2 to 1.
+        set_counts(2, 1, 0, 1, 0);
+        htp_ptr_map uses;
+        htp_fusion_build_graph_uses(&g, uses);
+        assert(uses.get(&states_all, -1) == 1);
+        assert(uses.get(&extra_view, -1) == 0);
+
+        // If extra_view has an unseen consumer in a later graph split (use_count=2), do not prune it.
+        set_counts(2, 1, 0, 2, 0);
+        htp_fusion_build_graph_uses(&g, uses);
+        assert(uses.get(&states_all, -1) == 2);
+        assert(uses.get(&extra_view, -1) == 1);
+
+        // If extra_view is marked OUTPUT, do not prune it.
+        set_counts(2, 1, 0, 1, 0);
+        extra_view.flags = GGML_TENSOR_FLAG_OUTPUT;
+        htp_fusion_build_graph_uses(&g, uses);
+        assert(uses.get(&states_all, -1) == 2);
+        extra_view.flags = 0;
+
+        // If states_all itself has an extra consumer in a later split (use_count=3), pruning extra_view leaves 2.
+        set_counts(3, 1, 0, 1, 0);
+        htp_fusion_build_graph_uses(&g, uses);
+        assert(uses.get(&states_all, -1) == 2);
+    }
     return 0;
 }
 #endif
