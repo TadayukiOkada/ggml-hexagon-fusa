@@ -5,6 +5,7 @@
 # Recorded on the llama.cpp 7aca0d2ea import (2026-10-27).
 ADD              type=f16                     1e-6  f16 rounding on tiny tensors: NMSE above 1e-7 when there are few elements
 SUB              type=f16                     1e-6  same as ADD
+MUL              type=f16                     1e-6  same as ADD (1.24e-07 on 8 elements, EVK 2026-12-31; 111/111 in other runs)
 DIV              type=f16                     1e-6  same as ADD (1.22e-07 on 8 elements, EVK 2026-12-04; 99/99 in other runs)
 
 # Recorded on the llama.cpp v1.2.0 (7b923e60a) import (2026-12-16).
