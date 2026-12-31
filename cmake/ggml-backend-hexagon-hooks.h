@@ -7,6 +7,14 @@ static void * hexagon_backend_proc(ggml_backend_dev_t dev, const char * name) {
     return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
+static bool hexagon_is_hexagon_buffer(ggml_backend_buffer_t buffer) {
+    if (!buffer) {
+        return false;
+    }
+    auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+    return hexagon_backend_proc(dev, "ggml_backend_hexagon_host_accessible") != nullptr;
+}
+
 // A host-visible allocation can become unsafe even when the owning session
 // is healthy. Gate raw-pointer copy paths so ggml_backend_buffer_is_host()
 // keeps its static buffer-type meaning for llama.cpp input assertions.

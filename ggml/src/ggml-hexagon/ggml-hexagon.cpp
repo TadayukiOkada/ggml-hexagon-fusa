@@ -1029,7 +1029,6 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
                                                      const size_t * offsets,
                                                      const size_t * sizes,
                                                      size_t n_tensors) {
-    const bool is_weights = ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
     auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
     auto sess = sbuf->sess;
 
@@ -1049,7 +1048,8 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
                                     sess->last_error > HTP_STATUS_OK ? sess->last_error.load() : (uint32_t) HTP_STATUS_INTERNAL_ERR);
             continue;
         }
-        if (is_weights) {
+        ggml_backend_buffer_t t_buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        if (t_buf && ggml_backend_buffer_get_usage(t_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             ggml_hexagon_tensor_set_flags(tensors[i], HTP_TENSOR_WEIGHT);
         }
         ggml_hexagon_tensor_untile_for_write(sess, tensors[i], offsets[i] == 0 && sizes[i] == ggml_nbytes(tensors[i]));
@@ -3827,6 +3827,10 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
 static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     if (!ggml_backend_is_hexagon(backend_src) || !ggml_backend_is_hexagon(backend_dst)) {
         return false;
+    }
+
+    if (ggml_nbytes(src) == 0) {
+        return true;
     }
 
     auto sess_src = static_cast<ggml_hexagon_session *>(backend_src->context);

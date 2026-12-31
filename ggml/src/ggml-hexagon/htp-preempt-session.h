@@ -231,6 +231,11 @@ static bool ggml_backend_hexagon_copy_tensor(const ggml_tensor * src, ggml_tenso
         return false;
     }
 
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0) {
+        return true;
+    }
+
     ggml_hexagon_session * sess_src = sbuf_src->sess;
     ggml_hexagon_session * sess_dst = sbuf_dst->sess;
     if (!htp_session_mem_unsafe(sess_dst, sbuf_dst)) {
@@ -246,7 +251,6 @@ static bool ggml_backend_hexagon_copy_tensor(const ggml_tensor * src, ggml_tenso
         return true;
     }
 
-    const size_t nbytes = ggml_nbytes(src);
     if (sess_src->last_error > HTP_STATUS_OK || htp_session_tensor_unsafe(sess_src, src)) {
         const uint32_t status = sess_src->last_error > HTP_STATUS_OK
             ? sess_src->last_error.load()
@@ -255,14 +259,11 @@ static bool ggml_backend_hexagon_copy_tensor(const ggml_tensor * src, ggml_tenso
         if (sess_dst != sess_src) {
             htp_session_sync_failed(sess_dst, "copy_tensor", status);
         }
-        if (nbytes > 0) {
-            std::vector<uint8_t> poison(nbytes, 0xff);
-            ggml_backend_tensor_set(dst, poison.data(), 0, nbytes);
+        std::vector<uint8_t> poison((std::min)(nbytes, (size_t) 65536), 0xff);
+        for (size_t off = 0; off < nbytes; off += poison.size()) {
+            const size_t chunk = (std::min)(poison.size(), nbytes - off);
+            ggml_backend_tensor_set(dst, poison.data(), off, chunk);
         }
-        return true;
-    }
-
-    if (nbytes == 0) {
         return true;
     }
 

@@ -32,9 +32,11 @@ function(hexagon_adapt_backend)
         ggml_backend_tensor_get(src, dst->data, 0, ggml_nbytes(src));
     } else if (!ggml_backend_buffer_copy_tensor(src, dst)) {]=])
     replace_backend_hook("ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {"
-                         "ggml_backend_buffer_is_host(input_buf) && hexagon_host_accessible(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {")
+                         "ggml_backend_buffer_is_host(input_buf) && !hexagon_is_hexagon_buffer(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {")
+    replace_backend_hook("if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&"
+                         "if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) && !hexagon_is_hexagon_buffer(input_buf) &&")
     replace_backend_hook("if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer)) {"
-                         "if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer) || !hexagon_host_accessible(input_cpy->buffer)) {")
+                         "if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer) || hexagon_is_hexagon_buffer(input_cpy->buffer)) {")
     replace_backend_hook([=[    if (ggml_backend_buffer_is_host(src->buffer)) {
         memcpy(dst->data, src->data, ggml_nbytes(src));
         return true;

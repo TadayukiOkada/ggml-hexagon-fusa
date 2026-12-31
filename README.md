@@ -306,7 +306,9 @@ The DSP main thread's timed queue wait sometimes returns QuRT's own timeout
 code (`QURT_ETIMEDOUT`, 47) instead of `AEE_EEXPIRED`; the thread took it for a
 failure and stopped, and the host then waited forever for its next batch (seen
 on v73 with two processes using one CDSP). It is now a timeout, and the thread
-keeps serving its queue after any other error too.
+keeps serving its queue after any other error too. Each batch response carries
+the count and the last code of these errors; when the count grows the host logs
+a warning and a `dsp_queue_error` trace record.
 
 When a batch stalls (`GGML_HEXAGON_DSP_STALL_MS`, default 60000 ms without
 a response or progress), the host quarantines the session. The packaged
@@ -321,8 +323,6 @@ This includes ggml tensor copies with `GGML_HEXAGON_HOSTBUF=1`, even when
 a peer holds the quarantined mapping. Direct application access through a
 cached data pointer bypasses these checks. An independently built upstream
 `ggml-base` lacks both the copy guards and the completion checks.
-Each batch response carries the count and the last code of these errors; when
-the count grows the host logs a warning and a `dsp_queue_error` trace record.
 
 Queue records pair successful batch submissions with received DSP responses
 (`HTP_STATUS_OK=1`). `batch_submit.queued_ops` counts published descriptors;
