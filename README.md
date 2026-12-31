@@ -595,10 +595,19 @@ unchanged with zero `crm_*` imports; on v73, configuring with
 `-DGGML_HEXAGON_AUTOPREEMPT=ON` fails at CMake configure time if the SDK
 lacks the required `HAP_compute_res.h` symbols.
 
+Both modes require an exact match between the selected skel, its compiled
+target and the architecture reported by QuRT on each DSP. The host selects
+only targets listed in `GGML_HEXAGON_HTP_ARCHS`. A FastRPC query error or a
+conflicting `ARCH_VER` prevents initialization. Some drivers report zero on
+success. In that case a single-target build tries its only skel. For a
+multi-target build, set `GGML_HEXAGON_ARCH` to a built target such as `v73`.
+This setting cannot override a known mismatch.
+
 - `GGML_HEXAGON_AUTOPREEMPT`: unset or `0` (default, cooperative VTCM yield)
-  or `1` (fail-closed autonomous preemption; fails session initialization
-  instead of falling back if the build, arch, or firmware does not support
-  forced preemption).
+  or `1` (forced preemption). This project builds forced support into the
+  v73 skel only. The skel rejects forced mode at configuration time if
+  support was omitted or the firmware lacks the required CRM APIs or
+  capabilities.
 - `GGML_HEXAGON_DSP_STALL_MS`: bounded response/stall timeout in milliseconds
   (default `60000`) before the host quarantines an unresponsive session.
 - `GGML_HEXAGON_BATCH_LOG=<path>`: optional per-batch structured diagnostic

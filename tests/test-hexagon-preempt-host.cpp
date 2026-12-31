@@ -58,6 +58,7 @@ std::atomic<bool>       g_inject_read_expire{false};
 std::atomic<dspqueue_t> g_fault_queue{nullptr};
 std::atomic<bool>       g_defer_reads{false};
 std::atomic<bool>       g_inject_bad_post_start{false};
+std::atomic<bool>       g_inject_wrong_skel{false};
 std::atomic<bool>       g_callback_main{false};
 std::atomic<bool>       g_inject_dsp_unmap_err{false};
 std::atomic<bool>       g_clear_stub_fence_writes{false};
@@ -260,6 +261,9 @@ extern "C" AEEResult htp_iface_preempt_stats(remote_handle64 h, uint32_t version
     AEEResult rc = g_real_preempt_stats(h, version, words, wordsLen);
     if (rc != AEE_SUCCESS || !words || wordsLen < HTP_PREEMPT_STATS_WORDS) {
         return rc;
+    }
+    if (g_inject_wrong_skel.load()) {
+        words[HTP_PREEMPT_STAT_BUILD_FLAGS] ^= 1u << HTP_PREEMPT_BUILD_ARCH_SHIFT;
     }
     if (g_callback_main.load()) {
         words[HTP_PREEMPT_STAT_STATE_FLAGS] &= ~HTP_PREEMPT_FLAG_DEDICATED_MAIN;
@@ -975,6 +979,27 @@ static void suite_quarantine_isolation(bool host_buffers) {
     ggml_backend_free(b0);
 }
 
+static void suite_reject_skel(bool wrong_arch) {
+    load_hexagon_and_bind();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
+    CHECK(dev != nullptr);
+    g_inject_wrong_skel.store(wrong_arch);
+    bool rejected = false;
+    try {
+        ggml_backend_dev_init(dev, nullptr);
+    } catch (const std::runtime_error & e) {
+        rejected = std::string(e.what()).find(wrong_arch ? "skel architecture" : "preempt_config rejected") != std::string::npos;
+    }
+    CHECK(rejected && g_stop_calls.load() == 0);
+    if (!wrong_arch) {
+        return;
+    }
+    g_inject_wrong_skel.store(false);
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    CHECK(backend != nullptr);
+    ggml_backend_free(backend);
+}
+
 static void suite_callback_main(bool must_reject, bool budget) {
     setenv("GGML_HEXAGON_DEVICES", "HTP0", 1);
     setenv("GGML_HEXAGON_OP_BUDGET_MS", budget ? "25" : "0", 1);
@@ -1082,6 +1107,8 @@ int main(int argc, char ** argv) {
     const std::string suite = argv[1];
     if (suite == "handshake") {
         suite_handshake();
+    } else if (suite == "wrong_skel" || suite == "unsupported") {
+        suite_reject_skel(suite == "wrong_skel");
     } else if (suite == "fatal_and_quarantine") {
         suite_fatal_and_quarantine();
     } else if (suite == "scheduler_status") {

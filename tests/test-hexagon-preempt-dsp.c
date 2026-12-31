@@ -1,6 +1,7 @@
 // Pure C11 host unit tests for the Hexagon autonomous preemption DSP core
 // (htp-preempt-state.h, htp-fusa-preempt.h, htp-preempt-hmx.h) without requiring the Hexagon SDK.
 
+#include "htp/htp-arch.h"
 #include "htp/htp-preempt.h"
 #include "htp/htp-preempt-state.h"
 #include "htp/htp-fusa-preempt.h"
@@ -245,6 +246,33 @@ static void init_mock_rt(struct mock_rt_env * env, struct htp_preempt_rt_ops * o
     ops->queue_close         = rt_queue_close;
     ops->main_spawn          = rt_main_spawn;
     ops->main_join           = rt_main_join;
+}
+
+static void test_arch_selection(void) {
+    const int v73[] = {73};
+    const int multi[] = {73, 75, 79, 81, 85};
+    CHECK(htp_arch_select(v73, 1, NULL, 0, 0) == 73);
+    CHECK(htp_arch_select(v73, 1, "V73", 73, 0) == 73);
+    CHECK(htp_arch_select(v73, 1, NULL, 75, 0) == 0);
+    CHECK(htp_arch_select(v73, 1, "v75", 0, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, "73", 75, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, "73", 0, AEE_EFAILED) == 0);
+    CHECK(htp_arch_select(multi, 5, NULL, 73, AEE_EFAILED) == 0);
+    CHECK(htp_arch_select(multi, 5, NULL, 68, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, NULL, 89, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, "73x", 73, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, "v", 0, 0) == 0);
+    CHECK(htp_arch_select(multi, 5, NULL, 75, 0) == 75);
+    CHECK(htp_arch_select(multi, 5, "v81", 0, 0) == 81);
+    CHECK(htp_arch_select(multi + 1, 1, NULL, 0, 0) == 75);
+    CHECK(htp_arch_select(multi, 5, NULL, 0, 0) == 0);
+    CHECK(htp_arch_matches(73, 0x8173u, 0));
+    CHECK(htp_arch_matches(75, 0x75u, 0));
+    CHECK(!htp_arch_matches(73, 0x8173u, 1));
+    CHECK(!htp_arch_matches(73, 0x8175u, 0));
+    CHECK(!htp_arch_matches(73, 0u, 0));
+    CHECK(!htp_arch_matches(73, 0x6du, 0));
+    CHECK(!htp_arch_matches(73, 73u, 0));
 }
 
 static void test_config_start_contract(void) {
@@ -558,6 +586,7 @@ static void test_hmx_lock3_unlock3_quarantine(void) {
 }
 
 int main(void) {
+    test_arch_selection();
     test_config_start_contract();
     test_vtcm_uncertain_b1();
     test_coop_acquire_parity();

@@ -1,6 +1,7 @@
 #ifndef HTP_PREEMPT_HOST_H
 #define HTP_PREEMPT_HOST_H
 
+#include "htp/htp-arch.h"
 #include "htp/htp-preempt.h"
 #include "htp_iface.h"
 #include "ggml-impl.h"
@@ -318,24 +319,24 @@ static inline uint32_t htp_preempt_host_parse_env_or_abort() {
     return mode;
 }
 
-static inline void htp_preempt_host_check_arch_or_abort(uint32_t requested_mode, int opt_arch, int hw_arch, int arch_err) {
-    if (requested_mode != HTP_PREEMPT_MODE_FORCED) {
-        return;
+static inline int htp_preempt_host_select_arch(uint32_t mode, const char * override_arch, int reported, int rc) {
+    static constexpr int built[] = { GGML_HEXAGON_BUILT_ARCHS };
+#ifdef GGML_HEXAGON_STUB
+    if (override_arch) {
+        reported = 0; // The stub simulates the selected architecture.
     }
-#ifndef GGML_HEXAGON_STUB
-    if (arch_err != 0) {
-        GGML_ABORT("ggml-hex: GGML_HEXAGON_AUTOPREEMPT=1 requires verified HTP v73 hardware (arch query failed: %d)\n", arch_err);
-    }
-    if (hw_arch != 73) {
-        GGML_ABORT("ggml-hex: GGML_HEXAGON_AUTOPREEMPT=1 requires HTP v73 hardware (detected v%d)\n", hw_arch);
-    }
-#else
-    (void) hw_arch;
-    (void) arch_err;
 #endif
-    if (opt_arch != 73) {
-        GGML_ABORT("ggml-hex: GGML_HEXAGON_AUTOPREEMPT=1 requires HTP v73 (got v%d)\n", opt_arch);
+    const int selected = htp_arch_select(built, sizeof(built) / sizeof(built[0]), override_arch, reported, rc);
+    if (!selected) {
+        GGML_LOG_ERROR("ggml-hex: cannot select a matching built skel (FastRPC v%d, rc=%d, GGML_HEXAGON_ARCH=%s)\n",
+                       reported, rc, override_arch ? override_arch : "unset");
+        if (mode == HTP_PREEMPT_MODE_FORCED) {
+            GGML_ABORT("ggml-hex: GGML_HEXAGON_AUTOPREEMPT=1 requires a matching skel\n");
+        }
+    } else if (reported == 0) {
+        GGML_LOG_INFO("ggml-hex: ARCH_VER unspecified, trying v%d subject to DSP verification\n", selected);
     }
+    return selected;
 }
 
 static inline void htp_preempt_host_verify_build_id(remote_handle64 handle, const char * dev_name, int arch) {
@@ -348,7 +349,19 @@ static inline void htp_preempt_host_verify_build_id(remote_handle64 handle, cons
                        GGML_HEXAGON_BUILD_ID, (unsigned) id_err);
         throw std::runtime_error("ggml-hex: host/skel build_id mismatch");
     }
-    GGML_LOG_INFO("ggml-hex: %s build %s\n", dev_name, GGML_HEXAGON_BUILD_ID);
+    // All skels from one build share the ID. Check the actual target before
+    // preempt_config, even if another skel was installed under this filename.
+    uint32_t words[HTP_PREEMPT_STATS_WORDS] = {};
+    const int rc = htp_iface_preempt_stats(handle, HTP_PREEMPT_PROTO_VERSION, words, HTP_PREEMPT_STATS_WORDS);
+    const uint32_t target = (words[HTP_PREEMPT_STAT_BUILD_FLAGS] & HTP_PREEMPT_BUILD_ARCH_MASK) >>
+                             HTP_PREEMPT_BUILD_ARCH_SHIFT;
+    if (rc != AEE_SUCCESS || words[HTP_PREEMPT_STAT_PROTO_VERSION] != HTP_PREEMPT_PROTO_VERSION ||
+        words[HTP_PREEMPT_STAT_SERIES] != GGML_HEXAGON_SERIES_ID || target != (uint32_t) arch) {
+        GGML_LOG_ERROR("ggml-hex: %s cannot verify skel target (selected v%d, skel v%u, rc=%d)\n",
+                       dev_name, arch, target, rc);
+        throw std::runtime_error("ggml-hex: skel architecture verification failed");
+    }
+    GGML_LOG_INFO("ggml-hex: %s build %s (verified v%u)\n", dev_name, GGML_HEXAGON_BUILD_ID, target);
 }
 
 // The outputs of a method that returns an error do not get through FastRPC, so what the DSP refused is read

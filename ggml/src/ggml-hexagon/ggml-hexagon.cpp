@@ -4645,7 +4645,7 @@ static void ggml_hexagon_discover_devices() {
     }
 }
 
-static void ggml_hexagon_init(ggml_backend_reg * reg) {
+static bool ggml_hexagon_init(ggml_backend_reg * reg) {
     hex_io_trace.init();
     // Basic sanity checks to make sure definitions match
     static_assert((unsigned int) HTP_TYPE_Q4_0 == (unsigned int) GGML_TYPE_Q4_0,
@@ -4728,31 +4728,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
     // Init Arch first since it affects other defaults
     int hw_arch = 0;
-    int arch_err = htpdrv_get_arch(CDSP_DOMAIN_ID, &hw_arch);
-    if (!str_arch) {
-        if (arch_err != 0) {
-            GGML_LOG_ERROR("ggml-hex: failed to query HTP version (err %d) defaulting to v73\n", arch_err);
-            opt_arch = 73;
-        } else {
-            opt_arch = hw_arch;
-            if (opt_arch < 73) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
-                opt_arch = 73;
-            } else if (opt_arch > 85) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
-                opt_arch = 85;
-            }
-        }
-    } else {
-        if (str_arch[0] == 'v' || str_arch[0] == 'V') {
-            str_arch++;
-        }
-        opt_arch = strtoul(str_arch, NULL, 0);
+    const int arch_err = htpdrv_get_arch(CDSP_DOMAIN_ID, &hw_arch);
+    opt_arch = htp_preempt_host_select_arch(opt_autopreempt, str_arch, hw_arch, arch_err);
+    if (!opt_arch) {
+        return false;
     }
-    if (arch_err != 0) {
-        hw_arch = opt_arch;
-    }
-    htp_preempt_host_check_arch_or_abort(opt_autopreempt, opt_arch, hw_arch, arch_err);
 
     size_t MiB = 1024 * 1024;
 
@@ -5026,9 +5006,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
     // v73: W8A8 flash attention (Q8_0 K and V) is slower in prefill and less accurate than FP16 HMX with
     // the Q8_0 rows decoded into the tiles, so W8A8 FA is used only when FA_SELECT is set
-    if (!str_fa_select && hw_arch == 73) {
+    if (!str_fa_select && opt_arch == 73) {
         opt_fa_select = 2;
-        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on v73 hardware\n");
+        GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 for v73\n");
     }
 
     if (str_profile) {
@@ -5045,6 +5025,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
 
     reg->context = new ggml_hexagon_registry(reg);
+    return true;
 }
 
 static const struct ggml_backend_reg_i ggml_backend_hexagon_reg_i = {
@@ -5075,7 +5056,9 @@ ggml_backend_reg_t ggml_backend_hexagon_reg(void) {
                 return NULL;
             }
 
-            ggml_hexagon_init(&reg);
+            if (!ggml_hexagon_init(&reg)) {
+                return nullptr;
+            }
         }
 
         initialized = true;

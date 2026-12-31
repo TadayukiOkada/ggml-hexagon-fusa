@@ -34,6 +34,20 @@ else()
     set(_htp_ap_tag "0")
 endif()
 
+set(GGML_HEXAGON_HTP_ARCHS "v73;v75;v79;v81;v85" CACHE STRING "ggml-hexagon: Hexagon archs to build libggml-htp skels for")
+set(_htp_arch_numbers)
+foreach(V IN LISTS GGML_HEXAGON_HTP_ARCHS)
+    if (NOT V MATCHES "^v[1-9][0-9]$")
+        message(FATAL_ERROR "Invalid Hexagon skel architecture: ${V}")
+    endif()
+    string(SUBSTRING "${V}" 1 2 _number)
+    list(APPEND _htp_arch_numbers "${_number}")
+endforeach()
+if (NOT _htp_arch_numbers)
+    message(FATAL_ERROR "GGML_HEXAGON_HTP_ARCHS must specify at least one skel")
+endif()
+list(JOIN _htp_arch_numbers "," _htp_arch_list)
+
 if (GGML_HEXAGON_STUB)
     message(STATUS "hexagon: building with stubbed HTP/FastRPC (no Hexagon SDK)")
 
@@ -47,6 +61,7 @@ if (GGML_HEXAGON_STUB)
         ${CMAKE_CURRENT_SOURCE_DIR}/htp)
     target_compile_definitions(${TARGET_NAME} PRIVATE
         GGML_HEXAGON_STUB=1
+        GGML_HEXAGON_BUILT_ARCHS=${_htp_arch_list}
         $<$<BOOL:${GGML_HEXAGON_HTP_YIELD_IN_OPS}>:GGML_HEXAGON_HTP_YIELD_IN_OPS>
         GGML_HEXAGON_BUILD_ID="f.stub.ap${_htp_ap_tag}"
         GGML_HEXAGON_SERIES_ID=2
@@ -94,7 +109,6 @@ set(GGML_HEXAGON_HTP_CERT  "$ENV{HEXAGON_HTP_CERT}" CACHE PATH "ggml-hexagon: en
 # Older DSP firmware needs skels built against the SDK it was built with.
 # For example SDK 5.5.x has toolv87 prebuilts and no QuRT for v79/v81/v85.
 set(GGML_HEXAGON_TOOLV     "toolv21"             CACHE STRING "ggml-hexagon: Hexagon SDK prebuilt lib dir prefix (toolv21, toolv87, ...)")
-set(GGML_HEXAGON_HTP_ARCHS "v73;v75;v79;v81;v85" CACHE STRING "ggml-hexagon: Hexagon archs to build libggml-htp skels for")
 # The CPU side needs SDK 6.x headers (remote_system_request, FASTRPC_MAP_FD_DELAYED_EXTENDED, fastrpc_domain). The skels can use an older SDK.
 set(GGML_HEXAGON_HTP_SDK_ROOT   "${HEXAGON_SDK_ROOT}"   CACHE PATH "ggml-hexagon: Hexagon SDK used to build the libggml-htp skels")
 set(GGML_HEXAGON_HTP_TOOLS_ROOT "${HEXAGON_TOOLS_ROOT}" CACHE PATH "ggml-hexagon: Hexagon tools used to build the libggml-htp skels")
@@ -145,6 +159,7 @@ endif()
 
 target_link_libraries(${TARGET_NAME} PRIVATE htp_iface)
 target_compile_definitions(${TARGET_NAME} PRIVATE GGML_HEXAGON_BUILD_ID="${GGML_HEXAGON_BUILD_ID}"
+    GGML_HEXAGON_BUILT_ARCHS=${_htp_arch_list}
     GGML_HEXAGON_SERIES_ID=2
     GGML_HEXAGON_AUTOPREEMPT_ENABLED=${_htp_ap_tag}
     GGML_HEXAGON_AUTOPREEMPT_VERSION=${GGML_HEXAGON_AUTOPREEMPT_VERSION}

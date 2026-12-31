@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdatomic.h>
 
+#include "htp-arch.h"
 #include "htp-thread.h"
 #include "hex-utils.h"
 #include "dma-proxy.h"
@@ -138,6 +139,13 @@ static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
     (void) uri;
+    // Verify this DSP before allocating a handle, including cooperative-only builds.
+    qurt_arch_version_t ver = {0};
+    const int rc = qurt_sysenv_get_arch_version(&ver);
+    if (!htp_arch_matches(__HVX_ARCH__, ver.arch_version, rc)) {
+        FARF(ERROR, "HTP v%d skel rejected QuRT architecture 0x%x (rc=%d)", __HVX_ARCH__, ver.arch_version, rc);
+        return AEE_EUNSUPPORTED;
+    }
     struct htp_handle * h = calloc(1, sizeof(*h));
     if (h == NULL) {
         return AEE_ENOMEMORY;

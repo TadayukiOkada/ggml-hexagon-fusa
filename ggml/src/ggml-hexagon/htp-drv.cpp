@@ -26,6 +26,7 @@
 
 #include "ggml-impl.h"
 #include "htp-drv.h"
+#include "htp/htp-arch.h"
 #include "libdl.h"
 
 #include <domain.h>
@@ -430,8 +431,10 @@ int htpdrv_get_arch(int domain, int * arch) {
         return err;
     }
 
-    uint32_t val = arch_ver.capability & 0xff;
-    *arch = (int) ((val >> 4) * 10 + (val & 0x0f));
+    *arch = htp_arch_decode(arch_ver.capability);
+    if (*arch <= 0) {
+        GGML_LOG_WARN("ggml-hex: FastRPC domain %d returned ARCH_VER=0x%08x\n", domain, arch_ver.capability);
+    }
     return 0;
 }
 
