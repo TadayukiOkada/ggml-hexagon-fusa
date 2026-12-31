@@ -3,7 +3,7 @@
 # device test, each step logged to <out>/<step>.log and recorded as one JSON line in
 # <out>/results.jsonl. Stops at the first failing step (later steps are recorded as not run).
 #
-#   scripts/release-build.sh <out dir> [--only fusa,all,svcpu,offline] [--tests ON|OFF]
+#   scripts/release-build.sh <out dir> [--only fusa,all,svcpu,host,sim,offline] [--tests ON|OFF]
 #
 #   fusa     preset arm64-oe-linux-v73-fusa-asr with SenseVoice and both HTTP servers: skel with
 #            the FuSa SDK/tools (HEXAGON_HTP_SDK_ROOT, HEXAGON_HTP_TOOLS_ROOT, HEXAGON_HTP_TOOLV,
@@ -12,6 +12,8 @@
 #   all      preset arm64-oe-linux-release with SenseVoice for every default HTP generation, with
 #            ALL_HEXAGON_SDK_ROOT / ALL_HEXAGON_TOOLS_ROOT (a newer SDK), and its split package
 #   svcpu    SenseVoice on the host CPU: CTest, the NumPy reference and the packaging tests
+#   host     Host STUB tests (AUTOPREEMPT=OFF & ON, plus test-backend-ops-hex --check-groups)
+#   sim      Fast v73 ISA simulator suite (tests/htp/run-scale-sim.py against build-fusa)
 #   offline  tests/release (scripts/verdict.py on synthetic results)
 #
 # --tests OFF builds the FuSa preset as released (no test programs); default ON.
@@ -101,6 +103,35 @@ if want svcpu; then
     step svcpu-cli python3 sensevoice/tests/test_cli.py \
         --binary "$out/build-sv-cpu/sensevoice-build/bin/llama-funasr-sensevoice" --llama llama.cpp
     step svcpu-package python3 sensevoice/tests/test_package.py
+fi
+
+if want host; then
+    rm -rf "$out/build-host" "$out/build-host-ap"
+    step host-ap0-configure cmake -B "$out/build-host" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_HEXAGON_STUB=ON -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_OPENSSL=OFF
+    step host-ap0-build cmake --build "$out/build-host" -j "$jobs" --target \
+        test-backend-ops-hex test-hexagon-repack test-hexagon-repack-failure test-hexagon-io-trace \
+        test-hexagon-mmap-extra test-hexagon-preempt-dsp test-hexagon-preempt-host \
+        test-hexagon-split-state test-hexagon-split-norm
+    step host-ap0-ctest ctest --test-dir "$out/build-host" -R '^hexagon-' --no-tests=error --output-on-failure
+    step host-ap1-configure cmake -B "$out/build-host-ap" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_HEXAGON_STUB=ON -DGGML_HEXAGON_AUTOPREEMPT=ON -DGGML_HEXAGON_HTP_YIELD_IN_OPS=ON \
+        -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_OPENSSL=OFF
+    step host-ap1-build cmake --build "$out/build-host-ap" -j "$jobs" --target \
+        test-hexagon-preempt-dsp test-hexagon-preempt-host test-hexagon-mmap-extra
+    step host-ap1-ctest ctest --test-dir "$out/build-host-ap" -R '^hexagon-(preempt|mmap)-' --no-tests=error --output-on-failure
+fi
+
+if want sim; then
+    cc_json="$out/build-fusa/ggml/src/ggml-hexagon/htp-v73-prefix/src/htp-v73-build/compile_commands.json"
+    rm -rf "$out/sim"
+    for mode in f32 tanh-f16 rope-powers gdn-out fa-mask q8-fwht q4-hmx ssm-silu; do
+        step "sim-$mode" python3 tests/htp/run-scale-sim.py \
+            --sdk "${HEXAGON_HTP_SDK_ROOT:?HEXAGON_HTP_SDK_ROOT not set}" \
+            --tools "${HEXAGON_HTP_TOOLS_ROOT:?HEXAGON_HTP_TOOLS_ROOT not set}" \
+            --compile-commands "$cc_json" \
+            --out "$out/sim/$mode" --arch 73 "--$mode"
+    done
 fi
 
 if want offline; then

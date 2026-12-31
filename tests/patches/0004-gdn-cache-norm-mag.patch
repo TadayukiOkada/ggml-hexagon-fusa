@@ -1,8 +1,8 @@
-diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5406db9..7b21e23 100644
---- a/tests/test-backend-ops.cpp
-+++ b/tests/test-backend-ops.cpp
-@@ -6963,6 +6963,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index f178c38..cefd939 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -2370,6 +2370,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      const int64_t n_seqs;
      const bool    kda;
      const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
@@ -10,7 +10,7 @@ index 5406db9..7b21e23 100644
  
      ggml_tensor * cpy_node      = nullptr;
      ggml_tensor * attn_out_node = nullptr;
-@@ -6975,10 +6976,16 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2382,10 +2383,16 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          if (n_slots > 0) {
              s += "," + VAR_TO_STR(n_slots);
          }
@@ -27,7 +27,7 @@ index 5406db9..7b21e23 100644
          if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 64) {
              return 2e-2;
          }
-@@ -6987,9 +6994,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2394,9 +2401,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
  
      test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
              int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
@@ -39,7 +39,7 @@ index 5406db9..7b21e23 100644
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          const int64_t S_v = head_size;
-@@ -7024,8 +7031,15 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2431,8 +2438,15 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          }
          ggml_set_name(state, "state");
  
@@ -57,7 +57,7 @@ index 5406db9..7b21e23 100644
  
          ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
          ggml_set_name(gdn_out, "gdn_out");
-@@ -7056,7 +7070,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2463,7 +2477,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          ggml_set_name(cpy, "gdn_cache_cpy");
          cpy_node = cpy;
  
@@ -73,7 +73,7 @@ index 5406db9..7b21e23 100644
          ggml_set_name(attn_out, "attn_out");
          ggml_set_output(attn_out);
          attn_out_node = attn_out;
-@@ -7072,7 +7093,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2479,7 +2500,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      }
  
      bool run_whole_graph() override { return true; }
@@ -87,7 +87,7 @@ index 5406db9..7b21e23 100644
  
      uint64_t op_flops(ggml_tensor * t) override {
          GGML_UNUSED(t);
-@@ -7093,10 +7119,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -2500,10 +2526,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                  }
                  ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
              } else if (strcmp(t->name, "g") == 0) {
@@ -102,17 +102,3 @@ index 5406db9..7b21e23 100644
                  init_tensor_uniform(t, -0.3f, 5.0f);
              } else if (strcmp(t->name, "cache") == 0) {
                  init_tensor_uniform(t, 0.0f, 0.0f);
-@@ -18340,6 +18368,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
-     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
-     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
-+    // the result in F16 on the HTP backend, down to values that are subnormal there
-+    for (float mag : { 1.0f, 1e-1f, 1e-2f }) {
-+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128,  64, 1, false, 4, mag));
-+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128, 100, 1, false, 4, mag));
-+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128,  64, 2, false, 4, mag));
-+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4,  64,  64, 1, false, 4, mag));
-+    }
- 
- #if 0
-     // these tests are disabled to save execution time, sbut they can be handy for debugging

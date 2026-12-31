@@ -65,7 +65,7 @@ jobs:
       - name: Build the host tests without the Hexagon SDK (AUTOPREEMPT=OFF)
         run: |
           cmake -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HEXAGON_STUB=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON
-          cmake --build build-host -j $(nproc) --target test-hexagon-repack test-hexagon-repack-failure test-hexagon-io-trace test-hexagon-mmap-extra test-hexagon-preempt-dsp test-hexagon-preempt-host test-hexagon-split-state test-hexagon-split-norm
+          cmake --build build-host -j $(nproc) --target test-backend-ops-hex test-hexagon-repack test-hexagon-repack-failure test-hexagon-io-trace test-hexagon-mmap-extra test-hexagon-preempt-dsp test-hexagon-preempt-host test-hexagon-split-state test-hexagon-split-norm
       - name: Host STUB backend, trace, preemption and fusion-plan tests (AUTOPREEMPT=OFF)
         run: ctest --test-dir build-host -R '^hexagon-' --no-tests=error --output-on-failure
       - name: Build and run preemption host tests (AUTOPREEMPT=ON)
