@@ -335,7 +335,8 @@ Hexagon registry:
 | Name | Type | Returns |
 |---|---|---|
 | `ggml_backend_hexagon_compute_status` | `ggml_status (*)(ggml_backend_t)` | Current session status without waiting or making an RPC. Synchronize first to check completion. |
-| `ggml_backend_hexagon_host_accessible` | `bool (*)(ggml_backend_buffer_t)` | Whether a host-visible allocation is still safe for direct access. The dispatcher checks the buffer type first. |
+| `ggml_backend_hexagon_host_accessible` | `bool (*)(ggml_backend_buffer_t)` | Whether a host-visible allocation is still safe for direct access. Used by the adapted dispatcher before raw-pointer copies. |
+| `ggml_backend_hexagon_copy_tensor` | `bool (*)(const ggml_tensor *, ggml_tensor *)` | Synchronized Hexagon-to-Hexagon tensor copy used by the adapted dispatcher so peer quarantines are checked after flushing both sessions and source errors propagate to the destination session. |
 | `ggml_backend_hexagon_support_reason` | `const char * (*)(ggml_backend_dev_t, const ggml_tensor *)` | why `supports_op` rejects the op, from the same checks (below) |
 | `ggml_backend_buffer_metadata_epoch` | `uint64_t (*)(ggml_backend_buffer_t)` | 1 for a Hexagon buffer, 0 otherwise. Constant since llama.cpp v1.0.0: tensor state is flag bits in the tensor, and nothing has to be initialized again after a buffer reset |
 | `ggml_backend_buffer_metadata_count` | `size_t (*)(ggml_backend_buffer_t)` | 0 for a Hexagon buffer (no per-tensor metadata since llama.cpp v1.0.0), `SIZE_MAX` otherwise |

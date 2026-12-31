@@ -115,8 +115,9 @@ if (NOT CMAKE_CROSSCOMPILING)
             else()
                 set(_callback_test callback_allowed)
             endif()
-            foreach(suite handshake wrong_skel fatal_and_quarantine scheduler_status multi_dev_fences quarantine_isolation
-                          quarantine_hostbuf unmap_and_post_start ${_callback_test} callback_unbudgeted)
+            foreach(suite handshake wrong_skel fatal_and_quarantine scheduler_status scheduler_hostbuf
+                          multi_dev_fences quarantine_isolation quarantine_hostbuf virt_copy_quarantine
+                          unmap_and_post_start ${_callback_test} callback_unbudgeted)
                 add_test(NAME hexagon-preempt-host-${suite} COMMAND test-hexagon-preempt-host ${suite})
                 set_tests_properties(hexagon-preempt-host-${suite} PROPERTIES TIMEOUT 25)
             endforeach()
@@ -138,7 +139,7 @@ if (NOT CMAKE_CROSSCOMPILING)
                         TIMEOUT 25 ENVIRONMENT "GGML_HEXAGON_AUTOPREEMPT=1;GGML_HEXAGON_ARCH=${_unsupported_arch}")
                 endif()
                 if ("v73" IN_LIST GGML_HEXAGON_HTP_ARCHS)
-                    foreach(suite handshake wrong_skel fatal_and_quarantine callback_rejected)
+                    foreach(suite handshake wrong_skel fatal_and_quarantine scheduler_hostbuf virt_copy_quarantine callback_rejected)
                         add_test(NAME hexagon-preempt-host-forced-${suite} COMMAND test-hexagon-preempt-host ${suite})
                         set_tests_properties(hexagon-preempt-host-forced-${suite} PROPERTIES
                             TIMEOUT 25

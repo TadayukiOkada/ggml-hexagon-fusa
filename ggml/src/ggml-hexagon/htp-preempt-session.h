@@ -214,6 +214,70 @@ static bool htp_session_tensor_unsafe(const ggml_hexagon_session * sess, const g
     return false;
 }
 
+static void htp_session_sync_failed(ggml_hexagon_session * sess, const char * api, uint32_t status);
+
+// Synchronize both Hexagon sessions before a Hexagon-to-Hexagon tensor copy so
+// a peer quarantine surfaced during flush cannot expose a raw source pointer,
+// and propagate source session failures to the destination session.
+static bool ggml_backend_hexagon_copy_tensor(const ggml_tensor * src, ggml_tensor * dst) {
+    if (!src || !dst) {
+        return false;
+    }
+    ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    const auto * sbuf_src = htp_session_buffer_sbuf(src_buf);
+    const auto * sbuf_dst = htp_session_buffer_sbuf(dst_buf);
+    if (!sbuf_src || !sbuf_dst || !sbuf_src->sess || !sbuf_dst->sess) {
+        return false;
+    }
+
+    ggml_hexagon_session * sess_src = sbuf_src->sess;
+    ggml_hexagon_session * sess_dst = sbuf_dst->sess;
+    if (!htp_session_mem_unsafe(sess_dst, sbuf_dst)) {
+        sess_dst->flush_sync();
+    }
+    if (sess_src != sess_dst && !htp_session_mem_unsafe(sess_src, sbuf_src)) {
+        sess_src->flush_sync();
+    }
+
+    if (htp_session_tensor_unsafe(sess_dst, dst)) {
+        htp_session_sync_failed(sess_dst, "copy_tensor",
+                                sess_dst->last_error > HTP_STATUS_OK ? sess_dst->last_error.load() : (uint32_t) HTP_STATUS_INTERNAL_ERR);
+        return true;
+    }
+
+    const size_t nbytes = ggml_nbytes(src);
+    if (sess_src->last_error > HTP_STATUS_OK || htp_session_tensor_unsafe(sess_src, src)) {
+        const uint32_t status = sess_src->last_error > HTP_STATUS_OK
+            ? sess_src->last_error.load()
+            : (uint32_t) HTP_STATUS_INTERNAL_ERR;
+        htp_session_sync_failed(sess_src, "copy_tensor", status);
+        if (sess_dst != sess_src) {
+            htp_session_sync_failed(sess_dst, "copy_tensor", status);
+        }
+        if (nbytes > 0) {
+            std::vector<uint8_t> poison(nbytes, 0xff);
+            ggml_backend_tensor_set(dst, poison.data(), 0, nbytes);
+        }
+        return true;
+    }
+
+    if (nbytes == 0) {
+        return true;
+    }
+
+    if (!ggml_hexagon_tensor_is_tiled(src) && !ggml_hexagon_view_of_tiled(src) &&
+        !htp_tensor_is_stored_f16(src) && sbuf_src->mem != sbuf_dst->mem) {
+        ggml_backend_tensor_set(dst, src->data, 0, nbytes);
+        return true;
+    }
+
+    std::vector<uint8_t> tmp(nbytes);
+    ggml_backend_tensor_get(src, tmp.data(), 0, nbytes);
+    ggml_backend_tensor_set(dst, tmp.data(), 0, nbytes);
+    return true;
+}
+
 static bool htp_session_graph_unsafe(const ggml_hexagon_session * sess, const ggml_cgraph * graph) {
     if (htp_session_mem_unsafe(sess, nullptr)) {
         return true;
