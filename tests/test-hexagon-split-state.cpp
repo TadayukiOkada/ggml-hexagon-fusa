@@ -61,8 +61,8 @@ static bool run(ggml_backend_sched_t sched, ggml_backend_t htp, ggml_cgraph * gr
 // The normalized activation and QKV projection occupy adjacent allocations.
 // Freeing both before SSM_CONV can put the result part way into the QKV input.
 // Use a real scheduler allocation here, including the other live projections.
-static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
-    constexpr int width = 1024, channels = 6144, tokens = 512;
+static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts, int tokens) {
+    constexpr int width = 1024, channels = 6144;
     ggml_init_params ip = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     auto * cw = ggml_init(ip);
     auto * ctx = ggml_init(ip);
@@ -608,7 +608,7 @@ int main(int argc, char ** argv) {
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
     if (htp && cpu && ssm_alloc) {
-        rc = check_ssm_alloc(htp, cpu, opts) ? 0 : 1;
+        rc = check_ssm_alloc(htp, cpu, opts, 1) && check_ssm_alloc(htp, cpu, opts, 512) ? 0 : 1;
     } else if (htp && cpu) {
         rc = 0;
         static constexpr move_path move_paths[] = {

@@ -110,7 +110,7 @@ if (NOT CMAKE_CROSSCOMPILING)
     add_test(NAME hexagon-repack COMMAND test-hexagon-repack)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Pure C11 DSP preemption state/runtime/HMX tests (no Hexagon SDK required).
-        add_executable(test-hexagon-preempt-dsp test-hexagon-preempt-dsp.c)
+        add_executable(test-hexagon-preempt-dsp test-hexagon-preempt-dsp.c test-hexagon-preempt-batch.c)
         target_include_directories(test-hexagon-preempt-dsp PRIVATE ${_hexagon_src} ${_hexagon_src}/htp ${_hexagon_src}/stub)
         target_compile_features(test-hexagon-preempt-dsp PRIVATE c_std_11)
         add_test(NAME hexagon-preempt-dsp COMMAND test-hexagon-preempt-dsp)

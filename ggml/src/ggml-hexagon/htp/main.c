@@ -1946,6 +1946,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
 
+    const struct htp_batch_acquisition early = htp_batch_preacquire(ctx, bufs, n_bufs, &batch_prof.usecs);
+
     // Clean cache at the start of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
@@ -1964,7 +1966,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     mdev_group_init(ctx, req);
 
-    htp_batch_begin(ctx, &batch_prof.usecs);
+    htp_batch_begin(ctx, &batch_prof.usecs, early);
 
     work_queue_wakeup(ctx->hvx_queue);
     if (ctx->hmx_queue) {

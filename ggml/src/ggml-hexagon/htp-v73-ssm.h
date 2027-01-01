@@ -19,7 +19,7 @@ static inline void htp_v73_ssm_alloc_deps(ggml_cgraph * graph, ggml_backend_grap
 
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * conv = graph->nodes[i];
-        if (conv->op != GGML_OP_SSM_CONV || conv->ne[1] <= 1 || conv->ne[2] != 1) {
+        if (conv->op != GGML_OP_SSM_CONV || conv->ne[1] <= 0 || conv->ne[2] != 1) {
             continue;
         }
         const ggml_tensor * cat = conv->src[0];

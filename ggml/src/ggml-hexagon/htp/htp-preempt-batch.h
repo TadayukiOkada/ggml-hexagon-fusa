@@ -31,9 +31,7 @@ static int  proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * buf
 static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req,
                             const struct dspqueue_buffer * dbuf);
 
-static inline bool htp_vtcm_held(struct htp_context * ctx) {
-    return atomic_load_explicit(&ctx->preempt.vtcm_held, memory_order_acquire) != 0u;
-}
+#include "htp-preempt-batch-start.h"
 
 // Before polling for requests. VTCM is not held here, so a release request can only be a late callback of
 // an earlier hold; left set, it would end the poll loop before the request is read, over and over.
@@ -44,71 +42,9 @@ static void htp_batch_poll_begin(struct htp_context * ctx) {
     }
 }
 
-// In place of prep_op_bufs(). The queues are suspended and flushed since the end of the previous batch.
-static void htp_batch_prep_bufs(struct htp_context * ctx, struct htp_buf_desc * bufs, uint32_t n_bufs) {
-    ctx->preempt.unmapped_bufs = NULL;
-    if (htp_vtcm_held(ctx)) {
-        uint64_t m_reuse = 0;
-        bool     missing = false;
-        for (uint32_t i = 0; i < n_bufs; i++) {
-            missing |= !reuse_buf(ctx, &m_reuse, &bufs[i]);  // leaves base 0 if there is no mapping
-        }
-        if (!missing) {
-            return;
-        }
-        if (vtcm_release(ctx) != AEE_SUCCESS) {
-            ctx->preempt.unmapped_bufs = bufs;  // the session is quarantined, htp_batch_begin() refuses the batch
-            return;
-        }
-        if (ctx->preempt.hstate) {
-            atomic_fetch_add_explicit(&ctx->preempt.hstate->map_releases, 1u, memory_order_relaxed);
-        }
-    }
-    if (!prep_op_bufs(ctx, bufs, n_bufs)) {
-        ctx->preempt.unmapped_bufs = bufs;
-        FARF(ERROR, "ggml-hex: a buffer of this batch cannot be mapped, the batch fails");
-        if (ctx->preempt.hstate) {
-            atomic_fetch_add_explicit(&ctx->preempt.hstate->map_errors, 1u, memory_order_relaxed);
-            htp_preempt_record_first_error(ctx->preempt.hstate, HTP_PREEMPT_STAGE_MAP, (uint32_t) AEE_ENOMEMORY);
-        }
-    }
-}
-
 static inline bool htp_batch_is_mapped(const struct htp_context * ctx, const struct htp_tensor * t) {
     const struct htp_buf_desc * bufs = (const struct htp_buf_desc *) ctx->preempt.unmapped_bufs;
     return !bufs || (t && bufs[t->bi].base != 0);
-}
-
-// After the buffers are mapped. The wait is taken out of the batch time in *start_ticks: it is time that
-// other clients used, and it was outside the batch when the acquire came before the request.
-static void htp_batch_begin(struct htp_context * ctx, uint64_t * start_ticks) {
-    struct htp_preempt_rt * rt = &ctx->preempt;
-    rt->batch_err = 0u;
-    if (ctx->hmx_queue) {
-        htp_preempt_hmx_clear_error(&ctx->hmx_queue->hmx);
-        ctx->hmx_queue->hmx.measure = ctx->profiler != 0;
-    }
-
-    if (rt->session_failed != 0u && htp_vtcm_held(ctx)) {
-        (void) vtcm_release(ctx);  // nothing here needs it, and a yield would wait to get it back
-    }
-    int rc = rt->unmapped_bufs ? AEE_ENOMEMORY : AEE_EBADSTATE;
-    if (rt->session_failed == 0u && (!rt->unmapped_bufs || htp_vtcm_held(ctx))) {
-        const uint64_t t0 = HAP_perf_get_qtimer_count();
-        rc = vtcm_acquire(ctx);
-        *start_ticks += HAP_perf_get_qtimer_count() - t0;
-    }
-
-    if (rc == AEE_SUCCESS && atomic_load_explicit(&rt->fatal, memory_order_acquire) != 0u) {
-        rc = AEE_EBADSTATE;  // still held after a failed release
-    }
-    if (rc != AEE_SUCCESS) {
-        rt->batch_err = (uint32_t) rc;
-        if (ctx->hmx_queue) {
-            // WAKEUP and SUSPEND still pass through the queue: keep the worker from asking for HMX
-            htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) rc, HTP_PREEMPT_REASON_OK);
-        }
-    }
 }
 
 // An op of a failed batch. Sync ops need no VTCM, and the others only publish the failure.

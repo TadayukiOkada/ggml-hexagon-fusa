@@ -585,7 +585,10 @@ static void test_hmx_lock3_unlock3_quarantine(void) {
     free(rt.vtcm_backup);
 }
 
+void test_preempt_batch_start(void);
+
 int main(void) {
+    test_preempt_batch_start();
     test_arch_selection();
     test_config_start_contract();
     test_vtcm_uncertain_b1();
