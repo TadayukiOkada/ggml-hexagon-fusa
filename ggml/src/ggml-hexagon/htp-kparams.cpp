@@ -7174,7 +7174,8 @@ static bool htp_kparams_solve_mm_node(
         const bool solved = is_id
             ? htp_kparams_solve_mmidnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
             : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size);
-        if (!solved) {
+        if (!solved ||
+            !htp_mm_nx_within_budget(kp->kernel_type, tmp.inputs.data, n_w, act, is_id ? tmp.inputs[n_w + 1] : nullptr)) {
             return false;
         }
         if (kp->n_hmx > 0 && !htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {

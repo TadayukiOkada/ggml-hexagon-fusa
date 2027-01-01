@@ -59,6 +59,7 @@ enum htp_preempt_reason {
     HTP_PREEMPT_REASON_RESPONSE_FAILED      = 30,
     HTP_PREEMPT_REASON_VTCM_ALLOC_FAILED    = 31,
     HTP_PREEMPT_REASON_PEEK_FAILED          = 32,
+    HTP_PREEMPT_REASON_READ_FAILED          = 33,
 };
 
 enum htp_preempt_stage {
@@ -295,6 +296,7 @@ static inline const char * htp_preempt_reason_str(uint32_t reason) {
         case HTP_PREEMPT_REASON_RESPONSE_FAILED:      return "response_failed";
         case HTP_PREEMPT_REASON_VTCM_ALLOC_FAILED:    return "vtcm_alloc_failed";
         case HTP_PREEMPT_REASON_PEEK_FAILED:          return "peek_failed";
+        case HTP_PREEMPT_REASON_READ_FAILED:          return "read_failed";
         default:                                      return "unknown";
     }
 }

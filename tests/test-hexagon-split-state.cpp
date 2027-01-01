@@ -136,6 +136,76 @@ static bool check_ssm_slots(ggml_backend_t htp, ggml_backend_t cpu, const run_op
     return ok && !replans;
 }
 
+#ifdef GGML_HEXAGON_STUB
+// Exercise selection, lowering and fusion on the v73 STUB. Four expert ids
+// per token give the same number of rows as the dense case.
+static bool check_mm_budget(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts,
+                            bool expert, int rows, int count, int width, const char * expected,
+                            ggml_type type = GGML_TYPE_F8_E4M3) {
+    ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    auto * cw = ggml_init(ip);
+    auto * ctx = ggml_init(ip);
+    auto * graph = ggml_new_graph(ctx);
+    auto * x = expert ? ggml_new_tensor_3d(cw, GGML_TYPE_F32, 256, 1, rows / 4) :
+                        ggml_new_tensor_2d(cw, GGML_TYPE_F32, 256, rows);
+    auto * ids = expert ? ggml_new_tensor_2d(cw, GGML_TYPE_I32, 4, rows / 4) : nullptr;
+    ggml_tensor * outputs[3] = {};
+    for (int i = 0; i < count; ++i) {
+        auto * w = ggml_new_tensor_3d(cw, type, 256, width, expert ? 4 : 1);
+        auto * scale = type == GGML_TYPE_F8_E4M3 ? ggml_new_tensor_1d(cw, GGML_TYPE_F32, expert ? 4 : 1) : nullptr;
+        outputs[i] = expert ? ggml_mul_mat_id_ext(ctx, w, x, ids, scale, nullptr) :
+                              ggml_mul_mat_ext(ctx, w, x, scale, nullptr);
+        ggml_set_output(outputs[i]);
+        ggml_build_forward_expand(graph, outputs[i]);
+    }
+    auto * weights = ggml_backend_alloc_ctx_tensors(cw, htp);
+    GGML_ASSERT(weights);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(weights, 0);
+    boundary b {nullptr};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    opts.cap->clear();
+    const bool ok = run(sched, htp, graph, {outputs[0], outputs[1], outputs[2]});
+    const auto ops = opts.cap->summary();
+    const bool pass = ok && ops == expected;
+    if (!pass) {
+        std::fprintf(stderr, "NX budget: expert=%d rows=%d count=%d width=%d computed=%d ops=[%s] expected=[%s]\n",
+                     expert, rows, count, width, ok, ops.c_str(), expected);
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+    ggml_free(cw);
+    return pass;
+}
+
+static bool check_mm_budgets(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
+    const char * limit = std::getenv("GGML_HEXAGON_OP_BUDGET_MS");
+    const char * mode = std::getenv("GGML_HEXAGON_MM_SELECT");
+    if (!opts.cap || !limit || !mode) return false;
+    const bool enabled = std::atoi(limit) > 0;
+    if (std::atoi(mode) == 3) {
+        // At this width only the expert case falls back to HVX (2 x 19.18 ms).
+        return check_mm_budget(htp, cpu, opts, true, 256, 2, 5121, "MUL_MAT_ID,MUL_MAT_ID") &&
+               check_mm_budget(htp, cpu, opts, true, 256, 2, 5120, "MUL_MAT_ID_NX") &&
+               check_mm_budget(htp, cpu, opts, false, 256, 2, 5121, "MUL_MAT_NX");
+    }
+    bool ok = true;
+    for (bool id : {false, true}) {
+        const char * nx = id ? "MUL_MAT_ID_NX" : "MUL_MAT_NX";
+        const char * pair = id ? "MUL_MAT_ID,MUL_MAT_ID" : "MUL_MAT,MUL_MAT";
+        const char * tail = id ? "MUL_MAT_ID_NX,MUL_MAT_ID" : "MUL_MAT_NX,MUL_MAT";
+        // HVX only. At 9.59 ms each the third weight would cross 25 ms.
+        ok &= check_mm_budget(htp, cpu, opts, id, 128, 2, 5121, nx);
+        ok &= check_mm_budget(htp, cpu, opts, id, 128, 3, 5121, enabled ? tail : nx);
+        ok &= check_mm_budget(htp, cpu, opts, id, 256, 2, 5121, enabled ? pair : nx);
+        // No scale storage growth, so the third weight reuses the solved kernel.
+        ok &= check_mm_budget(htp, cpu, opts, id, 288, 3, 5120, enabled ? tail : nx, GGML_TYPE_Q4_0);
+    }
+    return ok;
+}
+#endif
+
 static void fill(ggml_tensor * t, float value) {
     std::vector<float> x(ggml_nelements(t), value);
     ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
@@ -614,9 +684,16 @@ int main(int argc, char ** argv) {
     const char * dev_name = "HTP0";
     run_opts opts;
     bool ssm_alloc = false;
+#ifdef GGML_HEXAGON_STUB
+    bool mm_budget = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--plan-only") == 0) {
             opts.plan_only = true;
+#ifdef GGML_HEXAGON_STUB
+        } else if (std::strcmp(argv[i], "--mm-budget") == 0) {
+            opts.plan_only = mm_budget = true;
+#endif
         } else if (std::strcmp(argv[i], "--ssm-alloc") == 0) {
             opts.plan_only = ssm_alloc = true;
         } else {
@@ -636,6 +713,11 @@ int main(int argc, char ** argv) {
     auto htp = ggml_backend_init_by_name(dev_name, nullptr);
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
+#ifdef GGML_HEXAGON_STUB
+    if (htp && cpu && mm_budget) {
+        rc = check_mm_budgets(htp, cpu, opts) ? 0 : 1;
+    } else
+#endif
     if (htp && cpu && ssm_alloc) {
         rc = check_ssm_alloc(htp, cpu, opts, 1) && check_ssm_alloc(htp, cpu, opts, 512) &&
              check_ssm_slots(htp, cpu, opts) ? 0 : 1;

@@ -13,8 +13,8 @@
 //     host may have sent them before it knew, they read what is missing, and a peer would take that for good.
 //     An error that only the host has seen comes with the request (failed). The host does not drop the batches
 //     of a failed session: only the DSP can publish the error in the right order, and for every kind of sync.
-//   - Every request that was read is answered once. After a fatal error the main thread stays on its queue
-//     until the stop and answers what the host still sends with a failure, without VTCM, HMX or workers.
+//   - Every request that was read is answered once. After a fatal error the main thread answers pending
+//     requests with a failure, without VTCM, HMX or workers, until stop or a broken queue.
 
 #include "allreduce-ops.h"
 #include "htp-ctx.h"
@@ -368,13 +368,34 @@ static void htp_batch_bad_request(struct htp_context * ctx) {
                               HTP_PREEMPT_REASON_BAD_REQUEST);
 }
 
-static void htp_batch_queue_error(struct htp_context * ctx, int err) {
-    FARF(ERROR, "ggml-hex: dspqueue peek or read failed: 0x%08x", (unsigned) err);
+// Only a consumed packet or a timeout resets the streak. A peek can keep
+// succeeding on the same unread packet. Never sleep here while VTCM is held.
+static bool htp_queue_retry(struct htp_context * ctx, int err, bool read, bool draining) {
+    const uint32_t count = ++ctx->preempt.queue_failures;
+    const uint32_t limit = draining ? 16u : 1000u;
+    const bool terminal = htp_queue_permanent_error(err) || count > limit;
     htp_preempt_handle_count_queue_error(ctx->preempt.hstate, (uint32_t) err);
+    if (read) {
+        ctx->diag.read_errors++;
+        ctx->diag.read_err = (uint32_t) err;
+    } else {
+        ctx->diag.peek_errors++;
+        ctx->diag.peek_err = (uint32_t) err;
+    }
+    if (terminal && !draining) {
+        htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_QUEUE, (uint32_t) err,
+                                  read ? HTP_PREEMPT_REASON_READ_FAILED : HTP_PREEMPT_REASON_PEEK_FAILED);
+    }
+    if (count <= 8 || count % 100 == 0 || (terminal && count <= limit + 1)) {
+        FARF(ERROR, "dspqueue %s failed: 0x%08x (%u in a row, drain %u)",
+             read ? "read" : "peek", (unsigned) err, (unsigned) count, (unsigned) draining);
+    }
+    return !terminal;
 }
 
-// Answer what is already in the queue of a failed session. Does not wait.
-static void htp_batch_answer_pending(struct htp_context * ctx) {
+// Answer what is already in a failed session's queue. The first fatal
+// reason must survive even if reading the pending requests also fails.
+static int htp_batch_answer_pending(struct htp_context * ctx) {
     while (atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire) != 0u && !htp_batch_stopping(ctx)) {
         struct htp_opbatch_req req;
         struct dspqueue_buffer dbuf;
@@ -383,35 +404,35 @@ static void htp_batch_answer_pending(struct htp_context * ctx) {
         uint32_t flags   = 0;
         const int err = dspqueue_read_noblock(ctx->dsp_queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size,
                                               (uint8_t *) &req);
-        if (htp_queue_is_timeout(err)) {
-            return;
-        }
         if (err != 0) {
-            htp_batch_queue_error(ctx, err);
-            return;
+            return err;
         }
+        ctx->preempt.queue_failures = 0;
         if (r_size < sizeof(req) || n_dbufs != 1) {
             continue;  // already fatal
         }
         process_opbatch(ctx, &req, &dbuf);
     }
+    return 0;
 }
 
-// Main thread of a failed session, after its normal loop and before it parks for the stop.
+// Allow a failed session a short, separate retry window before parking.
+// A healthy but empty queue must still serve requests until the host stops it.
 static void htp_batch_serve_failed(struct htp_context * ctx) {
+    ctx->preempt.queue_failures = 0;
     while (atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire) != 0u && !htp_batch_stopping(ctx)) {
         uint32_t flags = 0, n_bufs = 0, size = 0;
-        const int err = dspqueue_peek(ctx->dsp_queue, &flags, &n_bufs, &size, HTP_BATCH_PEEK_US);
-        if (err == 0) {
-            htp_batch_answer_pending(ctx);
-        } else if (!htp_queue_is_timeout(err)) {
-            htp_batch_queue_error(ctx, err);
-            // Drain requests if the queue recovered. A permanently unusable queue
-            // cannot be drained. The host can already see the fatal state via stats.
-            if (htp_queue_permanent_error(err)) {
-                break;
-            }
+        int err = dspqueue_peek(ctx->dsp_queue, &flags, &n_bufs, &size, HTP_BATCH_PEEK_US);
+        const bool read = err == 0;
+        if (read) {
+            err = htp_batch_answer_pending(ctx);
+        }
+        if (!err || htp_queue_is_timeout(err)) {
+            ctx->preempt.queue_failures = 0;
+        } else if (htp_queue_retry(ctx, err, read, true)) {
             qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
+        } else {
+            break;
         }
     }
 }

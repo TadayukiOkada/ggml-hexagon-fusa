@@ -23,9 +23,13 @@ class PreemptQueue(unittest.TestCase):
             "static inline bool htp_queue_is_timeout(",
             "static inline bool htp_queue_permanent_error(",
             "static inline bool htp_batch_stopping(",
-            "static void htp_batch_queue_error(",
+            "static bool htp_queue_retry(",
+            "static int htp_batch_answer_pending(",
             "static void htp_batch_serve_failed(",
         ))
+        start = main.index("#define DSPQUEUE_POLL_TIMEOUT_USEC")
+        code += main[start:main.index("static void htp_packet_callback(", start)]
+        code += function(main, "static void htp_packet_callback(dspqueue_t queue, int error, void * context) {")
         code += function(main, "static void htp_main_thread(void * context) {")
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "preempt_queue.inc").write_text(code)

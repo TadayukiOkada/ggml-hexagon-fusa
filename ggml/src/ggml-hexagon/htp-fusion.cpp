@@ -436,6 +436,8 @@ static bool fuse_mm_nx(const ggml_hexagon_session * sess, htp_opnode & prev, con
     if (!has_mixed_wtypes && prev.opcode == nx_op && w_for_solve == prev_w &&
         ggml_type_size(max_dst_type) == ggml_type_size(prev_dst_type) &&
         req_scale_sz <= orig_kparams->vtcm_scale_size) {
+        // This path reuses the kernel and skips the solver's combined budget check.
+        if (!htp_mm_nx_within_budget(orig_kparams->kernel_type, weights, new_n, x, ids)) return false;
         orig_kparams->n_weights  = new_n;
         orig_kparams->scale_mask = new_scale_mask;
         orig_kparams->scale_mode = new_scale_mode;

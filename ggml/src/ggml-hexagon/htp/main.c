@@ -2103,6 +2103,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
+    bool retry = false;
 
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
@@ -2121,6 +2122,9 @@ static void process_ops(struct htp_context * ctx) {
         uint32_t flags   = 0;
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
+        if (err == 0 || htp_queue_is_timeout(err)) {
+            ctx->preempt.queue_failures = 0;
+        }
         if (err == AEE_EWOULDBLOCK) {
 #ifdef HTP_YIELD_BETWEEN_OPS
             // Do not hold VTCM/HMX while the queue is empty. A release request that arrives while
@@ -2138,9 +2142,7 @@ static void process_ops(struct htp_context * ctx) {
         }
 
         if (err != 0) {
-            ctx->diag.read_errors++;
-            ctx->diag.read_err = (uint32_t) err;
-            htp_batch_queue_error(ctx, err);
+            retry = !htp_queue_is_timeout(err) && htp_queue_retry(ctx, err, true, false);
             break;
         }
 
@@ -2157,6 +2159,9 @@ static void process_ops(struct htp_context * ctx) {
     }
 
     (void) vtcm_release(ctx);
+    if (retry && !htp_batch_stopping(ctx) && !atomic_load(&ctx->preempt.fatal)) {
+        qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
+    }
 }
 
 static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
@@ -2165,7 +2170,14 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     struct htp_handle * h = (struct htp_handle *) context;
     if (h && h->ctx) {
         process_ops(h->ctx);
-        htp_batch_answer_pending(h->ctx);
+        const int err = htp_batch_answer_pending(h->ctx);
+        // The SDK schedules callbacks. Record drain failures without spinning
+        // on a broken queue or waiting for another packet on the SDK thread.
+        if (htp_queue_is_timeout(err)) {
+            h->ctx->preempt.queue_failures = 0;
+        } else if (err) {
+            (void) htp_queue_retry(h->ctx, err, true, true);
+        }
     }
 }
 
@@ -2174,7 +2186,7 @@ static void htp_main_thread(void * context) {
     struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
 
     FARF(HIGH, "htp-main-thread: started");
-    unsigned n_err = 0;
+    ctx->preempt.queue_failures = 0;
 
     // Sample own TID and register full thread set BEFORE reading any queue packets or acquiring VTCM.
     int reg_rc = htp_preempt_rt_main_enter(&ctx->preempt, &ops);
@@ -2189,28 +2201,13 @@ static void htp_main_thread(void * context) {
             if (ctx->diag.phase != HTP_DIAG_IDLE) diag_phase(ctx, HTP_DIAG_IDLE);
             int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
             if (err == 0) {
-                n_err = 0;
                 process_ops(ctx);
             } else if (htp_queue_is_timeout(err)) {
-                n_err = 0;
-                continue;
+                ctx->preempt.queue_failures = 0;
+            } else if (htp_queue_retry(ctx, err, false, false)) {
+                qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
             } else {
-                ++n_err;
-                ctx->diag.peek_errors++;
-                ctx->diag.peek_err = (uint32_t) err;
-                htp_preempt_handle_count_queue_error(ctx->preempt.hstate, (uint32_t) err);
-                if (htp_queue_permanent_error(err) || n_err > 1000) {
-                    // fork: notify the host even if the queue cannot carry an error response.
-                    htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_QUEUE, (uint32_t) err,
-                                              HTP_PREEMPT_REASON_PEEK_FAILED);
-                    FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
-                    break;
-                }
-                // Retry transient dspqueue_peek errors so the host queue stays drained
-                if (n_err <= 8 || (n_err % 100) == 0) {
-                    FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
-                }
-                qurt_sleep(1000);
+                break;
             }
         }
     }

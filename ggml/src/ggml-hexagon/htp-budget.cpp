@@ -146,6 +146,35 @@ static bool htp_mul_mat_within_budget(const struct ggml_hexagon_session * sess, 
     return htp_budget_check(sess, op, est);
 }
 
+// Count each active expert at most once for weight traffic. Dense NX weights
+// are matrices, so the same estimate counts the entire matrix once.
+static double htp_mm_weight_ms(int kernel_type, const ggml_tensor * w, int64_t rows) {
+    const int64_t experts = (std::max)(int64_t(1), w->ne[2]);
+    const double bytes = (double) ggml_nbytes(w) / experts * (std::min)(rows, experts);
+    const double flops = 2.0 * w->ne[0] * w->ne[1] * rows;
+    return (std::max)(flops / htp_mm_flop_per_ms(kernel_type, w->type), bytes / 45.0e6);
+}
+
+// A non-yielding NX dispatch holds VTCM across all its weights. Use the
+// selected fused kernel, including when it differs from the individual ones.
+bool htp_mm_nx_within_budget(int kernel_type, const ggml_tensor * const * weights, size_t n_weights,
+                             const ggml_tensor * act, const ggml_tensor * ids) {
+    if (opt_op_budget_ms <= 0) {
+        return true;
+    }
+#ifdef GGML_HEXAGON_HTP_YIELD_IN_OPS
+    if (htp_mm_kernel_is_hmx_2d(kernel_type)) {
+        return true;
+    }
+#endif
+    const int64_t rows = ids ? ids->ne[0] * ids->ne[1] : ggml_nrows(act);
+    double total = 0;
+    for (size_t i = 0; i < n_weights; ++i) {
+        total += htp_mm_weight_ms(kernel_type, weights[i], rows);
+    }
+    return total <= opt_op_budget_ms;
+}
+
 static bool htp_mul_mat_id_within_budget(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * ids  = op->src[2];
@@ -169,14 +198,8 @@ static bool htp_mul_mat_id_within_budget(const struct ggml_hexagon_session * ses
     }
 #endif
 
-    const int64_t total_rows     = ids ? ids->ne[0] * ids->ne[1] : 1;
-    const int64_t n_experts      = (std::max)(int64_t(1), src0->ne[2]);
-    const int64_t active_experts = (std::min)(n_experts, total_rows);
-    const double  flops          = 2.0 * src0->ne[0] * src0->ne[1] * total_rows;
-    const double  expert_bytes   = (double) ggml_nbytes(src0) / (double) n_experts;
-    const double  rate           = htp_mm_kernel_is_hmx_2d(kernel_type) ? 5.0e9 : htp_mm_flop_per_ms(kernel_type, src0->type);
-    const double  est            = (std::max)(flops / rate, active_experts * expert_bytes / 45.0e6);
-    return htp_budget_check(sess, op, est);
+    const int64_t rows = ids ? ids->ne[0] * ids->ne[1] : 1;
+    return htp_budget_check(sess, op, htp_mm_weight_ms(kernel_type, src0, rows));
 }
 
 // GATED_DELTA_NET has no point where VTCM could be released. On v73 (QCS9075) it takes about

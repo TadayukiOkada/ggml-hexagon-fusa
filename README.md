@@ -311,13 +311,18 @@ its chosen width, block count before mask skipping and scratch layout size
 in bytes for the current query rows. These fields do not measure memory
 traffic. The DSP omits them if the layout cannot fit the profile record.
 
-The DSP main thread's timed queue wait sometimes returns QuRT's own timeout
-code (`QURT_ETIMEDOUT`, 47) instead of `AEE_EEXPIRED`; the thread took it for a
-failure and stopped, and the host then waited forever for its next batch (seen
-on v73 with two processes using one CDSP). It is now a timeout, and the thread
-keeps serving its queue after any other error too. Each batch response carries
-the count and the last code of these errors; when the count grows the host logs
-a warning and a `dsp_queue_error` trace record.
+The DSP main thread treats both QuRT's `QURT_ETIMEDOUT` (47, seen on v73
+with two processes sharing a CDSP) and `AEE_EEXPIRED` as timeouts. A timeout,
+an empty queue or a successful read clears the consecutive error count. A
+successful peek alone leaves it unchanged. Each batch response carries the
+error count and last code. When the count grows the host logs a warning and
+a `dsp_queue_error` trace record.
+
+The thread retries transient peek or read errors up to 1000 times with a 1 ms
+delay. A permanent error or exhaustion of these retries sets fatal status
+(`peek_failed` or `read_failed`) for the host. The thread can still answer
+pending requests with a failure if the queue recovers. It parks for shutdown
+on a permanent error during this phase or after 16 further retries.
 
 When a batch stalls (`GGML_HEXAGON_DSP_STALL_MS`, default 60000 ms without
 a response or progress), the host quarantines the session. The packaged
@@ -362,6 +367,11 @@ keys; SOFT_MAX by element count, in builds without
 `GGML_HEXAGON_HTP_YIELD_IN_OPS`, which otherwise runs it in rounds) and
 `unknown` (the kernel parameter checks of the op reject it: a type, shape,
 layout or VTCM size the kernels do not cover).
+
+For `MUL_MAT_NX` and `MUL_MAT_ID_NX` without a yield point, the host adds
+the time estimates of all weights using the selected fused kernel. If the
+sum exceeds the budget, the host keeps the operations separate. Individually
+eligible operations can still run on the HTP.
 
 ## Logits output reservation
 
