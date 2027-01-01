@@ -137,13 +137,14 @@ cat > "$out/run.sh" <<'RUN'
 # The skels are loaded from this directory, ahead of ADSP_LIBRARY_PATH. When that is
 # unset, the usual firmware library directories follow; boards that keep them
 # elsewhere should export ADSP_LIBRARY_PATH (';' separated) first.
-# nemo-speech and test_backend_storage live in nemo-speech/ with NeMo's own ggml;
-# all tools share libggml-hexagon.so and the skels here.
+# NeMo tools and libraries live in nemo-speech/ in a combined package
+# and next to this script in an ASR-only package.
 d=$(cd "$(dirname "$0")" && pwd)
 tool=$1; shift
 exe=$d lib=$d
 case $tool in
-    nemo-speech|test_backend_storage) exe=$d/nemo-speech lib=$d/nemo-speech:$d ;;
+    nemo-speech|test_backend_storage)
+        if [ -d "$d/nemo-speech" ]; then exe=$d/nemo-speech lib=$d/nemo-speech:$d; fi ;;
     llama-funasr-sensevoice|test-sensevoice-backend|sensevoice-server)
         if [ -d "$d/sensevoice" ]; then exe=$d/sensevoice lib=$d/sensevoice:$d; fi ;;
 esac

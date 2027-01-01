@@ -115,6 +115,14 @@ else()
     set(_deps sentencepiece)
 endif()
 
+set(_nemo_targets nemo_speech_cli nemo_speech_asr_c test_backend_storage)
+if (GGML_HEXAGON_STUB AND LLAMA_BUILD_TESTS AND "v73" IN_LIST GGML_HEXAGON_HTP_ARCHS)
+    list(APPEND _nemo_targets test_hexagon_frontend)
+    add_test(NAME hexagon-asr-frontend
+        COMMAND ${CMAKE_CURRENT_BINARY_DIR}/nemo-build/bin/test_hexagon_frontend $<TARGET_FILE:ggml-hexagon>)
+    set_tests_properties(hexagon-asr-frontend PROPERTIES ENVIRONMENT "GGML_HEXAGON_ARCH=73" TIMEOUT 30)
+endif()
+
 # Use the same ggml-base adapter as the main build. NeMo's own ggml patches stay off.
 ExternalProject_Add(nemo-speech
     SOURCE_DIR      ${_src}
@@ -143,7 +151,7 @@ ExternalProject_Add(nemo-speech
                     -DNEMO_SPEECH_BUILD_TESTS=ON
                     -DSENTENCEPIECE_STATIC_LIB=${_spm_lib}
                     -DSENTENCEPIECE_INCLUDE_DIR=${_spm_inc}
-    BUILD_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --target nemo_speech_cli nemo_speech_asr_c test_backend_storage
+    BUILD_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --target ${_nemo_targets}
     BUILD_ALWAYS    ON
     INSTALL_COMMAND ""
     DEPENDS         ${_deps})

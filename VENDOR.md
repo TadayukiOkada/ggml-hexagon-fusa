@@ -199,3 +199,17 @@ so recurrent rollback graphs stay in a single HTP batch instead of splitting to 
 | Cooperative v73 VTCM acquisition | Changes to queue visibility or mapping reuse can invalidate the pre-sync lookup | With yield between ops enabled, `htp-preempt-batch-start.h` probes local descriptor copies for reusable mappings. Revalidate after cache sync, release before remapping and handle stop before a pending yield or worker lock, including VTCM carried across batches. Keep deferred acquisition in forced mode. Run `hexagon-preempt-dsp` and check contention after batch or mapping changes. |
 | 32-bit IOVA and logits reservation | The allocator can exceed the preferred chunk size for a single tensor. With 262,144 vocabulary entries, 512 FP32 rows take 512 MiB before the guard page. | Leave 4 KiB for the guard in the default compute and static chunk sizes. Reserve two logits rows to allow for classifier-free guidance in default single-sequence v73 completion via `cmake/v73-completion.cmake`. Recheck the last-token output assumption in `common_batch_get_one` on each import. Check the sequence multiplier in common_init_from_params. Run `test_v73_output_reservation` and `extra gemma2k` with the default microbatch. |
 | FP8 time budget | F8_E4M3 can run on a tiled HVX kernel in both dense and expert matmuls | Use the same conservative rate for both. Sum all weights for NX fusion without a yield point, including when reusing a kernel. Run `test_fusion_and_fp8_budget` and `hexagon-mm-budget-*`. |
+
+## NeMo-Speech.cpp v0.4.0 (`0ebf18b`)
+
+- Keep the ASR patches on the exported tree. Use the configured llama.cpp
+  source for its license and link the Hexagon loader against the platform's
+  dynamic loading library even with `GGML_BACKEND_DL=OFF`.
+- In the v0.4.0 frontend selector, honor the Hexagon CPU policy alongside
+  upstream's `fe_backend`. Exercise all four combinations with
+  `hexagon-asr-frontend`. Keep scheduler restoration on the failure path
+  after synchronizing outstanding work and before cache eviction.
+- Read the cpp-httplib gitlink from the same NeMo commit that is exported.
+  Check HTTP and WebSocket recognition as well as CLI-only builds after
+  moving the pin. Run `test_backend_storage` on the target and compare
+  streaming transcripts on each available HTP.

@@ -1,5 +1,5 @@
 diff --git a/src/runtime/ggml/backend.cpp b/src/runtime/ggml/backend.cpp
-index c57fad9..024e2fe 100644
+index 2a1e39c..687d41b 100644
 --- a/src/runtime/ggml/backend.cpp
 +++ b/src/runtime/ggml/backend.cpp
 @@ -7,6 +7,10 @@
@@ -11,9 +11,9 @@ index c57fad9..024e2fe 100644
 +#include <dlfcn.h>
 +#endif
  
+ #include "custom_ops.h"
  #include "model_logging.h"
- #include "runtime.h"
-@@ -14,6 +18,31 @@
+@@ -15,6 +19,31 @@
  namespace ggml_runtime {
  
  namespace {
@@ -45,7 +45,7 @@ index c57fad9..024e2fe 100644
  void
  set_environment_default(const char* name, const char* value) {
      if (std::getenv(name) != nullptr) {
-@@ -67,11 +96,61 @@ BackendManager::init_backends() {
+@@ -69,11 +98,61 @@ BackendManager::init_backends() {
          ggml_free(ctx);
      }
  
@@ -108,7 +108,7 @@ index c57fad9..024e2fe 100644
          dev = ggml_backend_get_device(borrowed_gpu_backend_);
          const auto dev_type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
          if (dev == nullptr || (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-@@ -84,7 +163,7 @@ BackendManager::init_backends() {
+@@ -86,7 +165,7 @@ BackendManager::init_backends() {
          }
          gpu_backend = borrowed_gpu_backend_;
          GGMLF_LOG_INFO("Using borrowed GPU backend: %s\n", ggml_backend_name(gpu_backend));
@@ -117,7 +117,7 @@ index c57fad9..024e2fe 100644
          int idx = 0;
          for (int i = 0; i < dev_count; i++) {
              ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
-@@ -124,7 +203,7 @@ BackendManager::init_backends() {
+@@ -126,7 +205,7 @@ BackendManager::init_backends() {
  
      for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
          ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -127,10 +127,10 @@ index c57fad9..024e2fe 100644
              ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
              if (!backend) {
 diff --git a/src/runtime/ggml/nn.cpp b/src/runtime/ggml/nn.cpp
-index c407b14..41e33c2 100644
+index 3cced5d..ab6aac6 100644
 --- a/src/runtime/ggml/nn.cpp
 +++ b/src/runtime/ggml/nn.cpp
-@@ -185,7 +185,7 @@ ReLU::build_graph(
+@@ -208,7 +208,7 @@ ReLU::build_graph(
      Session* session, TensorBag input_tensors, TensorContainer* session_tensor_container) {
      auto input_tensor = input_tensors.get_tensor(0);
      ggml_bf_context bf_ctx = session_tensor_container->get_ctx_of_buffer_type(input_tensor.buft);
@@ -139,7 +139,7 @@ index c407b14..41e33c2 100644
      auto output_tensor_bag = TensorBag();
      output_tensor_bag.add_tensor(ggml_bf_tensor(relu_tensor, bf_ctx.buft));
      return output_tensor_bag;
-@@ -312,7 +312,7 @@ Linear::build_graph(
+@@ -338,7 +338,7 @@ Linear::build_graph(
                                      input_tensor.tensor->ne[2] * input_tensor.tensor->ne[3] > 1;
          output_tensor = fuse_bf16_bias
                              ? ggml_add(bf_ctx.ctx, matmul_ret, bias_tensor.tensor)
@@ -148,7 +148,7 @@ index c407b14..41e33c2 100644
      } else {
          output_tensor = matmul_ret;
      }
-@@ -405,9 +405,9 @@ BatchNorm1d::build_graph(
+@@ -431,9 +431,9 @@ BatchNorm1d::build_graph(
      auto eps = session->model_tensor_container->get_tensor_by_name(eps_name);
  
      auto p1 = ggml_sub(bf_ctx.ctx, input_tensor.tensor, running_mean.tensor);
@@ -162,10 +162,10 @@ index c407b14..41e33c2 100644
      output_tensors.add_tensor(ggml_bf_tensor(x, bf_ctx.buft));
      return output_tensors;
 diff --git a/src/runtime/ggml/runtime.h b/src/runtime/ggml/runtime.h
-index 308985e..0d28172 100644
+index f81390b..b8594d0 100644
 --- a/src/runtime/ggml/runtime.h
 +++ b/src/runtime/ggml/runtime.h
-@@ -192,6 +192,7 @@ class TensorBag {
+@@ -237,6 +237,7 @@ class TensorBag {
  };
  
  class Session;
@@ -173,8 +173,8 @@ index 308985e..0d28172 100644
  class TensorContainer;
  
  class Module {
-@@ -221,12 +222,36 @@ void keep_cuda_graphs_resident();
- void keep_skinny_q8_weights_separate();
+@@ -274,6 +275,12 @@ void keep_skinny_q8_weights_separate();
+ void load_dynamic_backends();
  
  struct Params {
 +    std::string backend_kind;  // empty preserves legacy selection
@@ -186,7 +186,8 @@ index 308985e..0d28172 100644
      bool use_gpu = false;
      int gpu_device_idx = 0;
      char* pe_bin_path = nullptr;
-     int n_threads = 4;  // CPU backend threads
+@@ -284,6 +291,24 @@ struct Params {
+     std::string gpu_fft = "dft";
  };
  
 +// In-place arithmetic aliases storage and can pin a fallback node to an
@@ -210,7 +211,7 @@ index 308985e..0d28172 100644
  // Owns ggml backend handles shared by one or more Sessions.
  class BackendManager {
     public:
-@@ -276,6 +301,11 @@ struct SharedNamedArena {
+@@ -333,6 +358,11 @@ struct SharedNamedArena {
      uint64_t* generation = nullptr;
  };
  
@@ -222,7 +223,7 @@ index 308985e..0d28172 100644
  class TensorContainer {
     public:
      // Arena sizes for metadata and buffer-type-specific graph contexts.
-@@ -286,6 +316,7 @@ class TensorContainer {
+@@ -343,6 +373,7 @@ class TensorContainer {
          std::map<ggml_backend_buffer_type_t, size_t> per_buft;
          // Leave unnamed intermediates to the scheduler's liveness allocator.
          bool sched_managed = false;
@@ -230,7 +231,7 @@ index 308985e..0d28172 100644
      };
  
      TensorContainer(buft_list_t buft_list, ArenaSizes sizes);
-@@ -301,9 +332,10 @@ class TensorContainer {
+@@ -358,9 +389,10 @@ class TensorContainer {
      size_t total_backend_buffer_bytes() const;
  
      void dump_largest_tensors(size_t top_n) const;
@@ -242,7 +243,7 @@ index 308985e..0d28172 100644
      void allocate_tensors_on_backend_buffers();
      void free_temp_ctx();
  
-@@ -313,6 +345,8 @@ class TensorContainer {
+@@ -370,6 +402,8 @@ class TensorContainer {
      // Non-null once allocate_tensors_on_backend_buffers() built a
      // zero-copy buffer for this buft.
      ggml_backend_buffer_t mmap_buffer_for(ggml_backend_buffer_type_t buft) const;
@@ -251,7 +252,7 @@ index 308985e..0d28172 100644
      ggml_bf_tensor get_tensor_by_name(const std::string& name);
      bool has_tensor_by_name(const std::string& name);
      void cache_tensor(std::string name, ggml_bf_tensor tensor);
-@@ -322,13 +356,13 @@ class TensorContainer {
+@@ -379,13 +413,13 @@ class TensorContainer {
      ggml_bf_tensor import_tensor(std::string name, ggml_tensor* tensor);
  
      // Declares tensors on the primary device's main buffer type.
@@ -269,7 +270,7 @@ index 308985e..0d28172 100644
  
     private:
      ArenaSizes sizes_;
-@@ -339,7 +373,7 @@ class TensorContainer {
+@@ -396,7 +430,7 @@ class TensorContainer {
      // built in get_ctx_of_buffer_type(). ctx_map below holds raw views
      // (the ggml_bf_context.ctx field) into these contexts.
      std::vector<ggml_context_ptr> owned_ctxs_;
@@ -278,7 +279,7 @@ index 308985e..0d28172 100644
      // Outlives backend_buffers (declared first) so mmap-backed buffers stay valid.
      std::shared_ptr<void> mmap_keepalive_;
      std::vector<ggml_backend_buffer_ptr> backend_buffers;
-@@ -347,9 +381,12 @@ class TensorContainer {
+@@ -404,9 +438,12 @@ class TensorContainer {
      // Non-owning, used only while allocating; see set_mmap_loader(). Null unless opted in.
      GGUFLoader* mmap_loader_ = nullptr;
      // Non-owning views into backend_buffers, keyed by buft; see mmap_buffer_for().
@@ -292,7 +293,7 @@ index 308985e..0d28172 100644
  };
  
  // Per-stream device storage for a Session's state tensors. The state must
-@@ -473,6 +510,8 @@ class Session {
+@@ -532,6 +569,8 @@ class Session {
  
     private:
      void init_schedule();
@@ -301,7 +302,7 @@ index 308985e..0d28172 100644
  
      WeightLoadHook weight_load_hook_;
  
-@@ -495,8 +534,13 @@ class Session {
+@@ -554,8 +593,13 @@ class Session {
          const std::function<TensorBag(Session*, TensorContainer*)>& define_input_tensors,
          const std::function<bool(Session*, TensorContainer*)>& set_input_data,
          const std::function<bool(Session*, TensorBag, TensorContainer*)>& return_output,
@@ -316,7 +317,7 @@ index 308985e..0d28172 100644
      BackendManager* backend_manager_;
      Module* root_module;
      buft_list_t buft_list;
-@@ -520,8 +564,15 @@ class Session {
+@@ -579,8 +623,15 @@ class Session {
          std::vector<uint8_t> sched_meta;  // backing for gf
          ggml_cgraph* gf;
          std::vector<NodeAssignment> schedule;
@@ -484,7 +485,7 @@ index 0000000..1d47cb5
 +}
 +} // namespace ggml_runtime
 diff --git a/src/runtime/ggml/session.cpp b/src/runtime/ggml/session.cpp
-index deac300..94b85a8 100644
+index cac8f93..688b2ba 100644
 --- a/src/runtime/ggml/session.cpp
 +++ b/src/runtime/ggml/session.cpp
 @@ -8,14 +8,223 @@
@@ -1163,10 +1164,10 @@ index deac300..94b85a8 100644
          if (t_log) {
              auto ms = [](auto a, auto b) {
                  return std::chrono::duration<double, std::milli>(b - a).count();
-@@ -998,6 +1432,7 @@ Session::run_impl(
-         }
-     }
-     catch (...) {
+@@ -1001,6 +1435,7 @@ Session::run_impl(
+         // A failed run can leave uploads, compute, or downloads in flight. Wait before
+         // releasing graph storage or returning to a caller that may free the host buffers.
+         for (ggml_backend_t backend : backends) ggml_backend_synchronize(backend);
 +        sched_guard.restore(); // restore edges before destroying a failed cache entry
          if (fresh) {
              auto lru_it = std::find(run_cache_lru_.begin(), run_cache_lru_.end(), key);
