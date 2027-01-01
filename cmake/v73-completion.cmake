@@ -1,5 +1,6 @@
 # Single-sequence completion uses common_batch_get_one, which requests only
-# the last token. Keep the full prompt microbatch and reserve one logits row.
+# the last token. Reserve two rows because common_init_from_params can double
+# n_seq_max for classifier-free guidance after it loads the model.
 # A single large tensor can exceed the backend's preferred chunk size.
 function(hexagon_adapt_completion)
     if(NOT TARGET llama-completion-impl OR NOT GGML_HEXAGON_HTP_ARCHS STREQUAL "v73")
@@ -15,7 +16,7 @@ function(hexagon_adapt_completion)
     endif()
     set(reserve [=[    if (!params.embedding && params.n_parallel == 1 &&
         params.n_outputs_max == 0 && params.n_outputs_max_per_seq == 1) {
-        params.n_outputs_max = 1;
+        params.n_outputs_max = 2;
     }]=])
     string(REPLACE "${anchor}" "${reserve}\n${anchor}" code "${code}")
     set(dst "${CMAKE_CURRENT_BINARY_DIR}/completion-adapted.cpp")

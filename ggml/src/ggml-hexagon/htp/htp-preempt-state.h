@@ -455,7 +455,7 @@ static inline void htp_preempt_handle_count_release(struct htp_preempt_handle_st
     }
 }
 
-// The main thread keeps serving its queue after such an error, the host decides when to give up.
+// Count all queue errors. A terminal peek failure also marks the session fatal.
 static inline void htp_preempt_handle_count_queue_error(struct htp_preempt_handle_state * s, uint32_t err) {
     if (!s) {
         return;

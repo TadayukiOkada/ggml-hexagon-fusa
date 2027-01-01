@@ -61,13 +61,14 @@ static bool run(ggml_backend_sched_t sched, ggml_backend_t htp, ggml_cgraph * gr
 // The normalized activation and QKV projection occupy adjacent allocations.
 // Freeing both before SSM_CONV can put the result part way into the QKV input.
 // Use a real scheduler allocation here, including the other live projections.
-static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts, int tokens) {
+static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts, int tokens,
+                            ggml_backend_sched_t reuse = nullptr, int seqs = 1, bool reserve = false) {
     constexpr int width = 1024, channels = 6144;
     ggml_init_params ip = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     auto * cw = ggml_init(ip);
     auto * ctx = ggml_init(ip);
     auto * x = ggml_new_tensor_2d(cw, GGML_TYPE_F32, width, tokens);
-    auto * state = ggml_new_tensor_3d(cw, GGML_TYPE_F32, 3, channels, 1);
+    auto * state = ggml_new_tensor_3d(cw, GGML_TYPE_F32, 3, channels, seqs);
     auto * kernel = ggml_new_tensor_2d(cw, GGML_TYPE_F32, 4, channels);
     auto * norm = ggml_rms_norm(ctx, x, 1e-6f);
     auto projection = [&](int rows) {
@@ -77,7 +78,7 @@ static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_op
     auto * alpha = projection(16);
     auto * beta = projection(16);
     auto * gate = projection(2048);
-    auto * qkv3 = ggml_reshape_3d(ctx, qkv, channels, tokens, 1);
+    auto * qkv3 = ggml_reshape_3d(ctx, qkv, channels, tokens / seqs, seqs);
     auto * cat = ggml_concat(ctx, state, ggml_transpose(ctx, qkv3), 0);
     auto * conv = ggml_ssm_conv(ctx, cat, kernel);
     auto * graph = ggml_new_graph(ctx);
@@ -89,6 +90,15 @@ static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_op
     GGML_ASSERT(weights);
     ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_clear(weights, 0);
+    if (reuse) {
+        const bool ok = reserve ? ggml_backend_sched_reserve(reuse, graph) :
+            ggml_backend_sched_alloc_graph(reuse, graph) && ggml_backend_sched_get_tensor_backend(reuse, conv) == htp;
+        ggml_backend_sched_reset(reuse);
+        ggml_backend_buffer_free(weights);
+        ggml_free(ctx);
+        ggml_free(cw);
+        return ok;
+    }
     boundary b {conv};
     auto sched = make_scheduler(htp, cpu, false, b);
     opts.cap->clear();
@@ -105,6 +115,25 @@ static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_op
     ggml_free(ctx);
     ggml_free(cw);
     return pass;
+}
+
+// Keep total token count fixed. Switching slots alone should not force a sync and re-reserve.
+static bool check_ssm_slots(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
+    boundary b {nullptr};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    bool ok = check_ssm_alloc(htp, cpu, opts, 512, sched, 2, true);
+    unsigned replans = 0;
+    ggml_backend_sched_set_realloc_callback(sched, [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) {
+        ++*static_cast<unsigned *>(data);
+    }, &replans);
+    for (int seqs : {2, 1, 2, 1}) {
+        ok = ok && check_ssm_alloc(htp, cpu, opts, 512, sched, seqs);
+    }
+    ggml_backend_sched_free(sched);
+    if (!ok || replans) {
+        std::fprintf(stderr, "SSM slot switch: allocated=%d replans=%u\n", ok, replans);
+    }
+    return ok && !replans;
 }
 
 static void fill(ggml_tensor * t, float value) {
@@ -608,7 +637,8 @@ int main(int argc, char ** argv) {
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
     if (htp && cpu && ssm_alloc) {
-        rc = check_ssm_alloc(htp, cpu, opts, 1) && check_ssm_alloc(htp, cpu, opts, 512) ? 0 : 1;
+        rc = check_ssm_alloc(htp, cpu, opts, 1) && check_ssm_alloc(htp, cpu, opts, 512) &&
+             check_ssm_slots(htp, cpu, opts) ? 0 : 1;
     } else if (htp && cpu) {
         rc = 0;
         static constexpr move_path move_paths[] = {

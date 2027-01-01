@@ -188,6 +188,10 @@ static inline bool htp_queue_is_timeout(int err) {
     return err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT;
 }
 
+static inline bool htp_queue_permanent_error(int err) {
+    return err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM;
+}
+
 static inline bool htp_batch_stopping(struct htp_context * ctx) {
     return atomic_load(&ctx->killed) || atomic_load_explicit(&ctx->preempt.stop_req, memory_order_acquire) != 0u;
 }
@@ -402,6 +406,11 @@ static void htp_batch_serve_failed(struct htp_context * ctx) {
             htp_batch_answer_pending(ctx);
         } else if (!htp_queue_is_timeout(err)) {
             htp_batch_queue_error(ctx, err);
+            // Drain requests if the queue recovered. A permanently unusable queue
+            // cannot be drained. The host can already see the fatal state via stats.
+            if (htp_queue_permanent_error(err)) {
+                break;
+            }
             qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
         }
     }

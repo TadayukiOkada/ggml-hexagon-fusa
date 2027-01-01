@@ -21,9 +21,10 @@
 set -uo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
-out=${1:?usage: $0 <out dir> [--only fusa,all,svcpu,offline] [--tests ON|OFF]}
+only=fusa,all,svcpu,host,sim,offline
+out=${1:?usage: $0 <out dir> [--only $only] [--tests ON|OFF]}
 shift
-only=fusa,all,svcpu,offline tests=ON
+tests=ON
 while [ $# -gt 0 ]; do
     case $1 in
         --only) only=${2:?}; shift ;;
@@ -60,6 +61,11 @@ step() { # name command...: run unless an earlier step failed, log, record
     fi
 }
 want() { [[ ",$only," == *",$1,"* ]]; }
+cc_json="$out/build-fusa/ggml/src/ggml-hexagon/htp-v73-prefix/src/htp-v73-build/compile_commands.json"
+if want sim && ! want fusa && [ ! -f "$cc_json" ]; then
+    echo "release-build: sim requires compile_commands.json under build-fusa. Use --only fusa,sim first." >&2
+    exit 2
+fi
 sums() { (cd "$1" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS); }
 
 {
@@ -123,7 +129,6 @@ if want host; then
 fi
 
 if want sim; then
-    cc_json="$out/build-fusa/ggml/src/ggml-hexagon/htp-v73-prefix/src/htp-v73-build/compile_commands.json"
     rm -rf "$out/sim"
     for mode in f32 tanh-f16 rope-powers gdn-out fa-mask q8-fwht q4-hmx ssm-silu; do
         step "sim-$mode" python3 tests/htp/run-scale-sim.py \

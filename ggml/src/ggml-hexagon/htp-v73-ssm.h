@@ -19,7 +19,7 @@ static inline void htp_v73_ssm_alloc_deps(ggml_cgraph * graph, ggml_backend_grap
 
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * conv = graph->nodes[i];
-        if (conv->op != GGML_OP_SSM_CONV || conv->ne[1] <= 0 || conv->ne[2] != 1) {
+        if (conv->op != GGML_OP_SSM_CONV || conv->ne[1] <= 0 || conv->ne[2] <= 0) {
             continue;
         }
         const ggml_tensor * cat = conv->src[0];
@@ -28,8 +28,19 @@ static inline void htp_v73_ssm_alloc_deps(ggml_cgraph * graph, ggml_backend_grap
             continue;
         }
         const ggml_tensor * qkv = cat->src[1]->view_src;
-        if (!qkv || qkv->op != GGML_OP_MUL_MAT || !ggml_are_same_shape(qkv, conv) ||
-            !ggml_are_same_stride(qkv, conv) || qkv->type != conv->type) {
+        if (!qkv || qkv->op != GGML_OP_MUL_MAT || qkv->type != conv->type) {
+            continue;
+        }
+        // Multi-sequence reserve uses a flat projection followed by a reshape.
+        // Keep the same dependency as decode only for this contiguous layout.
+        if (conv->ne[2] == 1) {
+            if (!ggml_are_same_shape(qkv, conv) || !ggml_are_same_stride(qkv, conv)) {
+                continue;
+            }
+        } else if (!ggml_is_matrix(qkv) || !ggml_is_3d(conv) ||
+                   qkv->ne[0] != conv->ne[0] || qkv->ne[1] != ggml_nrows(conv) ||
+                   !ggml_is_contiguous(qkv) || !ggml_is_contiguous(conv) ||
+                   ggml_nbytes(qkv) != ggml_nbytes(conv)) {
             continue;
         }
         ggml_tensor * input = qkv->src[1];

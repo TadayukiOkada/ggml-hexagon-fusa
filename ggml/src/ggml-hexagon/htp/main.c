@@ -2191,16 +2191,18 @@ static void htp_main_thread(void * context) {
             if (err == 0) {
                 n_err = 0;
                 process_ops(ctx);
-            } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
-                // The timed wait sometimes returns QuRT's own timeout code instead of AEE_EEXPIRED
-                // (seen on v73 while another process used the same CDSP)
+            } else if (htp_queue_is_timeout(err)) {
+                n_err = 0;
                 continue;
             } else {
                 ++n_err;
                 ctx->diag.peek_errors++;
                 ctx->diag.peek_err = (uint32_t) err;
                 htp_preempt_handle_count_queue_error(ctx->preempt.hstate, (uint32_t) err);
-                if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
+                if (htp_queue_permanent_error(err) || n_err > 1000) {
+                    // fork: notify the host even if the queue cannot carry an error response.
+                    htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_QUEUE, (uint32_t) err,
+                                              HTP_PREEMPT_REASON_PEEK_FAILED);
                     FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
                     break;
                 }

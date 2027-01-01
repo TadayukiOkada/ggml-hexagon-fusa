@@ -55,8 +55,15 @@ int main() {
 struct ggml_hexagon_session { size_t budget; };
 const char * htp_session_name(const ggml_hexagon_session *) { return "HTP0"; }
 uint32_t htp_session_n_hvx(const ggml_hexagon_session *) { return 4; }
-htp_op_code htp_op_remap(const ggml_tensor *) { return HTP_OP_MUL_MAT; }
-bool htp_kparams_solve(const ggml_hexagon_session *, htp_opnode &) { std::abort(); }
+htp_op_code htp_op_remap(const ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT_ID ? HTP_OP_MUL_MAT_ID : HTP_OP_MUL_MAT;
+}
+static int expert_kernel;
+bool htp_kparams_solve(const ggml_hexagon_session *, htp_opnode & node) {
+    assert(node.opcode == HTP_OP_MUL_MAT_ID);
+    node.kparams<htp_mm_kernel_params>()->kernel_type = expert_kernel;
+    return true;
+}
 bool htp_kparams_solve(const ggml_hexagon_session *, const ggml_tensor *, htp_mm_kernel_params *) { std::abort(); }
 bool htp_kparams_solve_upscale(const ggml_hexagon_session *, const ggml_tensor *, const ggml_tensor *, htp_upscale_kernel_params *) { std::abort(); }
 double htp_upscale_chunk_ms(const htp_upscale_kernel_params *, const ggml_tensor *, const ggml_tensor *) { std::abort(); }
@@ -122,6 +129,7 @@ int main() {
     assert(!htp_mm_nx_conflicts(prev, cur_ok));
 
     // 2) F8_E4M3 HVX-tiled op-budget rate (35 GFLOP/s)
+    opt_op_budget_ms = 25.0;
     ggml_hexagon_session sess{ 8u * 1024u * 1024u };
     ggml_tensor a   = make_tensor(GGML_TYPE_F8_E4M3, 2048, 640, 3, 1, buf);
     ggml_tensor b   = make_tensor(GGML_TYPE_F32,     2048, 512, 3, 1, buf);
@@ -138,9 +146,35 @@ int main() {
     // Also rejects a 1.0 GFLOP shape (est 28.6 ms > 25 ms) that the old 80 GFLOP/s rate (12.5 ms) allowed.
     a.ne[1] = 160; dst.ne[0] = 160;
     assert(!htp_mul_mat_within_budget(&sess, &dst, &mm));
+    a.ne[1] = 128; dst.ne[0] = 128;
+    assert(htp_mul_mat_within_budget(&sess, &dst, &mm));
     // Placeholder weight query (src0->data == nullptr) stays allowed for weight placement.
     a.data = nullptr;
     assert(htp_mul_mat_within_budget(&sess, &dst, &mm));
+
+    // Expert rows are counted from ids, including broadcast activations.
+    auto expert_w = make_tensor(GGML_TYPE_F8_E4M3, 256, 5121, 4, 1, buf);
+    auto expert_x = make_tensor(GGML_TYPE_F32, 256, 1, 128, 1, buf);
+    auto expert_ids = make_tensor(GGML_TYPE_I32, 4, 128, 1, 1, buf);
+    auto expert_scale = make_tensor(GGML_TYPE_F32, 4, 1, 1, 1, buf);
+    auto expert = make_tensor(GGML_TYPE_F32, 5121, 4, 128, 1, buf);
+    expert.op = GGML_OP_MUL_MAT_ID;
+    expert.src[0] = &expert_w;
+    expert.src[1] = &expert_x;
+    expert.src[2] = &expert_ids;
+    expert.src[3] = &expert_scale;
+    for (int kernel : { HTP_MM_KERNEL_HVX_QUANT_ROW, HTP_MM_KERNEL_HVX_QUANT_BLOCK }) {
+        expert_kernel = kernel;
+        assert(!htp_mul_mat_id_within_budget(&sess, &expert)); // 38.36 ms
+        expert_ids.ne[1] = expert_x.ne[2] = expert.ne[2] = 64;
+        assert(htp_mul_mat_id_within_budget(&sess, &expert));  // 19.18 ms
+        expert_ids.ne[1] = expert_x.ne[2] = expert.ne[2] = 128;
+        expert_w.type = GGML_TYPE_F16;
+        assert(htp_mul_mat_id_within_budget(&sess, &expert));  // 16.78 ms
+        expert_w.type = GGML_TYPE_F8_E4M3;
+    }
+    expert_w.data = nullptr;
+    assert(htp_mul_mat_id_within_budget(&sess, &expert));
 
     // 3) htp_fusion_build_graph_uses: prune dead empty nodes (build_rs 0-row extra-state copy)
     //    while preserving cross-split consumers and output-flagged empty nodes.

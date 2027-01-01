@@ -13,7 +13,13 @@ struct Params {
     bool embedding;
     int n_parallel, n_outputs_max, n_outputs_max_per_seq, n_ubatch;
 };
-static Params common_init_from_params(Params p) { return p; }
+static bool guidance = false;
+static Params common_init_from_params(Params p) {
+    // Model metadata is available only after the adapter sets the output limit.
+    if (guidance) p.n_parallel *= 2;
+    if (p.n_outputs_max && p.n_outputs_max < p.n_parallel) p.n_outputs_max = -1;
+    return p;
+}
 static Params init(Params params) {
     auto llama_init = common_init_from_params(params);
     return llama_init;
@@ -25,6 +31,9 @@ int main() {
     if (init({false, 2, 0, 1, 512}).n_outputs_max != 0) return 3;
     if (init({false, 1, 8, 1, 512}).n_outputs_max != 8) return 4;
     if (init({false, 1, 0, 4, 512}).n_outputs_max != 0) return 5;
+    guidance = true;
+    auto cfg = init({false, 1, 0, 1, 512});
+    if (cfg.n_parallel != 2 || cfg.n_outputs_max != EXPECTED || cfg.n_ubatch != 512) return 6;
 }
 """
 
@@ -46,9 +55,9 @@ target_compile_definitions(llama-completion-impl PRIVATE EXPECTED=${EXPECTED})
 include("${ADAPTER}")
 hexagon_adapt_completion()
 """)
-            for arch, expected in [("v73", 1), ("v79", 0)]:
+            for arch, expected in [("v73", 2), ("v79", 0), ("v73;v79", 0)]:
                 with self.subTest(arch=arch):
-                    build = root / arch
+                    build = root / arch.replace(";", "-")
                     subprocess.run(["cmake", "-S", root, "-B", build,
                                     f"-DADAPTER={ROOT}/cmake/v73-completion.cmake",
                                     f"-DGGML_HEXAGON_HTP_ARCHS={arch}", f"-DEXPECTED={expected}"],

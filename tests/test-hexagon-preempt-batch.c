@@ -152,7 +152,34 @@ static void check_batch(unsigned flags, int acquire_rc, uint32_t expected_error)
     }
 }
 
+static void check_pending(bool held, bool stop, bool callback, bool release_error) {
+    struct mock_queue queue = {0};
+    struct htp_context ctx = { .hmx_queue = &queue, .release_rc = release_error ? AEE_EFAILED : 0 };
+    struct htp_buf_desc buf = { .fd = 7 };
+    uint64_t ticks = 0;
+    atomic_store(&ctx.preempt.vtcm_held, held);
+    const struct htp_batch_acquisition early = htp_batch_preacquire(&ctx, &buf, 1, &ticks);
+    CHECK(early.attempted == !held);
+    atomic_store(&ctx.preempt.stop_req, stop);
+    atomic_store(&ctx.vtcm_needs_release, callback);
+    htp_batch_prep_bufs(&ctx, &buf, 1);
+    htp_batch_begin(&ctx, &ticks, early);
+
+    const uint32_t err = release_error ? AEE_EBADSTATE : stop ? AEE_EINTERRUPTED : 0;
+    CHECK(ctx.preempt.batch_err == err && htp_preempt_hmx_get_error(&queue.hmx) == err);
+    CHECK(ctx.acquires == 1 && ctx.releases == (unsigned) stop);
+    CHECK(ctx.yields == (unsigned) (callback && !stop));
+    CHECK(htp_vtcm_held(&ctx) == (!stop || release_error));
+    CHECK(atomic_load(&ctx.preempt.vtcm_uncertain) == (unsigned) release_error);
+}
+
 void test_preempt_batch_start(void) {
+    for (int held = 0; held <= 1; ++held) {
+        check_pending(held, false, true, false);
+        check_pending(held, true, false, false);
+        check_pending(held, true, true, false);
+        check_pending(held, true, true, true);
+    }
     // All combinations of held, forced, failed, empty and partial mapping.
     for (unsigned mode = 0; mode < NEW_FD; ++mode) {
         check_batch(mode, AEE_SUCCESS, mode & SESSION_FAILED ? AEE_EBADSTATE : AEE_SUCCESS);

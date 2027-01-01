@@ -104,6 +104,11 @@ static void htp_batch_begin(struct htp_context * ctx, uint64_t * start_ticks, st
     if (rc == AEE_SUCCESS && atomic_load_explicit(&rt->fatal, memory_order_acquire) != 0u) {
         rc = AEE_EBADSTATE;  // still held after a failed release
     }
+    // Stop can arrive after an early acquire or while carrying a hold across
+    // batches. Both queues are suspended, so release without reacquiring.
+    if (rc == AEE_SUCCESS && atomic_load_explicit(&rt->stop_req, memory_order_acquire) != 0u) {
+        rc = htp_vtcm_held(ctx) && vtcm_release(ctx) != AEE_SUCCESS ? AEE_EBADSTATE : AEE_EINTERRUPTED;
+    }
     if (rc != AEE_SUCCESS) {
         rt->batch_err = (uint32_t) rc;
         if (ctx->hmx_queue) {
@@ -114,7 +119,7 @@ static void htp_batch_begin(struct htp_context * ctx, uint64_t * start_ticks, st
 #if defined(HTP_YIELD_BETWEEN_OPS) && __HVX_ARCH__ == 73
     // A release request may have arrived during the cache sync. Both queues are
     // still suspended. A failed yield sets batch_err and disables HMX before wakeup.
-    if (early.attempted && rc == AEE_SUCCESS && atomic_load(&ctx->vtcm_needs_release)) {
+    if (rc == AEE_SUCCESS && !rt->forced && atomic_load(&ctx->vtcm_needs_release) && htp_vtcm_held(ctx)) {
         htp_vtcm_yield_impl(ctx, false);
     }
 #endif
