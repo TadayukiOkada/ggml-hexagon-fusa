@@ -205,10 +205,11 @@ so recurrent rollback graphs stay in a single HTP batch instead of splitting to 
 - Keep the ASR patches on the exported tree. Use the configured llama.cpp
   source for its license and link the Hexagon loader against the platform's
   dynamic loading library even with `GGML_BACKEND_DL=OFF`.
-- In the v0.4.0 frontend selector, honor the Hexagon CPU policy alongside
-  upstream's `fe_backend`. Exercise all four combinations with
-  `hexagon-asr-frontend`. Keep scheduler restoration on the failure path
-  after synchronizing outstanding work and before cache eviction.
+- Validate upstream's `fe_backend` before applying the Hexagon CPU default.
+  Run `hexagon-asr-frontend` for all 12 combinations of the frontend policy
+  (unset, `cpu`, `backend`) and `fe_backend` (`gpu`, `cpu`, empty, invalid).
+- On failure, restore the scheduler after synchronizing outstanding work
+  and before cache eviction.
 - Read the cpp-httplib gitlink from the same NeMo commit that is exported.
   Check HTTP and WebSocket recognition as well as CLI-only builds after
   moving the pin. Run `test_backend_storage` on the target and compare
