@@ -1,8 +1,8 @@
 diff --git a/server/http/http_server.cpp b/server/http/http_server.cpp
-index 810dea2..f81428f 100644
+index ca2b3fe..d642fdc 100644
 --- a/server/http/http_server.cpp
 +++ b/server/http/http_server.cpp
-@@ -379,6 +379,7 @@ class TtsPreemptionLease {
+@@ -382,6 +382,7 @@ class TtsPreemptionLease {
  };
  
  struct Server::Impl {
@@ -10,7 +10,7 @@ index 810dea2..f81428f 100644
      EngineRegistry& models;
      ServerConfig config;
      std::unique_ptr<httplib::Server> server;
-@@ -702,6 +703,8 @@ struct Server::Impl {
+@@ -724,6 +725,8 @@ struct Server::Impl {
                      form_value(request, "speech_contexts"), options.speech_contexts);
                  // A client that disconnects drops its request (speech-LLM backends).
                  options.cancelled = [&request] { return request.is_connection_closed(); };
@@ -19,7 +19,7 @@ index 810dea2..f81428f 100644
                  auto recognizer = this->models.asr();
                  if (refuse_unknown_model(
                          request, response,
-@@ -1131,6 +1134,12 @@ struct Server::Impl {
+@@ -1203,6 +1206,12 @@ struct Server::Impl {
                      return;
                  }
              }
@@ -32,7 +32,7 @@ index 810dea2..f81428f 100644
              auto recognizer = this->models.asr();
              auto send_error = [&](const RequestError& error) {
                  Value response(Value::Object{});
-@@ -1158,6 +1167,7 @@ struct Server::Impl {
+@@ -1230,6 +1239,7 @@ struct Server::Impl {
              std::unique_ptr<asr::RecognitionStream> stream;
              std::string partial_transcript;
              size_t audio_bytes = 0;
@@ -40,7 +40,7 @@ index 810dea2..f81428f 100644
              auto ensure_stream = [&] {
                  if (!stream)
                      stream = recognizer->streaming_recognize(
-@@ -1187,6 +1197,11 @@ struct Server::Impl {
+@@ -1259,6 +1269,11 @@ struct Server::Impl {
                                           : alternative.transcript;
                      partial_transcript = alternative.transcript;
                  }

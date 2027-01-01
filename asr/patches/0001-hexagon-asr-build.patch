@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index dce0d91..6d7d75d 100644
+index 18ae38b..ce632d1 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -202,6 +202,13 @@ option(NEMO_SPEECH_CUBLAS_SHIM     "Build the in-tree drop-in cuBLAS shim (nativ
@@ -16,16 +16,34 @@ index dce0d91..6d7d75d 100644
  if(NEMO_SPEECH_BUILD_S2S AND NOT NEMO_SPEECH_GGML_PATCHED AND NOT NEMO_SPEECH_LLAMA_CPP_SOURCE_DIR)
      # EarTTS stores its Gemma 3 attention scale in GGUF metadata that stock
      # llama.cpp ignores, which would silently change the model's output.
+@@ -459,7 +466,7 @@ if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
+             RENAME LICENSE)
+     endforeach()
+ endif()
+-install(FILES llama.cpp/LICENSE
++install(FILES "${NEMO_SPEECH_LLAMA_CPP_DIR}/LICENSE"
+     DESTINATION "${NEMO_SPEECH_THIRD_PARTY_LICENSE_DIR}/ggml")
+ # miniaudio (dr_flac / dr_mp3) is compiled into every build (audio_ingest).
+ install(FILES third_party/miniaudio/LICENSE
+@@ -474,7 +481,7 @@ if(NEMO_SPEECH_BUILD_HTTP)
+         DESTINATION "${NEMO_SPEECH_THIRD_PARTY_LICENSE_DIR}/cpp-httplib")
+ endif()
+ if(NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_S2S OR NEMO_SPEECH_BUILD_SPEECHLM)
+-    install(FILES llama.cpp/LICENSE
++    install(FILES "${NEMO_SPEECH_LLAMA_CPP_DIR}/LICENSE"
+         DESTINATION "${NEMO_SPEECH_THIRD_PARTY_LICENSE_DIR}/llama.cpp")
+ endif()
+ if(NEMO_SPEECH_BUILD_GRPC)
 diff --git a/src/runtime/ggml/CMakeLists.txt b/src/runtime/ggml/CMakeLists.txt
-index 24ceadf..6cf0613 100644
+index c575ea0..3636886 100644
 --- a/src/runtime/ggml/CMakeLists.txt
 +++ b/src/runtime/ggml/CMakeLists.txt
-@@ -36,7 +36,7 @@ target_include_directories(nemo_speech_runtime_ggml PRIVATE
-     ${NEMO_SPEECH_LLAMA_CPP_DIR}/include
- )
+@@ -33,6 +33,6 @@ target_include_directories(nemo_speech_runtime_ggml PRIVATE
  
--target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES})
-+target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES} ${CMAKE_DL_LIBS})
- 
- # Consumers use the patched operations only when patches/ was applied; runtime.h
- # derives NEMO_SPEECH_CUDA_FAST_PATHS from this and GGML_USE_CUDA.
+ target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES} nemo_speech_cuda_kernels)
+-# load_dynamic_backends() finds its own library with dladdr in GGML_BACKEND_DL builds.
+-if(GGML_BACKEND_DL)
++# Both load_dynamic_backends() and the Hexagon ASR loader use dladdr.
++if(GGML_BACKEND_DL OR NEMO_SPEECH_HEXAGON_ASR)
+     target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${CMAKE_DL_LIBS})
+ endif()

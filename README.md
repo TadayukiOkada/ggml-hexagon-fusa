@@ -490,7 +490,7 @@ an F16 cache on Wikitext-2, context 4096, 4 chunks; `llama-bench` pp512 at depth
 ## Speech recognition
 
 `GGML_HEXAGON_ASR=ON` (the `arm64-oe-linux-v73-fusa-asr` preset) also builds
-[NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) streaming speech
+[NeMo-Speech.cpp v0.4.0](https://github.com/NVIDIA/NeMo-Speech.cpp/tree/v0.4.0) streaming speech
 recognition with its encoder on the HTP. NeMo-Speech.cpp is a pinned, unmodified
 submodule like llama.cpp: configure exports it into the build directory and
 applies `asr/patches/*.patch`.
@@ -500,14 +500,28 @@ applies `asr/patches/*.patch`.
 | `0001-hexagon-asr-build` | `NEMO_SPEECH_HEXAGON_ASR` uses shared ggml libraries from the pinned llama.cpp with the same dispatcher checks and no in-tree Hexagon backend |
 | `0002-runtime-hexagon-backend` | loads `libggml-hexagon.so` explicitly (`--backend hexagon`, `--backend-lib`), per-role tensor storage (upstream's zero-copy mmap binding only for static weights, on buffer types that accept host memory, so not on the HTP), explicit CPU placement of named nodes, tensors bound outside the graph allocator kept valid across buffer resets (`ggml_backend_buffer_metadata_epoch`), and an optional schedule trace (`NEMO_SPEECH_SCHEDULE_TRACE`) with each node's backend and `ggml_backend_hexagon_support_reason` |
 | `0003-asr-backend-placement` | CLI and C API options for the backend, front end, position encoding and decoder placement |
-| `0004-asr-backend-tests` | `test_backend_storage` (storage roles, partial quantized uploads, graph reuse, support reasons) and an RNNT stage replay test |
+| `0004-asr-backend-tests` | `test_backend_storage` (storage roles, partial quantized uploads, graph reuse, support reasons), an RNNT stage replay test and a frontend selection test |
 | `0005-asr-http-demo` | admission control and revision metadata for the optional HTTP/WebSocket server |
 
 NeMo is built as a separate CMake project with its own shared ggml (CPU backend
 linked in) from the same llama.cpp submodule, and SentencePiece is built from
 source at the commit NeMo pins, unless `GGML_HEXAGON_ASR_SENTENCEPIECE_LIB` and
 `GGML_HEXAGON_ASR_SENTENCEPIECE_INCLUDE_DIR` name a static library for the target
-(the build otherwise needs network access).
+(the build otherwise needs network access). With `GGML_HEXAGON_ASR_HTTP=ON`,
+the build also fetches the cpp-httplib revision pinned by NeMo.
+
+On Hexagon, log-mel extraction defaults to the CPU. To select HTP log-mel,
+pass `--frontend backend` to `nemo-speech transcribe` and leave
+`--fe-backend` at its default (`gpu`). Setting `--fe-backend gpu` alone
+keeps the Hexagon CPU default. Either `--frontend cpu` or `--fe-backend cpu`
+forces CPU extraction. Invalid `--fe-backend` values are rejected even when
+the frontend runs on the CPU.
+
+On native Linux, configure the [stub build](#testing) with
+`-DGGML_HEXAGON_HTP_ARCHS=v73` and `-DGGML_HEXAGON_ASR=ON`, build the
+`asr` target and run `ctest --test-dir <build> -R '^hexagon-asr-frontend$'`.
+This test checks the log-mel selector directly, including the Hexagon
+default and invalid settings. It skips CLI parsing and graph execution.
 
 ```sh
 cmake --preset arm64-oe-linux-v73-fusa-asr -B build

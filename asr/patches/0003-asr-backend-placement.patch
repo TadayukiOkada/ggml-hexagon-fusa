@@ -1,5 +1,5 @@
 diff --git a/app/transcribe.cpp b/app/transcribe.cpp
-index eef82c5..510ac46 100644
+index 0a183ce..53cc6e0 100644
 --- a/app/transcribe.cpp
 +++ b/app/transcribe.cpp
 @@ -147,7 +147,16 @@ parse_options(int argc, char** argv) {
@@ -20,17 +20,18 @@ index eef82c5..510ac46 100644
              o.gpu = parse_device(required_value(i, argc, argv, arg), arg);
              o.device_set = true;
          } else if (arg == "--gpu") {
-@@ -629,7 +638,8 @@ print_transcribe_help(const char* program) {
-         "  -l, --language CODE       Language code (SALM: language hint)\n"
-         "  --instruction TEXT        Speech-LLM: instruction sent with the audio instead of\n"
+@@ -633,6 +642,10 @@ print_transcribe_help(const char* program) {
          "                            the default prompt, used as written\n"
--        "  --device, --backend DEVICE\n"
-+        "  --backend cpu|hexagon; --device HTP0; --backend-lib PATH\n"
-+        "  --frontend cpu|backend (legacy device names remain supported)\n"
+         "  --device, --backend DEVICE\n"
          "                            auto, cpu, cuda[:N], metal, or vulkan[:N]\n"
++        "  --backend hexagon         Use --device HTP0 or HTP1 and --backend-lib PATH\n"
++        "  --frontend cpu|backend    Log-mel placement (Hexagon defaults to cpu)\n"
++        "  --fe-backend gpu|cpu      cpu forces CPU extraction. With gpu (default),\n"
++        "                            HTP log-mel requires --frontend backend.\n"
          "  -c, --concurrency N       Concurrent utterances; one shared model\n"
          "  -f, --format FORMAT       text, json, srt, or vtt (default: text)\n"
-@@ -732,6 +742,7 @@ command_transcribe(int argc, char** argv) {
+         "  -o, --output PATH         Output path for one input\n"
+@@ -734,6 +747,7 @@ command_transcribe(int argc, char** argv) {
  
          asr::RecognizerConfig config = options.engine;
          config.log_status = !cli_quiet() && !cli_json();
@@ -39,7 +40,7 @@ index eef82c5..510ac46 100644
              config.backend.gpu = options.gpu;
          // SALM without an LLM path reaches the backend's own error instead of resolving (and
 diff --git a/include/nemo_speech/asr.h b/include/nemo_speech/asr.h
-index 977be39..3fc9d37 100644
+index 521bc1c..a78c672 100644
 --- a/include/nemo_speech/asr.h
 +++ b/include/nemo_speech/asr.h
 @@ -63,6 +63,13 @@ typedef enum nemo_speech_asr_decoder_kind {
@@ -50,14 +51,14 @@ index 977be39..3fc9d37 100644
 +    const char* device;
 +    const char* library_path;
 +    int32_t threads;  // 0 = default
-+    const char* frontend;  // NULL/empty = legacy; cpu or backend
++    const char* frontend;  // cpu or backend (NULL/empty defaults to cpu on Hexagon)
 +    const char* decoder_backend; // NULL/empty/backend = main backend; cpu = RNNT group
 +    const char* position_backend; // NULL/empty/backend = main; cpu = cached position projections
  } nemo_speech_asr_backend_config;
  
  typedef struct nemo_speech_asr_model_config {
 diff --git a/src/asr/c_api.cpp b/src/asr/c_api.cpp
-index 83cc258..506fa99 100644
+index 0c5fefa..9b52f4a 100644
 --- a/src/asr/c_api.cpp
 +++ b/src/asr/c_api.cpp
 @@ -72,6 +72,13 @@ to_config(const nemo_speech_asr_recognizer_config* c) {
@@ -146,16 +147,17 @@ index dc49f03..7f8050f 100644
          first = last;
      }
 diff --git a/src/asr/encoder/fastconformer.cpp b/src/asr/encoder/fastconformer.cpp
-index 2906397..2310873 100644
+index 07e2d70..6dfed36 100644
 --- a/src/asr/encoder/fastconformer.cpp
 +++ b/src/asr/encoder/fastconformer.cpp
-@@ -10,10 +10,19 @@ using namespace nemo_speech::asr;
+@@ -10,11 +10,20 @@ using namespace nemo_speech::asr;
  
  
  #include <cmath>
 +#include <cstdlib>
  #include <cstring>
  
+ #include "custom_ops.h"
  #include "runtime.h"
  
 +// Optional boundary labels for bounded scheduler-node diagnostics. They add
@@ -169,7 +171,7 @@ index 2906397..2310873 100644
  // CUDA implements asymmetric left padding directly. Other builds retain the
  // pad+roll formulation because Metal's PAD kernel rejects nonzero left pads.
  // Keeping that compatibility choice at graph construction time avoids paying
-@@ -149,6 +158,7 @@ SubSampling::build_graph(
+@@ -154,6 +163,7 @@ SubSampling::build_graph(
          auto in_t = input_tensors.get_tensor(0);
          auto bf_ctx_in = session_tensor_container->get_ctx_of_buffer_type(in_t.buft);
          ggml_runtime::TensorBag bag = input_tensors;
@@ -177,7 +179,7 @@ index 2906397..2310873 100644
          for (auto* m : conv_->modules) {
              // Heuristic: pre-pad before stride-2 layers (Conv2D layer 0 and
              // each Conv2DDW). 1x1 Conv2D / ReLU pass through untouched.
-@@ -162,6 +172,9 @@ SubSampling::build_graph(
+@@ -167,6 +177,9 @@ SubSampling::build_graph(
                  bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(padded, t.buft));
              }
              bag = m->build_graph(session, bag, session_tensor_container);
@@ -187,7 +189,7 @@ index 2906397..2310873 100644
          }
          conv_output = bag;
          (void)bf_ctx_in;
-@@ -174,6 +187,7 @@ SubSampling::build_graph(
+@@ -255,6 +268,7 @@ SubSampling::project(
      // transpose (0,2,1,3): (W, C, H, B), then view as (C*H, W, B) = (in, T, B).
      auto transpose_1_2 = ggml_permute(buft_ctx.ctx, conv_ret_tensor.tensor, 0, 2, 1, 3);
      auto cont_tensor = ggml_cont(buft_ctx.ctx, transpose_1_2);
@@ -195,7 +197,7 @@ index 2906397..2310873 100644
      auto reshape_tensor = ggml_reshape_4d(
          buft_ctx.ctx, cont_tensor, cont_tensor->ne[0] * cont_tensor->ne[1], cont_tensor->ne[2],
          cont_tensor->ne[3], 1);
-@@ -192,6 +206,7 @@ SubSampling::build_graph(
+@@ -273,6 +287,7 @@ SubSampling::project(
              buft_ctx.ctx, ggml_cast(buft_ctx.ctx, value.tensor, GGML_TYPE_BF16), GGML_TYPE_F32);
          projected.set_first_tensor(ggml_runtime::ggml_bf_tensor(rounded, value.buft));
      }
@@ -203,7 +205,7 @@ index 2906397..2310873 100644
      return projected;
  }
  
-@@ -387,7 +402,7 @@ ConformerConv::build_post_glu(
+@@ -471,7 +486,7 @@ ConformerConv::build_post_glu(
          z_tensor = session->params.use_gpu && w2_mat->type == GGML_TYPE_BF16 &&
                             y_ct->ne[2] * y_ct->ne[3] > 1
                         ? ggml_add(bf_ctx.ctx, z_tensor, b2.tensor)
@@ -212,7 +214,7 @@ index 2906397..2310873 100644
      }
      ggml_runtime::TensorBag out_bag;
      out_bag.add_tensor(ggml_runtime::ggml_bf_tensor(z_tensor, y_normed.buft));
-@@ -449,7 +464,7 @@ ConformerConv::build_graph(
+@@ -533,7 +548,7 @@ ConformerConv::build_graph(
          x_ct = session->params.use_gpu && w1_mat->type == GGML_TYPE_BF16 &&
                         input_tensor.tensor->ne[2] * input_tensor.tensor->ne[3] > 1
                     ? ggml_add(bf_ctx.ctx, x_ct, b1.tensor)
@@ -221,7 +223,7 @@ index 2906397..2310873 100644
      }
      ggml_runtime::TensorBag out_bag;
  #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
-@@ -505,7 +520,7 @@ ConformerConv::build_graph_cached(
+@@ -625,7 +640,7 @@ ConformerConv::build_graph_cached(
          x_ct = session->params.use_gpu && w1_mat->type == GGML_TYPE_BF16 &&
                         input_tensor.tensor->ne[2] * input_tensor.tensor->ne[3] > 1
                     ? ggml_add(bf_ctx.ctx, x_ct, b1.tensor)
@@ -230,7 +232,7 @@ index 2906397..2310873 100644
      }
      auto x_tc = ggml_cont(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, x_ct, 1, 0, 2, 3));
      ggml_runtime::TensorBag out_bag;
-@@ -562,7 +577,7 @@ ConformerConv::build_graph_cached_ct(
+@@ -682,7 +697,7 @@ ConformerConv::build_graph_cached_ct(
      if (use_bias_) {
          auto b =
              session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv1.bias");
@@ -239,7 +241,7 @@ index 2906397..2310873 100644
      }
  
      // GLU on dim-0 halves: x_glu = a * sigmoid(b).
-@@ -609,7 +624,7 @@ ConformerConv::build_graph_cached_ct(
+@@ -729,7 +744,7 @@ ConformerConv::build_graph_cached_ct(
      if (use_bias_) {
          auto b =
              session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv2.bias");
@@ -248,7 +250,7 @@ index 2906397..2310873 100644
      }
  
      // Updated conv cache: last (kernel-1) frames of u, already (C, time, B) —
-@@ -705,6 +720,7 @@ ConformerLayer::build_graph(
+@@ -831,6 +846,7 @@ ConformerLayer::build_graph(
      bag = feed_forward1_->build_graph(session, bag, session_tensor_container);
      auto ff1 = bag.get_tensor(0);
      residual = ggml_add(bf_ctx.ctx, residual, ggml_scale(bf_ctx.ctx, ff1.tensor, 0.5f));
@@ -256,7 +258,7 @@ index 2906397..2310873 100644
  
      // MHA: non-cached uses RelPositionMultiHeadAttention; cached path builds
      // the same math manually with K/V concat'd from layer cache state.
-@@ -712,6 +728,7 @@ ConformerLayer::build_graph(
+@@ -838,6 +854,7 @@ ConformerLayer::build_graph(
      mha_in.add_tensor(ggml_runtime::ggml_bf_tensor(residual, input_tensor.buft));
      mha_in = norm_self_att_->build_graph(session, mha_in, session_tensor_container);
      auto x_normed = mha_in.get_tensor(0);
@@ -264,7 +266,7 @@ index 2906397..2310873 100644
  
      ggml_tensor* attn_tensor = nullptr;
      if (cache == nullptr) {
-@@ -731,6 +748,7 @@ ConformerLayer::build_graph(
+@@ -857,6 +874,7 @@ ConformerLayer::build_graph(
          attn_tensor = mha_out.get_tensor(0).tensor;
      }
      residual = ggml_add(bf_ctx.ctx, residual, attn_tensor);
@@ -272,7 +274,7 @@ index 2906397..2310873 100644
  
      // Conv
      ggml_runtime::TensorBag conv_in;
-@@ -757,6 +775,7 @@ ConformerLayer::build_graph(
+@@ -894,6 +912,7 @@ ConformerLayer::build_graph(
      }
      auto conv_out = conv_in.get_tensor(0);
      residual = ggml_add(bf_ctx.ctx, residual, conv_out.tensor);
@@ -280,7 +282,7 @@ index 2906397..2310873 100644
  
      // FF2
      ggml_runtime::TensorBag ff2_in;
-@@ -765,11 +784,13 @@ ConformerLayer::build_graph(
+@@ -902,11 +921,13 @@ ConformerLayer::build_graph(
      ff2_in = feed_forward2_->build_graph(session, ff2_in, session_tensor_container);
      auto ff2 = ff2_in.get_tensor(0);
      residual = ggml_add(bf_ctx.ctx, residual, ggml_scale(bf_ctx.ctx, ff2.tensor, 0.5f));
@@ -294,7 +296,7 @@ index 2906397..2310873 100644
  
      // Offline: pass through pos_emb (and the optional offline mask, if one
      // was threaded in at input_tensors[2]) so the next ConformerLayer can
-@@ -824,7 +845,7 @@ ConformerLayer::build_mha_cached(
+@@ -961,7 +982,7 @@ ConformerLayer::build_mha_cached(
      auto add_bias = [&](ggml_tensor* y, const ggml_runtime::ggml_bf_tensor& b) {
          if (b.tensor == nullptr)
              return y;
@@ -303,7 +305,7 @@ index 2906397..2310873 100644
      };
  
      // One fused GEMM (+ one bias add). Per-projection slices stay strided
-@@ -984,15 +1005,18 @@ ConformerLayer::build_mha_cached(
+@@ -1121,15 +1142,18 @@ ConformerLayer::build_mha_cached(
          auto bv_4d = ggml_reshape_4d(bf_ctx.ctx, bias_v.tensor, d_k, 1, n_head, 1);
          auto qu = ggml_add(bf_ctx.ctx, q_p, bu_4d);
          auto qv = ggml_add(bf_ctx.ctx, q_p, bv_4d);
@@ -322,7 +324,7 @@ index 2906397..2310873 100644
  
          // Transformer-XL relative shift, NeMo reference implementation:
          // RelPositionMultiHeadAttention.rel_shift (pad-left by one, fold, drop
-@@ -1029,17 +1053,22 @@ ConformerLayer::build_mha_cached(
+@@ -1166,17 +1190,22 @@ ConformerLayer::build_mha_cached(
                              bd_back->nb[2], bd_back->nb[3], 0));
  
          ggml_tensor* scores = ggml_add(bf_ctx.ctx, matrix_ac, bd_clip);
@@ -347,7 +349,7 @@ index 2906397..2310873 100644
          ctx_attn = ggml_cont(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, ctx_attn, 0, 2, 1, 3));
          ctx_attn = ggml_reshape_3d(bf_ctx.ctx, ctx_attn, n_feat, chunk_len, batch);
      }
-@@ -1180,12 +1209,14 @@ FastConformerEncoder::build_precompute_graph(
+@@ -1317,12 +1346,14 @@ FastConformerEncoder::build_precompute_graph(
          // [d_model, slice_len] -> heads [d_k, head, slice] -> [d_k, slice, head],
          // keeping only the rows the rel-shift can address for q <= chunk_frames.
          auto pos = ggml_mul_mat(bf_ctx.ctx, wp.tensor, pos_emb_slice);
@@ -362,7 +364,7 @@ index 2906397..2310873 100644
          out.add_tensor(ggml_runtime::ggml_bf_tensor(store, dst.buft));
      }
  
-@@ -1228,10 +1259,10 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
+@@ -1365,10 +1396,10 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
          // inside each layer.
          for (int l = 0; l < cfg_.n_layers; l++) {
              session->model_tensor_container->create_tensor_3d(
@@ -375,7 +377,7 @@ index 2906397..2310873 100644
          }
  
          // Chunk-invariant positional projections, one per layer, filled once
-@@ -1245,7 +1276,7 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
+@@ -1382,7 +1413,7 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
          // strided fused path reads K/V as F32 views of the concat windows.
          for (int l = 0; l < cfg_.n_layers; l++) {
              session->model_tensor_container->create_tensor_3d(
@@ -384,7 +386,7 @@ index 2906397..2310873 100644
          }
  
          // Channel-inner depthwise-conv weights for the cwhn direct kernel
-@@ -1256,7 +1287,7 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
+@@ -1393,7 +1424,7 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
                  name_ + ".layers." + std::to_string(l) + ".conv.depthwise_conv.weight";
              session->model_tensor_container->create_tensor_2d(
                  dw_ct_name(l), session->gguf_loader->get_tensor_type(src), cfg_.d_model,
@@ -393,7 +395,7 @@ index 2906397..2310873 100644
          }
      }
  }
-@@ -1595,7 +1626,7 @@ FastConformerEncoder::set_data(ggml_runtime::Session* session) {
+@@ -1741,7 +1772,7 @@ FastConformerEncoder::set_data(ggml_runtime::Session* session) {
          for (int l = 0; l < cfg_.n_layers; ++l) {
              for (const auto& name : {kv_cache_name(l), conv_cache_name(l)}) {
                  auto t = session->model_tensor_container->get_tensor_by_name(name);
@@ -403,10 +405,10 @@ index 2906397..2310873 100644
          }
      }
 diff --git a/src/asr/encoder/rel_pos_attention.cpp b/src/asr/encoder/rel_pos_attention.cpp
-index 2e8d2d1..d984d57 100644
+index 3d6af7a..b09b256 100644
 --- a/src/asr/encoder/rel_pos_attention.cpp
 +++ b/src/asr/encoder/rel_pos_attention.cpp
-@@ -21,7 +21,7 @@ namespace ggml_runtime {
+@@ -26,7 +26,7 @@ namespace ggml_runtime {
  void
  RelPositionalEncoding::define_tensors(Session* session) {
      session->model_tensor_container->create_tensor_2d(
@@ -415,7 +417,7 @@ index 2e8d2d1..d984d57 100644
  }
  
  ggml_bf_tensor
-@@ -65,7 +65,7 @@ RelPositionalEncoding::get_pe_tensor(Session* session, TensorContainer* session_
+@@ -70,7 +70,7 @@ RelPositionalEncoding::get_pe_tensor(Session* session, TensorContainer* session_
              sin_grid_interleave_2_tensor->ne[2],
          sin_grid_interleave_2_tensor->ne[3]);
  
@@ -424,7 +426,7 @@ index 2e8d2d1..d984d57 100644
          bf_ctx.ctx, cos_grid_interleave_1_compact_tensor, sin_grid_interleave_2_compact_tensor);
  
      auto pe_bf_tensor = ggml_bf_tensor(pe_tensor, bf_ctx.buft);
-@@ -193,7 +193,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
+@@ -199,7 +199,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
              qkv = session->params.use_gpu && qkv_weight.tensor->type == GGML_TYPE_BF16 &&
                            input_tensor.tensor->ne[2] * input_tensor.tensor->ne[3] > 1
                        ? ggml_add(bf_ctx.ctx, qkv, bias.tensor)
@@ -433,7 +435,7 @@ index 2e8d2d1..d984d57 100644
          }
          const size_t es = ggml_element_size(qkv);
          auto slice = [&](int idx) {
-@@ -301,7 +301,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
+@@ -309,7 +309,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
              matrix_bd->nb[3], 0);
          matrix_bd = ggml_cont(bf_ctx.ctx, matrix_bd);
  
@@ -442,7 +444,7 @@ index 2e8d2d1..d984d57 100644
              bf_ctx.ctx, ggml_add(bf_ctx.ctx, matrix_ac, matrix_bd), scale_factor);
  
          // Optional attention mask: caller passes an additive mask shaped to
-@@ -313,7 +313,11 @@ RelPositionMultiHeadAttention::build_graph_masked(
+@@ -321,7 +321,11 @@ RelPositionMultiHeadAttention::build_graph_masked(
              scores = ggml_add(bf_ctx.ctx, scores, attn_mask);
          }
  
@@ -455,7 +457,7 @@ index 2e8d2d1..d984d57 100644
          auto vtk = ggml_cont(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, vh, 1, 0, 2, 3));
          auto ctxh = ggml_mul_mat(bf_ctx.ctx, vtk, soft);    // [dk,T,H,B]
          attn = ggml_permute(bf_ctx.ctx, ctxh, 0, 2, 1, 3);  // [dk,H,T,B]
-@@ -347,6 +351,8 @@ RelPositionMultiHeadAttention::set_data(Session* session) {
+@@ -355,6 +359,8 @@ RelPositionMultiHeadAttention::set_data(Session* session) {
      // all three quant planes before all three scale planes instead.
      {
          ggml_bf_tensor w = session->model_tensor_container->get_tensor_by_name(qkv_weight_name);
@@ -465,23 +467,28 @@ index 2e8d2d1..d984d57 100644
          const std::string qkv_q8_layout =
              session->gguf_loader->get_str("asr.encoder.qkv_q8_layout");
 diff --git a/src/asr/features/fe.cpp b/src/asr/features/fe.cpp
-index 010e269..f21d34a 100644
+index 443e582..dd8283f 100644
 --- a/src/asr/features/fe.cpp
 +++ b/src/asr/features/fe.cpp
-@@ -327,7 +327,7 @@ MelSpectrogramExtractor::MelSpectrogramExtractor(
-     init_mel_basis();
-     init_cpu_tables();
- 
--    if (bm_ != nullptr && bm_->gpu_backend_handle() != nullptr) {
-+    if (bm_ != nullptr && bm_->get_params().frontend_policy != "cpu" && bm_->gpu_backend_handle() != nullptr) {
-         module_ = std::make_unique<FeModule>(cfg_, window_, mel_basis_);
-         session_ =
-             std::make_unique<ggml_runtime::Session>(*bm_, module_.get(), /*gguf_loader=*/nullptr);
+@@ -150,8 +150,11 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
+     if (params.fe_backend != "gpu")
+         throw std::invalid_argument(
+             "fe_backend must be cpu or gpu (got '" + params.fe_backend + "')");
+-    if (bm->gpu_backend_handle() == nullptr)
+-        return GpuFft::None;  // a CPU-only backend runs the CPU frontend
++    // Resolve the Hexagon default only after validating the upstream option.
++    if (params.frontend_policy == "cpu" ||
++        (params.backend_kind == "hexagon" && params.frontend_policy.empty()) ||
++        bm->gpu_backend_handle() == nullptr)
++        return GpuFft::None;
+     const std::string& fft = params.gpu_fft;
+     GpuFft mode;
+     if (fft == "radix2")
 diff --git a/src/asr/model.cpp b/src/asr/model.cpp
-index 07e14ac..ec260ed 100644
+index 9c2c9ff..e1d2fbe 100644
 --- a/src/asr/model.cpp
 +++ b/src/asr/model.cpp
-@@ -121,8 +121,13 @@ class RnntModel::RnntEncoderTail : public ggml_runtime::Module {
+@@ -123,8 +123,13 @@ class RnntModel::RnntEncoderTail : public ggml_runtime::Module {
              prompt_in.add_tensor(enc);
              prompt_in.add_tensor(input.get_tensor(1));
              enc = prompt_->build_graph(s, prompt_in, tc).get_tensor(0);
@@ -496,7 +503,7 @@ index 07e14ac..ec260ed 100644
      }
      void set_data(ggml_runtime::Session* s) override {
          joint_->set_encoder_data(s);
-@@ -312,13 +317,13 @@ class RnntModel::RnntDecoderStages : public ggml_runtime::Module {
+@@ -314,13 +319,13 @@ class RnntModel::RnntDecoderStages : public ggml_runtime::Module {
          for (int bank = 0; bank < 2; ++bank) {
              for (int l = 0; l < cfg.pred_num_layers; ++l) {
                  s->model_tensor_container->create_tensor_2d(
@@ -513,7 +520,7 @@ index 07e14ac..ec260ed 100644
      }
      ggml_runtime::TensorBag build_graph(
          ggml_runtime::Session* s, ggml_runtime::TensorBag input,
-@@ -422,10 +427,10 @@ class RnntModel::RnntDecoderStages : public ggml_runtime::Module {
+@@ -424,10 +429,10 @@ class RnntModel::RnntDecoderStages : public ggml_runtime::Module {
              for (int l = 0; l < cfg.pred_num_layers; ++l)
                  for (const auto& name : {rnnt_h_state_name(bank, l), rnnt_c_state_name(bank, l)}) {
                      auto t = s->model_tensor_container->get_tensor_by_name(name);
@@ -526,7 +533,7 @@ index 07e14ac..ec260ed 100644
      }
  
     private:
-@@ -1689,8 +1694,17 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
+@@ -1712,8 +1717,17 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
      }
      rnnt_decoder_stages_ = std::make_unique<RnntDecoderStages>(
          rnnt_predictor_.get(), rnnt_joint_.get(), decoder_arena_slots_);
@@ -545,7 +552,7 @@ index 07e14ac..ec260ed 100644
      // Bound graph variants across predictor batch and joint time shapes.
      decoder_session_->set_run_cache_capacity(64);
      decoder_session_->setup();
-@@ -1933,6 +1947,23 @@ RnntModel::joint_argmax_device(
+@@ -1956,6 +1970,23 @@ RnntModel::joint_argmax_device(
          throw std::invalid_argument("joint_argmax_device: stream state belongs to another engine");
      if (!enc_proj.valid() || joint_dim != rnnt_cfg_.joint_dim || frame_offset < 0 || T <= 0)
          throw std::runtime_error("joint_argmax_device: invalid projected encoder input");
@@ -569,7 +576,7 @@ index 07e14ac..ec260ed 100644
      auto result = decoder_batchers_->joint_device(
          state->slot, enc_proj, frame_offset, T, logit_bias, rnnt_cfg_.vocab_size);
      std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
-@@ -1953,6 +1984,11 @@ RnntModel::predict_and_joint_rnnt_argmax_device(
+@@ -1976,6 +2007,11 @@ RnntModel::predict_and_joint_rnnt_argmax_device(
      if (active_bank != 0 && active_bank != 1)
          throw std::invalid_argument(
              "predict_and_joint_rnnt_argmax_device: active bank must be 0 or 1");
@@ -581,7 +588,7 @@ index 07e14ac..ec260ed 100644
      auto result = decoder_batchers_->predict_joint_rnnt_device(
          state->slot, static_cast<int32_t>(prev_token), active_bank, enc_proj, frame_offset, T,
          logit_bias, rnnt_cfg_.vocab_size, state->needs_reset);
-@@ -2056,14 +2092,18 @@ RnntModel::zero_decoder_slots(std::vector<int> slots) {
+@@ -2079,14 +2115,18 @@ RnntModel::zero_decoder_slots(std::vector<int> slots) {
                  for (const auto& name : {rnnt_h_state_name(bank, l), rnnt_c_state_name(bank, l)}) {
                      auto t =
                          decoder_session_->model_tensor_container->get_tensor_by_name(name).tensor;
@@ -603,10 +610,10 @@ index 07e14ac..ec260ed 100644
      }
  }
 diff --git a/src/asr/model.h b/src/asr/model.h
-index 6a3c262..d6885a8 100644
+index 5577146..8ca54d4 100644
 --- a/src/asr/model.h
 +++ b/src/asr/model.h
-@@ -292,6 +292,8 @@ class RnntModel final : public AsrModel, public RnntEngine {
+@@ -311,6 +311,8 @@ class RnntModel final : public AsrModel, public RnntEngine {
      std::unique_ptr<PromptFusionModule> prompt_fusion_;
      std::unique_ptr<RnntEncoderTail> rnnt_encoder_tail_;
      std::unique_ptr<RnntDecoderStages> rnnt_decoder_stages_;
@@ -616,18 +623,18 @@ index 6a3c262..d6885a8 100644
      std::unique_ptr<DecoderBatchers> decoder_batchers_;
      int decoder_arena_slots_ = 0;
 diff --git a/src/asr/recognizer.cpp b/src/asr/recognizer.cpp
-index e5f7e43..df51659 100644
+index f37d18e..5cb00df 100644
 --- a/src/asr/recognizer.cpp
 +++ b/src/asr/recognizer.cpp
-@@ -17,6 +17,7 @@
- 
+@@ -18,6 +18,7 @@
+ #include "aed_model.h"
  #include "gguf.h"
  #include "model.h"
 +#include "model_logging.h"
  #include "silero_vad.h"
  #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
  #include "flashlight_decoder.h"
-@@ -41,7 +42,18 @@ head_name(HeadKind head) {
+@@ -44,7 +45,17 @@ head_name(HeadKind head) {
  
  std::unique_ptr<ggml_runtime::BackendManager>
  make_backend(const BackendConfig& backend) {
@@ -641,16 +648,15 @@ index e5f7e43..df51659 100644
 +        backend.position_backend != "backend")
 +        throw std::runtime_error("unsupported position backend: " + backend.position_backend);
 +    if (backend.position_backend == "cpu") p.cpu_node_prefix = "encoder.precompute.position.";
-+    p.frontend_policy = backend.frontend.empty() && backend.name == "hexagon"
-+        ? "cpu" : backend.frontend;
++    p.frontend_policy = backend.frontend;
      p.use_gpu = (backend.gpu >= 0);
      p.gpu_device_idx = std::max(backend.gpu, 0);
      p.pe_bin_path = const_cast<char*>("");
 diff --git a/src/asr/recognizer.h b/src/asr/recognizer.h
-index 12ce79a..eaa9739 100644
+index 455ed67..1304065 100644
 --- a/src/asr/recognizer.h
 +++ b/src/asr/recognizer.h
-@@ -30,9 +30,23 @@ class SileroVadModel;
+@@ -31,15 +31,29 @@ class SileroVadModel;
  class Recognizer;
  
  struct BackendConfig {
@@ -659,8 +665,10 @@ index 12ce79a..eaa9739 100644
 +    std::string library_path;
 +    std::string frontend;
 +    bool diagnostics = false;
-     int gpu = 0;      // -1 = CPU
-     int threads = 0;  // CPU backend threads; 0 = min(8, hardware threads)
+     int gpu = 0;                     // -1 = CPU
+     int threads = 0;                 // CPU backend threads; 0 = min(8, hardware threads)
+     std::string fe_backend = "gpu";  // log-mel frontend device (ggml_runtime::Params)
+     std::string gpu_fft = "dft";     // its transform on the GPU
 +    std::string decoder_backend;
 +    std::string position_backend;
      void Register(common::ParameterParser& p) {
@@ -668,14 +676,19 @@ index 12ce79a..eaa9739 100644
 +        p.Register("name", &name, "Explicit backend: cpu or hexagon");
 +        p.Register("device", &device, "Exact backend device name");
 +        p.Register("library_path", &library_path, "External backend module path");
-+        p.Register("frontend", &frontend, "Frontend: cpu or backend (empty = legacy)");
++        p.Register("frontend", &frontend, "Frontend: cpu or backend (Hexagon defaults to cpu)");
 +        p.Register("decoder_backend", &decoder_backend, "RNNT predictor/joiner: cpu or backend");
 +        p.Register("position_backend", &position_backend, "Cached encoder position projections: cpu or backend");
          p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
          p.Register("threads", &threads, "CPU backend threads (0 = min(8, hardware threads))");
-     }
+         p.Register(
+-            "fe_backend", &fe_backend, "Log-mel frontend: gpu (default when available) or cpu",
++            "fe_backend", &fe_backend, "Log-mel: cpu or gpu (default). On Hexagon, gpu requires frontend=backend",
+             {"--fe-backend"});
+         p.Register(
+             "gpu_fft", &gpu_fft,
 diff --git a/src/asr/vad/silero_vad.cpp b/src/asr/vad/silero_vad.cpp
-index 7797454..8f3d819 100644
+index 557c63b..357b343 100644
 --- a/src/asr/vad/silero_vad.cpp
 +++ b/src/asr/vad/silero_vad.cpp
 @@ -76,7 +76,7 @@ class SileroVadModule : public ggml_runtime::Module {
@@ -687,7 +700,7 @@ index 7797454..8f3d819 100644
          }
      }
  
-@@ -351,7 +351,7 @@ SileroVadModel::zero_slots(std::vector<int> slots) {
+@@ -356,7 +356,7 @@ SileroVadModel::zero_slots(std::vector<int> slots) {
          const size_t count = last - first;
          for (const char* name : {"lstm.h_arena", "lstm.c_arena"}) {
              auto t = session_->model_tensor_container->get_tensor_by_name(name).tensor;
