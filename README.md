@@ -354,11 +354,14 @@ keys; SOFT_MAX by element count, in builds without
 `unknown` (the kernel parameter checks of the op reject it: a type, shape,
 layout or VTCM size the kernels do not cover).
 
-## Benchmark output reservation
+## Logits output reservation
 
-The v73 FuSa build of `llama-bench` reserves one logits row for ordinary prompt
-and generation runs. Both request only the last token's output. This keeps the
-input microbatch intact and reduces pressure on the 32-bit DMA address space.
+The v73 FuSa build reserves one logits row for ordinary `llama-bench` prompt
+and generation runs and for single-sequence `llama-completion` with the default
+output settings. These paths request only the last token's output. This keeps
+the input microbatch intact and reduces pressure on the 32-bit DMA address
+space. One tensor can exceed the allocator's preferred chunk size. For example,
+512 rows of 262,144 FP32 logits occupy 512 MiB before the guard page.
 Embedding runs retain the upstream reservation. Applications using the llama API
 can set `n_outputs_max` to the maximum number of rows they request per microbatch.
 Allow enough rows for all requested logits, including those used for scoring.

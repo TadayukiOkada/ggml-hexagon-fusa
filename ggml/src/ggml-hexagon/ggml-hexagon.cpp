@@ -65,6 +65,7 @@
 #include "htp-common.h"
 #include "htp-kparams.h"
 #include "htp-fusion.h"
+#include "htp-v73-ssm.h"
 #include "htp-lower.h"
 #include "htp-budget.h"
 #include "htp-preempt-host.h"
@@ -3775,7 +3776,7 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
         }
     }
 
-    GGML_UNUSED(params);
+    htp_v73_ssm_alloc_deps(gf, params);
 }
 
 static uint64_t ggml_hexagon_session_key(const ggml_hexagon_session * sess) {

@@ -58,6 +58,55 @@ static bool run(ggml_backend_sched_t sched, ggml_backend_t htp, ggml_cgraph * gr
     return ok;
 }
 
+// The normalized activation and QKV projection occupy adjacent allocations.
+// Freeing both before SSM_CONV can put the result part way into the QKV input.
+// Use a real scheduler allocation here, including the other live projections.
+static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
+    constexpr int width = 1024, channels = 6144, tokens = 512;
+    ggml_init_params ip = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    auto * cw = ggml_init(ip);
+    auto * ctx = ggml_init(ip);
+    auto * x = ggml_new_tensor_2d(cw, GGML_TYPE_F32, width, tokens);
+    auto * state = ggml_new_tensor_3d(cw, GGML_TYPE_F32, 3, channels, 1);
+    auto * kernel = ggml_new_tensor_2d(cw, GGML_TYPE_F32, 4, channels);
+    auto * norm = ggml_rms_norm(ctx, x, 1e-6f);
+    auto projection = [&](int rows) {
+        return ggml_mul_mat(ctx, ggml_new_tensor_2d(cw, GGML_TYPE_Q4_0, width, rows), norm);
+    };
+    auto * qkv = projection(channels);
+    auto * alpha = projection(16);
+    auto * beta = projection(16);
+    auto * gate = projection(2048);
+    auto * qkv3 = ggml_reshape_3d(ctx, qkv, channels, tokens, 1);
+    auto * cat = ggml_concat(ctx, state, ggml_transpose(ctx, qkv3), 0);
+    auto * conv = ggml_ssm_conv(ctx, cat, kernel);
+    auto * graph = ggml_new_graph(ctx);
+    for (auto * out : {conv, alpha, beta, gate}) {
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    auto * weights = ggml_backend_alloc_ctx_tensors(cw, htp);
+    GGML_ASSERT(weights);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(weights, 0);
+    boundary b {conv};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    opts.cap->clear();
+    const bool ok = run(sched, htp, graph, {norm, qkv, alpha, beta, gate, cat, conv});
+    const bool fused = opts.cap->has("SSM_CONV+CONCAT");
+    const bool pass = ok && opts.cap->has("MUL_MAT_NX") &&
+                      (split_enabled(opts.fusion, HTP_FUSE_CONCAT_SSM_CONV) ? fused :
+                       (!fused && opts.cap->has("CONCAT") && opts.cap->has("SSM_CONV")));
+    if (!pass) {
+        std::fprintf(stderr, "SSM allocation failed: computed=%d ops=[%s]\n", ok, opts.cap->summary().c_str());
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+    ggml_free(cw);
+    return pass;
+}
+
 static void fill(ggml_tensor * t, float value) {
     std::vector<float> x(ggml_nelements(t), value);
     ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
@@ -535,9 +584,12 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
 int main(int argc, char ** argv) {
     const char * dev_name = "HTP0";
     run_opts opts;
+    bool ssm_alloc = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--plan-only") == 0) {
             opts.plan_only = true;
+        } else if (std::strcmp(argv[i], "--ssm-alloc") == 0) {
+            opts.plan_only = ssm_alloc = true;
         } else {
             dev_name = argv[i];
         }
@@ -555,7 +607,9 @@ int main(int argc, char ** argv) {
     auto htp = ggml_backend_init_by_name(dev_name, nullptr);
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
-    if (htp && cpu) {
+    if (htp && cpu && ssm_alloc) {
+        rc = check_ssm_alloc(htp, cpu, opts) ? 0 : 1;
+    } else if (htp && cpu) {
         rc = 0;
         static constexpr move_path move_paths[] = {
             move_path::direct, move_path::copied, move_path::shared
