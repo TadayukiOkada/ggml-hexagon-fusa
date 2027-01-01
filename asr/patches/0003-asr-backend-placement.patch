@@ -1,5 +1,5 @@
 diff --git a/app/transcribe.cpp b/app/transcribe.cpp
-index 0a183ce..a0710a2 100644
+index 0a183ce..53cc6e0 100644
 --- a/app/transcribe.cpp
 +++ b/app/transcribe.cpp
 @@ -147,7 +147,16 @@ parse_options(int argc, char** argv) {
@@ -20,17 +20,18 @@ index 0a183ce..a0710a2 100644
              o.gpu = parse_device(required_value(i, argc, argv, arg), arg);
              o.device_set = true;
          } else if (arg == "--gpu") {
-@@ -631,7 +640,8 @@ print_transcribe_help(const char* program) {
-         "  -l, --language CODE       Language code (SALM: language hint)\n"
-         "  --instruction TEXT        Speech-LLM: instruction sent with the audio instead of\n"
+@@ -633,6 +642,10 @@ print_transcribe_help(const char* program) {
          "                            the default prompt, used as written\n"
--        "  --device, --backend DEVICE\n"
-+        "  --backend cpu|hexagon; --device HTP0; --backend-lib PATH\n"
-+        "  --frontend cpu|backend (legacy device names remain supported)\n"
+         "  --device, --backend DEVICE\n"
          "                            auto, cpu, cuda[:N], metal, or vulkan[:N]\n"
++        "  --backend hexagon         Use --device HTP0 or HTP1 and --backend-lib PATH\n"
++        "  --frontend cpu|backend    Log-mel placement (Hexagon defaults to cpu)\n"
++        "  --fe-backend gpu|cpu      cpu forces CPU extraction. With gpu (default),\n"
++        "                            HTP log-mel requires --frontend backend.\n"
          "  -c, --concurrency N       Concurrent utterances; one shared model\n"
          "  -f, --format FORMAT       text, json, srt, or vtt (default: text)\n"
-@@ -734,6 +744,7 @@ command_transcribe(int argc, char** argv) {
+         "  -o, --output PATH         Output path for one input\n"
+@@ -734,6 +747,7 @@ command_transcribe(int argc, char** argv) {
  
          asr::RecognizerConfig config = options.engine;
          config.log_status = !cli_quiet() && !cli_json();
@@ -39,7 +40,7 @@ index 0a183ce..a0710a2 100644
              config.backend.gpu = options.gpu;
          // SALM without an LLM path reaches the backend's own error instead of resolving (and
 diff --git a/include/nemo_speech/asr.h b/include/nemo_speech/asr.h
-index 521bc1c..89bdf6c 100644
+index 521bc1c..a78c672 100644
 --- a/include/nemo_speech/asr.h
 +++ b/include/nemo_speech/asr.h
 @@ -63,6 +63,13 @@ typedef enum nemo_speech_asr_decoder_kind {
@@ -50,7 +51,7 @@ index 521bc1c..89bdf6c 100644
 +    const char* device;
 +    const char* library_path;
 +    int32_t threads;  // 0 = default
-+    const char* frontend;  // NULL/empty = legacy; cpu or backend
++    const char* frontend;  // cpu or backend (NULL/empty defaults to cpu on Hexagon)
 +    const char* decoder_backend; // NULL/empty/backend = main backend; cpu = RNNT group
 +    const char* position_backend; // NULL/empty/backend = main; cpu = cached position projections
  } nemo_speech_asr_backend_config;
@@ -466,18 +467,23 @@ index 3d6af7a..b09b256 100644
          const std::string qkv_q8_layout =
              session->gguf_loader->get_str("asr.encoder.qkv_q8_layout");
 diff --git a/src/asr/features/fe.cpp b/src/asr/features/fe.cpp
-index 443e582..5ba0618 100644
+index 443e582..dd8283f 100644
 --- a/src/asr/features/fe.cpp
 +++ b/src/asr/features/fe.cpp
-@@ -145,7 +145,7 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
-     if (bm == nullptr)
-         return GpuFft::None;
-     const ggml_runtime::Params& params = bm->get_params();
--    if (params.fe_backend == "cpu" || params.fe_backend.empty())
-+    if (params.frontend_policy == "cpu" || params.fe_backend == "cpu" || params.fe_backend.empty())
-         return GpuFft::None;
+@@ -150,8 +150,11 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
      if (params.fe_backend != "gpu")
          throw std::invalid_argument(
+             "fe_backend must be cpu or gpu (got '" + params.fe_backend + "')");
+-    if (bm->gpu_backend_handle() == nullptr)
+-        return GpuFft::None;  // a CPU-only backend runs the CPU frontend
++    // Resolve the Hexagon default only after validating the upstream option.
++    if (params.frontend_policy == "cpu" ||
++        (params.backend_kind == "hexagon" && params.frontend_policy.empty()) ||
++        bm->gpu_backend_handle() == nullptr)
++        return GpuFft::None;
+     const std::string& fft = params.gpu_fft;
+     GpuFft mode;
+     if (fft == "radix2")
 diff --git a/src/asr/model.cpp b/src/asr/model.cpp
 index 9c2c9ff..e1d2fbe 100644
 --- a/src/asr/model.cpp
@@ -617,7 +623,7 @@ index 5577146..8ca54d4 100644
      std::unique_ptr<DecoderBatchers> decoder_batchers_;
      int decoder_arena_slots_ = 0;
 diff --git a/src/asr/recognizer.cpp b/src/asr/recognizer.cpp
-index f37d18e..3c9af92 100644
+index f37d18e..5cb00df 100644
 --- a/src/asr/recognizer.cpp
 +++ b/src/asr/recognizer.cpp
 @@ -18,6 +18,7 @@
@@ -628,7 +634,7 @@ index f37d18e..3c9af92 100644
  #include "silero_vad.h"
  #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
  #include "flashlight_decoder.h"
-@@ -44,7 +45,18 @@ head_name(HeadKind head) {
+@@ -44,7 +45,17 @@ head_name(HeadKind head) {
  
  std::unique_ptr<ggml_runtime::BackendManager>
  make_backend(const BackendConfig& backend) {
@@ -642,16 +648,15 @@ index f37d18e..3c9af92 100644
 +        backend.position_backend != "backend")
 +        throw std::runtime_error("unsupported position backend: " + backend.position_backend);
 +    if (backend.position_backend == "cpu") p.cpu_node_prefix = "encoder.precompute.position.";
-+    p.frontend_policy = backend.frontend.empty() && backend.name == "hexagon"
-+        ? "cpu" : backend.frontend;
++    p.frontend_policy = backend.frontend;
      p.use_gpu = (backend.gpu >= 0);
      p.gpu_device_idx = std::max(backend.gpu, 0);
      p.pe_bin_path = const_cast<char*>("");
 diff --git a/src/asr/recognizer.h b/src/asr/recognizer.h
-index 455ed67..161dc99 100644
+index 455ed67..1304065 100644
 --- a/src/asr/recognizer.h
 +++ b/src/asr/recognizer.h
-@@ -31,11 +31,25 @@ class SileroVadModel;
+@@ -31,15 +31,29 @@ class SileroVadModel;
  class Recognizer;
  
  struct BackendConfig {
@@ -671,12 +676,17 @@ index 455ed67..161dc99 100644
 +        p.Register("name", &name, "Explicit backend: cpu or hexagon");
 +        p.Register("device", &device, "Exact backend device name");
 +        p.Register("library_path", &library_path, "External backend module path");
-+        p.Register("frontend", &frontend, "Frontend: cpu or backend (empty = legacy)");
++        p.Register("frontend", &frontend, "Frontend: cpu or backend (Hexagon defaults to cpu)");
 +        p.Register("decoder_backend", &decoder_backend, "RNNT predictor/joiner: cpu or backend");
 +        p.Register("position_backend", &position_backend, "Cached encoder position projections: cpu or backend");
          p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
          p.Register("threads", &threads, "CPU backend threads (0 = min(8, hardware threads))");
          p.Register(
+-            "fe_backend", &fe_backend, "Log-mel frontend: gpu (default when available) or cpu",
++            "fe_backend", &fe_backend, "Log-mel: cpu or gpu (default). On Hexagon, gpu requires frontend=backend",
+             {"--fe-backend"});
+         p.Register(
+             "gpu_fft", &gpu_fft,
 diff --git a/src/asr/vad/silero_vad.cpp b/src/asr/vad/silero_vad.cpp
 index 557c63b..357b343 100644
 --- a/src/asr/vad/silero_vad.cpp

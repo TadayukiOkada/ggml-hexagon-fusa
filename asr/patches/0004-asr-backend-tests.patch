@@ -443,23 +443,25 @@ index 0000000..4b622a9
 +}
 diff --git a/tests/cpp/asr/test_hexagon_frontend.cpp b/tests/cpp/asr/test_hexagon_frontend.cpp
 new file mode 100644
-index 0000000..c418ad8
+index 0000000..338d399
 --- /dev/null
 +++ b/tests/cpp/asr/test_hexagon_frontend.cpp
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: Apache-2.0
-+// Exercise frontend selection with a v73 stub. No graph execution is required.
++// Exercise log-mel selection with a v73 stub, without running a graph.
 +#include "fe.h"
 +#include "runtime.h"
 +
 +#include <cstdio>
-+#include <exception>
 +#include <initializer_list>
++#include <stdexcept>
++#include <string>
 +
 +int main(int argc, char** argv) try {
 +    if (argc != 2) return 2;
-+    for (const auto* policy : {"cpu", "backend"}) {
-+        for (const auto* fe : {"gpu", "cpu"}) {
++    int failures = 0;
++    for (const auto* policy : {"", "cpu", "backend"}) {
++        for (const auto* fe : {"gpu", "cpu", "", "invalid"}) {
 +            ggml_runtime::Params params;
 +            params.backend_kind = "hexagon";
 +            params.backend_device = "HTP0";
@@ -469,15 +471,22 @@ index 0000000..c418ad8
 +            ggml_runtime::BackendManager manager(params);
 +            if (!manager.gpu_backend_handle()) return 1;
 +
-+            MelSpectrogramExtractor mel(MelSpecConfig{}, &manager);
++            const bool invalid = params.fe_backend == "invalid";
 +            const bool use_backend = params.frontend_policy == "backend" && params.fe_backend == "gpu";
-+            if (mel.uses_gpu() != use_backend) {
-+                std::fprintf(stderr, "frontend=%s fe_backend=%s selected %s\n", policy, fe, mel.gpu_fft_mode());
-+                return 1;
++            try {
++                MelSpectrogramExtractor mel(MelSpecConfig{}, &manager);
++                if (invalid || mel.uses_gpu() != use_backend) {
++                    std::fprintf(stderr, "frontend='%s' fe_backend='%s' expected %s, got %s\n",
++                                 policy, fe, invalid ? "invalid_argument" : use_backend ? "backend" : "cpu",
++                                 mel.gpu_fft_mode());
++                    ++failures;
++                }
++            } catch (const std::invalid_argument& e) {
++                if (!invalid || std::string(e.what()).find("fe_backend") == std::string::npos) throw;
 +            }
 +        }
 +    }
-+    return 0;
++    return failures == 0 ? 0 : 1;
 +} catch (const std::exception& e) {
 +    std::fprintf(stderr, "%s\n", e.what());
 +    return 1;

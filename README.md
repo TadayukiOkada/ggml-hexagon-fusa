@@ -510,11 +510,18 @@ source at the commit NeMo pins, unless `GGML_HEXAGON_ASR_SENTENCEPIECE_LIB` and
 (the build otherwise needs network access). With `GGML_HEXAGON_ASR_HTTP=ON`,
 the build also fetches the cpp-httplib revision pinned by NeMo.
 
-On Hexagon, log-mel extraction defaults to the CPU. Either `--frontend cpu`
-or `--fe-backend cpu` keeps it there. To test both options on native Linux,
-configure the [stub build](#testing) with `-DGGML_HEXAGON_HTP_ARCHS=v73`
-and `-DGGML_HEXAGON_ASR=ON`, build the `asr` target and run
-`ctest --test-dir <build> -R '^hexagon-asr-frontend$'`.
+On Hexagon, log-mel extraction defaults to the CPU. To select HTP log-mel,
+pass `--frontend backend` to `nemo-speech transcribe` and leave
+`--fe-backend` at its default (`gpu`). Setting `--fe-backend gpu` alone
+keeps the Hexagon CPU default. Either `--frontend cpu` or `--fe-backend cpu`
+forces CPU extraction. Invalid `--fe-backend` values are rejected even when
+the frontend runs on the CPU.
+
+On native Linux, configure the [stub build](#testing) with
+`-DGGML_HEXAGON_HTP_ARCHS=v73` and `-DGGML_HEXAGON_ASR=ON`, build the
+`asr` target and run `ctest --test-dir <build> -R '^hexagon-asr-frontend$'`.
+This test checks the log-mel selector directly, including the Hexagon
+default and invalid settings. It skips CLI parsing and graph execution.
 
 ```sh
 cmake --preset arm64-oe-linux-v73-fusa-asr -B build
