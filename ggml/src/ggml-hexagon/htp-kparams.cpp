@@ -2222,7 +2222,8 @@ static bool htp_kparams_solve_binary_impl(
             }
         }
     } else {
-        if (ggml_is_permuted(src0) || ggml_is_permuted(dst) || !ggml_can_repeat(src1, src0)) {
+        // permuted src0/dst are fine as long as the rows are contiguous (checked in htp_binary_strides_safe), the kernels address rows through nb[1..3]
+        if (!ggml_can_repeat(src1, src0)) {
             return false;
         }
         if (!ggml_is_contiguous_rows(src1) && !ggml_is_permuted(src1)) {
@@ -2349,11 +2350,11 @@ static bool htp_kparams_solve_binary_impl(
 
     const bool src0_contig_dim1 = (src0->nb[2] == src0->ne[1] * src0->nb[1]);
     const bool src1_contig_dim1 = (src1->nb[2] == src1->ne[1] * src1->nb[1]);
-    const bool dst_contig_dim1  = (dst->nb[2]  == src0->ne[1] * dst->nb[1]);
+    const bool dst_contig_dim1  = (dst->nb[2]  == dst->ne[1]  * dst->nb[1]);
 
-    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->nb[2]);
-    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->nb[2]);
-    const bool dst_contig_dim2  = (dst->nb[3]  == src0->ne[2] * dst->nb[2]);
+    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->ne[1] * src0->nb[1]);
+    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->ne[1] * src1->nb[1]);
+    const bool dst_contig_dim2  = (dst->nb[3]  == dst->ne[2]  * dst->ne[1]  * dst->nb[1]);
 
     bool split_at_ne01 = false;
     if (src0->ne[2] > 1) {
@@ -3980,7 +3981,9 @@ static bool htp_kparams_solve_pool_2d(
     kparams->pool_op          = (uint32_t) params[0];
 
     const bool exact_tiling = (kparams->pad_x == 0 && kparams->pad_y == 0 &&
-                               kparams->stride_x == kparams->kernel_x && kparams->stride_y == kparams->kernel_y);
+                               kparams->stride_x == kparams->kernel_x && kparams->stride_y == kparams->kernel_y &&
+                               (uint64_t) kparams->dst_x * kparams->kernel_x <= kparams->src_x &&
+                               (uint64_t) kparams->dst_y * kparams->kernel_y <= kparams->src_y);
     const bool fast_ok      = exact_tiling && (kparams->kernel_x == 1 || kparams->kernel_x == 2);
     const bool narrow_ok    = fast_ok && ((uint64_t) kparams->dst_x * kparams->kernel_x <= 32);
     const bool global_ok    = exact_tiling &&
@@ -7171,7 +7174,8 @@ static bool htp_kparams_solve_mm_node(
         const bool solved = is_id
             ? htp_kparams_solve_mmidnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz)
             : htp_kparams_solve_mmnx(sess, &w_solve, act, &d_for_solve, (int32_t) n_w, kp, hmx_scale_sz, hvx_scale_sz, norm_len, gate_elem_size);
-        if (!solved) {
+        if (!solved ||
+            !htp_mm_nx_within_budget(kp->kernel_type, tmp.inputs.data, n_w, act, is_id ? tmp.inputs[n_w + 1] : nullptr)) {
             return false;
         }
         if (kp->n_hmx > 0 && !htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {

@@ -953,6 +953,16 @@ int main(int argc, char ** argv) {
 
     bool ok = true;
     if (suite == "extra" || suite == "all") {
+        // On 32-bit IOVA (!opt_dma64, default when GGML_HEXAGON_MBUF is unset),
+        // max buffer size subtracts the 4 KiB guard page so mapped DMA size stays 512 MiB exact.
+        if (!std::getenv("GGML_HEXAGON_MBUF")) {
+            const size_t max_sz = ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev0));
+            const size_t expect = 512ul * 1024 * 1024 - 4096;
+            if (max_sz != expect) {
+                std::fprintf(stderr, "FAIL: default 32-bit IOVA max_size=%zu expected=%zu\n", max_sz, expect);
+                ok = false;
+            }
+        }
         ok = ok && test_foreign_extra(cpu, htp0);
         ok = ok && test_remap_largest_first(htp0);
         ok = ok && test_drop_batch_and_fences(dev0, htp0, htp1);

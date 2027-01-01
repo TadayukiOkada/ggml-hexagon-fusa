@@ -5,7 +5,7 @@
 #include <qurt.h>
 #include <qurt_hvx.h>
 #include "hvx-sigmoid.h"
-#include "htp-v73-ssm.h"
+#include "htp/htp-v73-ssm.h"
 
 static HVX_Vector input[512], expected[512];
 

@@ -77,6 +77,9 @@ struct htp_preempt_rt {
     uint64_t         crm_base_dur;
     uint64_t         crm_base_oh;
 
+    // Queue consumer only (dedicated main or packet callback)
+    uint32_t         queue_failures;  // a successful peek alone does not consume a packet
+
     // Main thread only
     uint64_t         hold_start_us;   // when VTCM was acquired
     uint64_t         batch_start_ticks;

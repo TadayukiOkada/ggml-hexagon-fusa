@@ -14,10 +14,10 @@
 static __fp16 in[2][N][LEN] __attribute__((aligned(128)));
 static __fp16 out[3][N][LEN] __attribute__((aligned(128)));
 
-// gdn_hvx_phase5 of upstream, with the tile order of the input kept
+// gdn_hvx_phase5 of upstream (llama.cpp v1.3.0, #34902), with the tile order of the input kept
 static __attribute__((noinline)) void upstream(__fp16 * o, const __fp16 * a, const __fp16 * b, HVX_Vector vscale_hf) {
     for (int i = 0; i < LEN / 64; ++i) {
-        hvx_vmem(o + i * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(
+        hvx_vmem(o + i * 64) = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(
             Q6_Vqf16_vadd_VhfVhf(hvx_vmem(a + i * 64), hvx_vmem(b + i * 64)), vscale_hf));
     }
 }

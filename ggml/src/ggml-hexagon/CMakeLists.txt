@@ -5,6 +5,7 @@ set(HEXAGON_HOST_SOURCES
     htp-budget.cpp
     htp-budget.h
     htp-v73-policy.h
+    htp-v73-ssm.h
     htp-v73-lower.h
     htp-common.h
     htp-kparams.cpp
@@ -70,29 +71,68 @@ if (GGML_HEXAGON_STUB)
     return()
 endif()
 
-file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}"   HEXAGON_SDK_ROOT)
-file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
-
-if (NOT IS_DIRECTORY "${HEXAGON_SDK_ROOT}")
-    message(FATAL_ERROR "Make sure HEXAGON_SDK_ROOT point to the correct Hexagon SDK installation.")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if (NOT HEXAGON_SDK_ROOT)
+    set(HEXAGON_SDK_ROOT "$ENV{HEXAGON_SDK_ROOT}")
+endif()
+if (NOT HEXAGON_TOOLS_ROOT)
+    set(HEXAGON_TOOLS_ROOT "$ENV{HEXAGON_TOOLS_ROOT}")
 endif()
 
-if (NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
-    message("Try to read HEXAGON_TOOLS_ROOT from hexagon_sdk.json")
-    file(READ "${HEXAGON_SDK_ROOT}/hexagon_sdk.json" HEXAGON_SDK_CONFIG_PATH)
-    string(JSON HEXAGON_TOOLS_PATH GET ${HEXAGON_SDK_CONFIG_PATH} "root" "tools" "info" 0 "path")
-    message("Found HEXAGON_TOOLS_PATH: ${HEXAGON_TOOLS_PATH}")
-    set(HEXAGON_TOOLS_ROOT "${HEXAGON_SDK_ROOT}/${HEXAGON_TOOLS_PATH}")
+# fork: FuSa builds use an older SDK/tools pair (e.g. SDK 5.5.x for skels, SDK 6.6 for host)
+# that intentionally differs from upstream's single-version toolchain.json manifest.
+if (GGML_HEXAGON_FUSA)
+    set(_ggml_hex_validate_default OFF)
+else()
+    set(_ggml_hex_validate_default ON)
+endif()
+option(GGML_HEXAGON_VALIDATE_TOOLCHAIN "ggml-hexagon: validate HEXAGON_SDK_ROOT/HEXAGON_TOOLS_ROOT against toolchain.json" ${_ggml_hex_validate_default})
+
+if (GGML_HEXAGON_VALIDATE_TOOLCHAIN)
+    set(HEXAGON_TOOLCHAIN_ARGS validate "--sdk-root=${HEXAGON_SDK_ROOT}" "--tools-root=${HEXAGON_TOOLS_ROOT}")
+    if (CMAKE_SYSTEM_NAME STREQUAL "Android")
+        list(APPEND HEXAGON_TOOLCHAIN_ARGS --target android "--ndk-root=${CMAKE_ANDROID_NDK}")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        list(APPEND HEXAGON_TOOLCHAIN_ARGS --target windows)
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND HEXAGON_TOOLCHAIN_ARGS --target linux)
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain.py" ${HEXAGON_TOOLCHAIN_ARGS}
+        RESULT_VARIABLE HEXAGON_TOOLCHAIN_STATUS OUTPUT_VARIABLE HEXAGON_TOOLCHAIN_PATHS
+        ERROR_VARIABLE HEXAGON_TOOLCHAIN_ERROR OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if (NOT HEXAGON_TOOLCHAIN_STATUS EQUAL 0)
+        message(FATAL_ERROR "Hexagon toolchain validation failed: ${HEXAGON_TOOLCHAIN_ERROR}")
+    endif()
+    string(JSON HEXAGON_SDK_ROOT GET "${HEXAGON_TOOLCHAIN_PATHS}" HEXAGON_SDK_ROOT)
+    string(JSON HEXAGON_TOOLS_ROOT GET "${HEXAGON_TOOLCHAIN_PATHS}" HEXAGON_TOOLS_ROOT)
+    file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}" HEXAGON_SDK_ROOT)
     file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
+    message(STATUS "hexagon: toolchain manifest ${CMAKE_CURRENT_SOURCE_DIR}/toolchain.json")
+else()
+    file(TO_CMAKE_PATH "${HEXAGON_SDK_ROOT}"   HEXAGON_SDK_ROOT)
+    file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
+    if (NOT IS_DIRECTORY "${HEXAGON_SDK_ROOT}")
+        message(FATAL_ERROR "Make sure HEXAGON_SDK_ROOT point to the correct Hexagon SDK installation.")
+    endif()
     if (NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
-        message(FATAL_ERROR "Make sure HEXAGON_TOOLS_ROOT point to the correct Hexagon SDK installation.")
+        message("Try to read HEXAGON_TOOLS_ROOT from hexagon_sdk.json")
+        file(READ "${HEXAGON_SDK_ROOT}/hexagon_sdk.json" HEXAGON_SDK_CONFIG_PATH)
+        string(JSON HEXAGON_TOOLS_PATH GET ${HEXAGON_SDK_CONFIG_PATH} "root" "tools" "info" 0 "path")
+        message("Found HEXAGON_TOOLS_PATH: ${HEXAGON_TOOLS_PATH}")
+        set(HEXAGON_TOOLS_ROOT "${HEXAGON_SDK_ROOT}/${HEXAGON_TOOLS_PATH}")
+        file(TO_CMAKE_PATH "${HEXAGON_TOOLS_ROOT}" HEXAGON_TOOLS_ROOT)
+        if (NOT IS_DIRECTORY "${HEXAGON_TOOLS_ROOT}")
+            message(FATAL_ERROR "Make sure HEXAGON_TOOLS_ROOT point to the correct Hexagon SDK installation.")
+        endif()
     endif()
 endif()
 
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/htp/cmake-qaic.cmake)
 include(ExternalProject)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 option(GGML_HEXAGON_HTP_DEBUG  "ggml-hexagon: enable HTP debug output" OFF)
 option(GGML_HEXAGON_HTP_YIELD_BETWEEN_OPS "ggml-hexagon: release VTCM and HMX on request between ops, not only between op batches" OFF)

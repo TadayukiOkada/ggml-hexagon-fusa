@@ -37,7 +37,8 @@ All on an x86-64 Linux host.
 | Tool | Version | How to get it |
 |---|---|---|
 | Cross toolchain for aarch64 (`OE_TOOLCHAIN_ROOT`) | GCC 11 with a sysroot of glibc 2.35 or older | A or B below |
-| Hexagon SDK 6.x (`HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT`) | 6.6.0.0 with its tools 19.0.07 | Qualcomm Package Manager: `qpm-cli --install hexagonsdk6.x -v 6.6.0.0` |
+| Hexagon SDK for the FuSa host (`HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT`) | 6.6.0.0 with its tools 19.0.07 | Qualcomm Package Manager: `qpm-cli --install hexagonsdk6.x -v 6.6.0.0` |
+| Hexagon SDK for non-FuSa presets (same variables) | SDK build 6.7.0.1 with tools 21.0.04 | SDK package 6.7.0.0 or the container in [toolchain.json](ggml/src/ggml-hexagon/toolchain.json) |
 | Hexagon SDK 5.5.x (`HEXAGON_HTP_SDK_ROOT`, `HEXAGON_HTP_TOOLS_ROOT`) | 5.5.7.0 with its tools 8.7.06 | `qpm-cli --install hexagonsdk5.x -v 5.5.7.0` |
 | SWIV build utility (`SWIV_BUILD_UTILITY`) | the one of the board's BSP | the BSP build tree of the board's software; the FuSa presets stop without it |
 | FuSa cDSP shell (`GGML_HEXAGON_FUSA_SHELL`, optional) | the one of the board's BSP | the same BSP build tree; used only to check the skel's imports |
@@ -105,6 +106,10 @@ The presets read the SDK locations from the environment:
 | `arm64-oe-linux-release` | upstream defaults on an OpenEmbedded image | `OE_TOOLCHAIN_ROOT`, `HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT` |
 | `arm64-linux-release` | upstream defaults, clang cross build (the `arm64-linux` toolchain container) | `HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT` |
 | `arm64-android-release` | upstream defaults on Android (the `arm64-android` toolchain container) | `ANDROID_NDK_ROOT`, `HEXAGON_SDK_ROOT`, `HEXAGON_TOOLS_ROOT` |
+
+The non-FuSa presets enable `GGML_HEXAGON_VALIDATE_TOOLCHAIN` by default.
+The Android preset also requires NDK 29. The FuSa presets use separate host
+and skel SDKs and leave this manifest check off by default.
 
 For the FuSa skel, use the Hexagon tools bundled with SDK 5.5.x (8.7.06;
 `HEXAGON_HTP_TOOLS_ROOT=$HEXAGON_HTP_SDK_ROOT/tools/HEXAGON_Tools/8.7.06`,
@@ -174,7 +179,11 @@ identifies the fork and whether autonomous preemption is compiled in.
   firmware shell, for imports the shell does not export. FuSa builds run it.
 - `scripts/release-build.sh <out>` runs every local check of an import in one go
   (FuSa build and packages, all HTP generations, the CPU SenseVoice tests, the
-  offline tests) and records each step in `<out>/results.jsonl`.
+  STUB tests with autonomous preemption off and on, the v73 ISA simulator
+  and the offline tests) and records each step in `<out>/results.jsonl`.
+  Set `ALL_HEXAGON_SDK_ROOT` and `ALL_HEXAGON_TOOLS_ROOT` to the non-FuSa
+  SDK and tools. Running `--only sim` requires a prior `fusa` build in the
+  same output directory.
 - `scripts/target-suite.sh --evk|--fusa <new> <old> <kit> <out>` runs the device
   regression on a target in a fixed order (all ops, long ops with a VTCM/HMX
   probe, the package comparison, a 300 s ASR input); `--fusa` refuses the groups
@@ -302,13 +311,18 @@ its chosen width, block count before mask skipping and scratch layout size
 in bytes for the current query rows. These fields do not measure memory
 traffic. The DSP omits them if the layout cannot fit the profile record.
 
-The DSP main thread's timed queue wait sometimes returns QuRT's own timeout
-code (`QURT_ETIMEDOUT`, 47) instead of `AEE_EEXPIRED`; the thread took it for a
-failure and stopped, and the host then waited forever for its next batch (seen
-on v73 with two processes using one CDSP). It is now a timeout, and the thread
-keeps serving its queue after any other error too. Each batch response carries
-the count and the last code of these errors; when the count grows the host logs
-a warning and a `dsp_queue_error` trace record.
+The DSP main thread treats both QuRT's `QURT_ETIMEDOUT` (47, seen on v73
+with two processes sharing a CDSP) and `AEE_EEXPIRED` as timeouts. A timeout,
+an empty queue or a successful read clears the consecutive error count. A
+successful peek alone leaves it unchanged. Each batch response carries the
+error count and last code. When the count grows the host logs a warning and
+a `dsp_queue_error` trace record.
+
+The thread retries transient peek or read errors up to 1000 times with a 1 ms
+delay. A permanent error or exhaustion of these retries sets fatal status
+(`peek_failed` or `read_failed`) for the host. The thread can still answer
+pending requests with a failure if the queue recovers. It parks for shutdown
+on a permanent error during this phase or after 16 further retries.
 
 When a batch stalls (`GGML_HEXAGON_DSP_STALL_MS`, default 60000 ms without
 a response or progress), the host quarantines the session. The packaged
@@ -354,11 +368,20 @@ keys; SOFT_MAX by element count, in builds without
 `unknown` (the kernel parameter checks of the op reject it: a type, shape,
 layout or VTCM size the kernels do not cover).
 
-## Benchmark output reservation
+For `MUL_MAT_NX` and `MUL_MAT_ID_NX` without a yield point, the host adds
+the time estimates of all weights using the selected fused kernel. If the
+sum exceeds the budget, the host keeps the operations separate. Individually
+eligible operations can still run on the HTP.
 
-The v73 FuSa build of `llama-bench` reserves one logits row for ordinary prompt
-and generation runs. Both request only the last token's output. This keeps the
-input microbatch intact and reduces pressure on the 32-bit DMA address space.
+## Logits output reservation
+
+The v73 FuSa build reserves one logits row for ordinary `llama-bench` prompt
+and generation runs. Single-sequence `llama-completion` with default output
+settings reserves two rows because classifier-free guidance can double
+the sequence count during model initialization. This keeps
+the input microbatch intact and reduces pressure on the 32-bit DMA address
+space. One tensor can exceed the allocator's preferred chunk size. For example,
+512 rows of 262,144 FP32 logits occupy 512 MiB before the guard page.
 Embedding runs retain the upstream reservation. Applications using the llama API
 can set `n_outputs_max` to the maximum number of rows they request per microbatch.
 Allow enough rows for all requested logits, including those used for scoring.

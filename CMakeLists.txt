@@ -77,6 +77,11 @@ include(cmake/build-id.cmake)
 include(GNUInstallDirs)
 add_subdirectory(ggml/src/ggml-hexagon)
 
+if (GGML_HEXAGON_FUSA OR GGML_HEXAGON_STUB)
+    include(cmake/v73-completion.cmake)
+    hexagon_adapt_completion()
+endif()
+
 if (GGML_HEXAGON_FUSA)
     # test_prompt and test_gen request only the last logits row. A full ubatch
     # reservation can exhaust aligned 32-bit IOVA ranges on large vocabularies.

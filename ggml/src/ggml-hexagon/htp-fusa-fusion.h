@@ -140,3 +140,68 @@ static int htp_private_reads(const htp_ptr_map & uses, const ggml_tensor * node,
     }
     return reads;
 }
+
+// fork: initialize per-node use counts from the scheduler's original counts so
+// consumers in later graph views remain visible, while pruning dead empty nodes
+// (e.g. llama.cpp build_rs's 0-row extra-state view/copy) whose consumers are
+// all dead empty nodes within this graph view and skipped by ggml-hexagon.
+static void htp_fusion_build_graph_uses(const ggml_cgraph * graph, htp_ptr_map & graph_uses) {
+    graph_uses.init(std::max<size_t>((size_t) graph->n_nodes * 2, 64));
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        graph_uses.add(graph->nodes[i], ggml_node_get_use_count(graph, i));
+    }
+    for (int i = graph->n_nodes - 1; i >= 0; --i) {
+        const ggml_tensor * n = graph->nodes[i];
+        if (!ggml_is_empty(n) || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || graph_uses.get(n, 0) != 0) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = n->src[j];
+            if (s && graph_uses.find(s) > 0) {
+                graph_uses.add(s, -1);
+            }
+        }
+    }
+}
+
+// fork: MUL_MAT_NX / MUL_MAT_ID_NX run prev and cur as independent parallel matmuls.
+// Reject fusion if cur reads any output of prev (e.g. gate output used as up scale)
+// or if cur's output aliases any input or output of prev.
+static bool htp_mm_nx_conflicts(const htp_opnode & prev, const htp_opnode & cur) {
+    auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!a || !b) {
+            return false;
+        }
+        for (const ggml_tensor * t = a; t != nullptr; t = t->view_src) {
+            if (t == b) {
+                return true;
+            }
+        }
+        for (const ggml_tensor * t = b; t != nullptr; t = t->view_src) {
+            if (t == a) {
+                return true;
+            }
+        }
+        return htp_tensors_overlap(a, b);
+    };
+    for (const ggml_tensor * out : prev.outputs) {
+        for (const ggml_tensor * in : cur.inputs) {
+            if (aliases(in, out)) {
+                return true;
+            }
+        }
+        for (const ggml_tensor * cur_out : cur.outputs) {
+            if (aliases(cur_out, out)) {
+                return true;
+            }
+        }
+    }
+    for (const ggml_tensor * in : prev.inputs) {
+        for (const ggml_tensor * cur_out : cur.outputs) {
+            if (aliases(cur_out, in)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}

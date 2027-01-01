@@ -1,36 +1,66 @@
-# test-backend-ops with the extra cases for this backend. The upstream source is
-# copied from the submodule and patches/*.patch are applied at configure time,
-# so the submodule stays untouched. A patch that no longer applies stops configure.
+# test-backend-ops with the extra cases for this backend. The upstream sources
+# under tests/test-backend-ops/ are copied from the submodule and the minimal
+# patches/*.patch are applied at configure time, so the submodule stays untouched.
+# Fork-specific test cases live in tests/hexagon-ops/*.inc and are included via
+# per-group wrapper translation units. A patch that no longer applies stops configure.
 find_package(Git REQUIRED)
 
-set(_src ${LLAMA_DIR}/tests/test-backend-ops.cpp)
-set(_tmp ${CMAKE_CURRENT_BINARY_DIR}/patch-work)
-set(_dst ${CMAKE_CURRENT_BINARY_DIR}/test-backend-ops-hex.cpp)
-file(GLOB _patches ${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch)
+set(_src_dir ${LLAMA_DIR}/tests/test-backend-ops)
+set(_tmp     ${CMAKE_CURRENT_BINARY_DIR}/patch-work)
+set(_dst_dir ${CMAKE_CURRENT_BINARY_DIR}/test-backend-ops-hex-src)
+file(GLOB _upstream_files "${_src_dir}/*.cpp" "${_src_dir}/*.h")
+list(SORT _upstream_files)
+file(GLOB _patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch")
 list(SORT _patches)
+file(GLOB _hex_incs "${CMAKE_CURRENT_SOURCE_DIR}/hexagon-ops/*.inc" "${CMAKE_CURRENT_SOURCE_DIR}/hexagon-ops/*.h")
+list(SORT _hex_incs)
 
 # git apply works outside a repository, on paths relative to the working directory. Inside one
 # (a build directory in this checkout) it skips the paths and still succeeds, so the search for
 # a repository stops above the work directory, and a skipped patch is an error.
 file(REMOVE_RECURSE ${_tmp})
-file(MAKE_DIRECTORY ${_tmp}/tests)
-file(COPY_FILE ${_src} ${_tmp}/tests/test-backend-ops.cpp)
+file(MAKE_DIRECTORY ${_tmp}/tests/test-backend-ops ${_dst_dir})
+foreach(_f IN LISTS _upstream_files)
+    get_filename_component(_bn "${_f}" NAME)
+    file(COPY_FILE "${_f}" "${_tmp}/tests/test-backend-ops/${_bn}")
+endforeach()
 foreach(_p IN LISTS _patches)
     execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}
             ${GIT_EXECUTABLE} apply --verbose --whitespace=nowarn ${_p}
         WORKING_DIRECTORY ${_tmp}
         RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
     if (NOT _rc EQUAL 0 OR _out MATCHES "Skipped patch")
-        message(FATAL_ERROR "tests: ${_p} does not apply to ${_src}:\n${_out}")
+        message(FATAL_ERROR "tests: ${_p} does not apply to ${_src_dir}:\n${_out}")
     endif()
 endforeach()
-file(COPY_FILE ${_tmp}/tests/test-backend-ops.cpp ${_dst} ONLY_IF_DIFFERENT)
+file(COPY_FILE "${LLAMA_DIR}/tests/backend-feature.h" "${CMAKE_CURRENT_BINARY_DIR}/backend-feature.h" ONLY_IF_DIFFERENT)
+foreach(_f IN LISTS _upstream_files)
+    get_filename_component(_bn "${_f}" NAME)
+    file(COPY_FILE "${_tmp}/tests/test-backend-ops/${_bn}" "${_dst_dir}/${_bn}" ONLY_IF_DIFFERENT)
+endforeach()
 file(REMOVE_RECURSE ${_tmp})
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_src} ${_patches})
 
-add_executable(test-backend-ops-hex ${_dst})
-target_include_directories(test-backend-ops-hex PRIVATE ${LLAMA_DIR}/tests)
-target_link_libraries(test-backend-ops-hex PRIVATE llama llama-common)
+set(_tbo_sources
+    ${_dst_dir}/main.cpp
+    ${_dst_dir}/common.cpp
+    ${_dst_dir}/example.cpp)
+foreach(_grp gemm conv attention recurrent fusion other)
+    set(_wrap "${_dst_dir}/${_grp}-hex.cpp")
+    set(_wrap_content "#include \"${_grp}.cpp\"\n#include \"hexagon-ops/${_grp}.inc\"\n")
+    file(WRITE "${_wrap}.tmp" "${_wrap_content}")
+    file(COPY_FILE "${_wrap}.tmp" "${_wrap}" ONLY_IF_DIFFERENT)
+    file(REMOVE "${_wrap}.tmp")
+    list(APPEND _tbo_sources "${_wrap}")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LLAMA_DIR}/tests/backend-feature.h ${_upstream_files} ${_patches} ${_hex_incs})
+
+add_executable(test-backend-ops-hex ${_tbo_sources})
+target_include_directories(test-backend-ops-hex PRIVATE
+    ${_dst_dir}
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${LLAMA_DIR}/tests)
+find_package(Threads REQUIRED)
+target_link_libraries(test-backend-ops-hex PRIVATE llama llama-common Threads::Threads)
 
 # Metadata of persistent buffers must not grow as graphs are allocated again (run on the target).
 add_executable(test-hexagon-metadata test-hexagon-metadata.cpp)
@@ -73,11 +103,14 @@ target_compile_features(test-hexagon-repack PRIVATE cxx_std_17)
 target_link_libraries(test-hexagon-repack PRIVATE ggml-base Threads::Threads)
 
 if (NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME hexagon-backend-ops-groups COMMAND test-backend-ops-hex --check-groups)
+    add_test(NAME hexagon-backend-ops-groups-long COMMAND test-backend-ops-hex --check-groups)
+    set_tests_properties(hexagon-backend-ops-groups-long PROPERTIES ENVIRONMENT "GGML_TEST_LONG_OPS=1")
     add_test(NAME hexagon-preempt-build-id COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test-hexagon-build-id.cmake)
     add_test(NAME hexagon-repack COMMAND test-hexagon-repack)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Pure C11 DSP preemption state/runtime/HMX tests (no Hexagon SDK required).
-        add_executable(test-hexagon-preempt-dsp test-hexagon-preempt-dsp.c)
+        add_executable(test-hexagon-preempt-dsp test-hexagon-preempt-dsp.c test-hexagon-preempt-batch.c)
         target_include_directories(test-hexagon-preempt-dsp PRIVATE ${_hexagon_src} ${_hexagon_src}/htp ${_hexagon_src}/stub)
         target_compile_features(test-hexagon-preempt-dsp PRIVATE c_std_11)
         add_test(NAME hexagon-preempt-dsp COMMAND test-hexagon-preempt-dsp)
@@ -146,6 +179,21 @@ if (NOT CMAKE_CROSSCOMPILING)
                             ENVIRONMENT "GGML_HEXAGON_AUTOPREEMPT=1;GGML_HEXAGON_ARCH=73")
                     endforeach()
                 endif()
+            endif()
+            if ("v73" IN_LIST GGML_HEXAGON_HTP_ARCHS)
+                target_compile_definitions(test-hexagon-split-state PRIVATE GGML_HEXAGON_STUB)
+                foreach(ms 0 25)
+                    add_test(NAME hexagon-mm-budget-${ms} COMMAND test-hexagon-split-state HTP0 --mm-budget)
+                    set_tests_properties(hexagon-mm-budget-${ms} PROPERTIES ENVIRONMENT
+                        "GGML_HEXAGON_ARCH=73;GGML_HEXAGON_OPFUSION=1;GGML_HEXAGON_MM_SELECT=1;GGML_HEXAGON_OP_BUDGET_MS=${ms}")
+                endforeach()
+                add_test(NAME hexagon-mm-budget-auto COMMAND test-hexagon-split-state HTP0 --mm-budget)
+                set_tests_properties(hexagon-mm-budget-auto PROPERTIES ENVIRONMENT
+                    "GGML_HEXAGON_ARCH=73;GGML_HEXAGON_OPFUSION=1;GGML_HEXAGON_MM_SELECT=3;GGML_HEXAGON_OP_BUDGET_MS=25")
+                add_test(NAME hexagon-ssm-alloc COMMAND test-hexagon-split-state HTP0 --ssm-alloc)
+                add_test(NAME hexagon-ssm-alloc-mm-only COMMAND test-hexagon-split-state HTP0 --ssm-alloc)
+                set_tests_properties(hexagon-ssm-alloc PROPERTIES ENVIRONMENT "GGML_HEXAGON_ARCH=73;GGML_HEXAGON_OPFUSION=1")
+                set_tests_properties(hexagon-ssm-alloc-mm-only PROPERTIES ENVIRONMENT "GGML_HEXAGON_ARCH=73;GGML_HEXAGON_OPFUSION=16")
             endif()
             add_test(NAME hexagon-split-state-plan COMMAND test-hexagon-split-state HTP0 --plan-only)
             add_test(NAME hexagon-split-norm-plan COMMAND test-hexagon-split-norm HTP0 --plan-only)

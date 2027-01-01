@@ -1946,6 +1946,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
         }
     }
 
+    const struct htp_batch_acquisition early = htp_batch_preacquire(ctx, bufs, n_bufs, &batch_prof.usecs);
+
     // Clean cache at the start of the batch
     htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
     qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
@@ -1964,7 +1966,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 
     mdev_group_init(ctx, req);
 
-    htp_batch_begin(ctx, &batch_prof.usecs);
+    htp_batch_begin(ctx, &batch_prof.usecs, early);
 
     work_queue_wakeup(ctx->hvx_queue);
     if (ctx->hmx_queue) {
@@ -2101,6 +2103,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 static void process_ops(struct htp_context * ctx) {
     dspqueue_t queue = ctx->dsp_queue;
     int err;
+    bool retry = false;
 
     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
@@ -2119,6 +2122,9 @@ static void process_ops(struct htp_context * ctx) {
         uint32_t flags   = 0;
 
         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
+        if (err == 0 || htp_queue_is_timeout(err)) {
+            ctx->preempt.queue_failures = 0;
+        }
         if (err == AEE_EWOULDBLOCK) {
 #ifdef HTP_YIELD_BETWEEN_OPS
             // Do not hold VTCM/HMX while the queue is empty. A release request that arrives while
@@ -2136,9 +2142,7 @@ static void process_ops(struct htp_context * ctx) {
         }
 
         if (err != 0) {
-            ctx->diag.read_errors++;
-            ctx->diag.read_err = (uint32_t) err;
-            htp_batch_queue_error(ctx, err);
+            retry = !htp_queue_is_timeout(err) && htp_queue_retry(ctx, err, true, false);
             break;
         }
 
@@ -2155,6 +2159,9 @@ static void process_ops(struct htp_context * ctx) {
     }
 
     (void) vtcm_release(ctx);
+    if (retry && !htp_batch_stopping(ctx) && !atomic_load(&ctx->preempt.fatal)) {
+        qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
+    }
 }
 
 static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
@@ -2163,7 +2170,14 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
     struct htp_handle * h = (struct htp_handle *) context;
     if (h && h->ctx) {
         process_ops(h->ctx);
-        htp_batch_answer_pending(h->ctx);
+        const int err = htp_batch_answer_pending(h->ctx);
+        // The SDK schedules callbacks. Record drain failures without spinning
+        // on a broken queue or waiting for another packet on the SDK thread.
+        if (htp_queue_is_timeout(err)) {
+            h->ctx->preempt.queue_failures = 0;
+        } else if (err) {
+            (void) htp_queue_retry(h->ctx, err, true, true);
+        }
     }
 }
 
@@ -2172,6 +2186,7 @@ static void htp_main_thread(void * context) {
     struct htp_preempt_rt_ops ops = htp_make_rt_ops(ctx);
 
     FARF(HIGH, "htp-main-thread: started");
+    ctx->preempt.queue_failures = 0;
 
     // Sample own TID and register full thread set BEFORE reading any queue packets or acquiring VTCM.
     int reg_rc = htp_preempt_rt_main_enter(&ctx->preempt, &ops);
@@ -2187,18 +2202,12 @@ static void htp_main_thread(void * context) {
             int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
             if (err == 0) {
                 process_ops(ctx);
-            } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
-                // The timed wait sometimes returns QuRT's own timeout code instead of AEE_EEXPIRED
-                // (seen on v73 while another process used the same CDSP)
-                continue;
+            } else if (htp_queue_is_timeout(err)) {
+                ctx->preempt.queue_failures = 0;
+            } else if (htp_queue_retry(ctx, err, false, false)) {
+                qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
             } else {
-                // Keep serving the queue: the host waits for every batch it sent, and nothing else
-                // would answer it once this thread is gone. Treating QURT_ETIMEDOUT as an error
-                // stopped this thread for good.
-                ctx->diag.peek_errors++;
-                ctx->diag.peek_err = (uint32_t) err;
-                htp_batch_queue_error(ctx, err);
-                qurt_sleep(1000);
+                break;
             }
         }
     }

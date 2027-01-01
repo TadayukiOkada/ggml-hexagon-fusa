@@ -58,6 +58,154 @@ static bool run(ggml_backend_sched_t sched, ggml_backend_t htp, ggml_cgraph * gr
     return ok;
 }
 
+// The normalized activation and QKV projection occupy adjacent allocations.
+// Freeing both before SSM_CONV can put the result part way into the QKV input.
+// Use a real scheduler allocation here, including the other live projections.
+static bool check_ssm_alloc(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts, int tokens,
+                            ggml_backend_sched_t reuse = nullptr, int seqs = 1, bool reserve = false) {
+    constexpr int width = 1024, channels = 6144;
+    ggml_init_params ip = { 48 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    auto * cw = ggml_init(ip);
+    auto * ctx = ggml_init(ip);
+    auto * x = ggml_new_tensor_2d(cw, GGML_TYPE_F32, width, tokens);
+    auto * state = ggml_new_tensor_3d(cw, GGML_TYPE_F32, 3, channels, seqs);
+    auto * kernel = ggml_new_tensor_2d(cw, GGML_TYPE_F32, 4, channels);
+    auto * norm = ggml_rms_norm(ctx, x, 1e-6f);
+    auto projection = [&](int rows) {
+        return ggml_mul_mat(ctx, ggml_new_tensor_2d(cw, GGML_TYPE_Q4_0, width, rows), norm);
+    };
+    auto * qkv = projection(channels);
+    auto * alpha = projection(16);
+    auto * beta = projection(16);
+    auto * gate = projection(2048);
+    auto * qkv3 = ggml_reshape_3d(ctx, qkv, channels, tokens / seqs, seqs);
+    auto * cat = ggml_concat(ctx, state, ggml_transpose(ctx, qkv3), 0);
+    auto * conv = ggml_ssm_conv(ctx, cat, kernel);
+    auto * graph = ggml_new_graph(ctx);
+    for (auto * out : {conv, alpha, beta, gate}) {
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    auto * weights = ggml_backend_alloc_ctx_tensors(cw, htp);
+    GGML_ASSERT(weights);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(weights, 0);
+    if (reuse) {
+        const bool ok = reserve ? ggml_backend_sched_reserve(reuse, graph) :
+            ggml_backend_sched_alloc_graph(reuse, graph) && ggml_backend_sched_get_tensor_backend(reuse, conv) == htp;
+        ggml_backend_sched_reset(reuse);
+        ggml_backend_buffer_free(weights);
+        ggml_free(ctx);
+        ggml_free(cw);
+        return ok;
+    }
+    boundary b {conv};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    opts.cap->clear();
+    const bool ok = run(sched, htp, graph, {norm, qkv, alpha, beta, gate, cat, conv});
+    const bool fused = opts.cap->has("SSM_CONV+CONCAT");
+    const bool pass = ok && opts.cap->has("MUL_MAT_NX") &&
+                      (split_enabled(opts.fusion, HTP_FUSE_CONCAT_SSM_CONV) ? fused :
+                       (!fused && opts.cap->has("CONCAT") && opts.cap->has("SSM_CONV")));
+    if (!pass) {
+        std::fprintf(stderr, "SSM allocation failed: computed=%d ops=[%s]\n", ok, opts.cap->summary().c_str());
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+    ggml_free(cw);
+    return pass;
+}
+
+// Keep total token count fixed. Switching slots alone should not force a sync and re-reserve.
+static bool check_ssm_slots(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
+    boundary b {nullptr};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    bool ok = check_ssm_alloc(htp, cpu, opts, 512, sched, 2, true);
+    unsigned replans = 0;
+    ggml_backend_sched_set_realloc_callback(sched, [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) {
+        ++*static_cast<unsigned *>(data);
+    }, &replans);
+    for (int seqs : {2, 1, 2, 1}) {
+        ok = ok && check_ssm_alloc(htp, cpu, opts, 512, sched, seqs);
+    }
+    ggml_backend_sched_free(sched);
+    if (!ok || replans) {
+        std::fprintf(stderr, "SSM slot switch: allocated=%d replans=%u\n", ok, replans);
+    }
+    return ok && !replans;
+}
+
+#ifdef GGML_HEXAGON_STUB
+// Exercise selection, lowering and fusion on the v73 STUB. Four expert ids
+// per token give the same number of rows as the dense case.
+static bool check_mm_budget(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts,
+                            bool expert, int rows, int count, int width, const char * expected,
+                            ggml_type type = GGML_TYPE_F8_E4M3) {
+    ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    auto * cw = ggml_init(ip);
+    auto * ctx = ggml_init(ip);
+    auto * graph = ggml_new_graph(ctx);
+    auto * x = expert ? ggml_new_tensor_3d(cw, GGML_TYPE_F32, 256, 1, rows / 4) :
+                        ggml_new_tensor_2d(cw, GGML_TYPE_F32, 256, rows);
+    auto * ids = expert ? ggml_new_tensor_2d(cw, GGML_TYPE_I32, 4, rows / 4) : nullptr;
+    ggml_tensor * outputs[3] = {};
+    for (int i = 0; i < count; ++i) {
+        auto * w = ggml_new_tensor_3d(cw, type, 256, width, expert ? 4 : 1);
+        auto * scale = type == GGML_TYPE_F8_E4M3 ? ggml_new_tensor_1d(cw, GGML_TYPE_F32, expert ? 4 : 1) : nullptr;
+        outputs[i] = expert ? ggml_mul_mat_id_ext(ctx, w, x, ids, scale, nullptr) :
+                              ggml_mul_mat_ext(ctx, w, x, scale, nullptr);
+        ggml_set_output(outputs[i]);
+        ggml_build_forward_expand(graph, outputs[i]);
+    }
+    auto * weights = ggml_backend_alloc_ctx_tensors(cw, htp);
+    GGML_ASSERT(weights);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(weights, 0);
+    boundary b {nullptr};
+    auto sched = make_scheduler(htp, cpu, false, b);
+    opts.cap->clear();
+    const bool ok = run(sched, htp, graph, {outputs[0], outputs[1], outputs[2]});
+    const auto ops = opts.cap->summary();
+    const bool pass = ok && ops == expected;
+    if (!pass) {
+        std::fprintf(stderr, "NX budget: expert=%d rows=%d count=%d width=%d computed=%d ops=[%s] expected=[%s]\n",
+                     expert, rows, count, width, ok, ops.c_str(), expected);
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+    ggml_free(cw);
+    return pass;
+}
+
+static bool check_mm_budgets(ggml_backend_t htp, ggml_backend_t cpu, const run_opts & opts) {
+    const char * limit = std::getenv("GGML_HEXAGON_OP_BUDGET_MS");
+    const char * mode = std::getenv("GGML_HEXAGON_MM_SELECT");
+    if (!opts.cap || !limit || !mode) return false;
+    const bool enabled = std::atoi(limit) > 0;
+    if (std::atoi(mode) == 3) {
+        // At this width only the expert case falls back to HVX (2 x 19.18 ms).
+        return check_mm_budget(htp, cpu, opts, true, 256, 2, 5121, "MUL_MAT_ID,MUL_MAT_ID") &&
+               check_mm_budget(htp, cpu, opts, true, 256, 2, 5120, "MUL_MAT_ID_NX") &&
+               check_mm_budget(htp, cpu, opts, false, 256, 2, 5121, "MUL_MAT_NX");
+    }
+    bool ok = true;
+    for (bool id : {false, true}) {
+        const char * nx = id ? "MUL_MAT_ID_NX" : "MUL_MAT_NX";
+        const char * pair = id ? "MUL_MAT_ID,MUL_MAT_ID" : "MUL_MAT,MUL_MAT";
+        const char * tail = id ? "MUL_MAT_ID_NX,MUL_MAT_ID" : "MUL_MAT_NX,MUL_MAT";
+        // HVX only. At 9.59 ms each the third weight would cross 25 ms.
+        ok &= check_mm_budget(htp, cpu, opts, id, 128, 2, 5121, nx);
+        ok &= check_mm_budget(htp, cpu, opts, id, 128, 3, 5121, enabled ? tail : nx);
+        ok &= check_mm_budget(htp, cpu, opts, id, 256, 2, 5121, enabled ? pair : nx);
+        // No scale storage growth, so the third weight reuses the solved kernel.
+        ok &= check_mm_budget(htp, cpu, opts, id, 288, 3, 5120, enabled ? tail : nx, GGML_TYPE_Q4_0);
+    }
+    return ok;
+}
+#endif
+
 static void fill(ggml_tensor * t, float value) {
     std::vector<float> x(ggml_nelements(t), value);
     ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
@@ -427,6 +575,13 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     auto * cell = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, size, 1);
     auto * move = ggml_cpy(ctx, view, cell);
     ggml_build_forward_expand(graph, move);
+    if (reader == 9) {
+        // Match llama.cpp build_rs when n_rs == n_seqs: a dead 0-row extra-state
+        // view and copy referencing gather must not block moved-state fusion.
+        auto * extra_src = ggml_view_2d(ctx, gather, size, 0, gather->nb[1], gather->nb[1]);
+        auto * extra_dst = ggml_view_2d(ctx, input,  size, 0, input->nb[1],  input->nb[1]);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, extra_src, extra_dst));
+    }
     auto * state = ggml_reshape_4d(ctx, cell, hd, hd, heads, 1);
     auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, heads, 1);
     auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, 1);
@@ -465,6 +620,7 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
             break;
         }
         case 8: src = ggml_view_1d(ctx, pre_scores, size, scores * sizeof(float)); break;
+        case 9: src = ggml_view_1d(ctx, out, scores, 0); break;
         default:
             ggml_free(ctx);
             return false;
@@ -490,9 +646,9 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     if (ok && opts.check_fusion && opts.cap) {
         if (!split_enabled(opts.fusion, HTP_FUSE_GDN_CPY)) {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
-        } else if ((reader == 0 || reader == 6) && split_enabled(opts.fusion, HTP_FUSE_GDN_STATE)) {
+        } else if ((reader == 0 || reader == 6 || reader == 9) && split_enabled(opts.fusion, HTP_FUSE_GDN_STATE)) {
             fusion_ok = split ? opts.cap->has_unfused("GATED_DELTA_NET") : opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
-        } else if (reader == 1 || reader == 2 || (!split && (reader == 0 || reader == 6))) {
+        } else if (reader == 1 || reader == 2 || (!split && (reader == 0 || reader == 6 || reader == 9))) {
             fusion_ok = opts.cap->has("GATED_DELTA_NET+CPY") && !opts.cap->has("GATED_DELTA_NET+GET_ROWS+CPY+CPY");
         } else {
             fusion_ok = opts.cap->has_unfused("GATED_DELTA_NET");
@@ -504,7 +660,7 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
     }
     int wrong = 0;
     if (ok && !opts.plan_only) {
-        const bool reads_scores = reader == 0 || reader == 6;
+        const bool reads_scores = reader == 0 || reader == 6 || reader == 9;
         wrong += mismatches(cell, [](size_t) { return 2.0f; });
         wrong += mismatches(late, [reads_scores](size_t) { return reads_scores ? 0.0f : 4.0f; });
         if (reader == 5) {
@@ -527,9 +683,19 @@ static bool check_store(ggml_backend_t htp, ggml_backend_t cpu, int reader, bool
 int main(int argc, char ** argv) {
     const char * dev_name = "HTP0";
     run_opts opts;
+    bool ssm_alloc = false;
+#ifdef GGML_HEXAGON_STUB
+    bool mm_budget = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--plan-only") == 0) {
             opts.plan_only = true;
+#ifdef GGML_HEXAGON_STUB
+        } else if (std::strcmp(argv[i], "--mm-budget") == 0) {
+            opts.plan_only = mm_budget = true;
+#endif
+        } else if (std::strcmp(argv[i], "--ssm-alloc") == 0) {
+            opts.plan_only = ssm_alloc = true;
         } else {
             dev_name = argv[i];
         }
@@ -547,7 +713,15 @@ int main(int argc, char ** argv) {
     auto htp = ggml_backend_init_by_name(dev_name, nullptr);
     auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     int rc = 77;
-    if (htp && cpu) {
+#ifdef GGML_HEXAGON_STUB
+    if (htp && cpu && mm_budget) {
+        rc = check_mm_budgets(htp, cpu, opts) ? 0 : 1;
+    } else
+#endif
+    if (htp && cpu && ssm_alloc) {
+        rc = check_ssm_alloc(htp, cpu, opts, 1) && check_ssm_alloc(htp, cpu, opts, 512) &&
+             check_ssm_slots(htp, cpu, opts) ? 0 : 1;
+    } else if (htp && cpu) {
         rc = 0;
         static constexpr move_path move_paths[] = {
             move_path::direct, move_path::copied, move_path::shared
@@ -587,7 +761,7 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 10; ++i) {
             for (int si = 0; si < 2; ++si) {
                 if (!check_store(htp, cpu, i, si != 0, opts)) {
                     rc = 1;

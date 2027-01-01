@@ -65,6 +65,7 @@
 #include "htp-common.h"
 #include "htp-kparams.h"
 #include "htp-fusion.h"
+#include "htp-v73-ssm.h"
 #include "htp-lower.h"
 #include "htp-budget.h"
 #include "htp-preempt-host.h"
@@ -3775,7 +3776,7 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
         }
     }
 
-    GGML_UNUSED(params);
+    htp_v73_ssm_alloc_deps(gf, params);
 }
 
 static uint64_t ggml_hexagon_session_key(const ggml_hexagon_session * sess) {
@@ -4761,8 +4762,10 @@ static bool ggml_hexagon_init(ggml_backend_reg * reg) {
     size_t MiB = 1024 * 1024;
 
     // Update vmem default
-    opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    opt_vmem        = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
+    opt_dma64       = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    opt_mbuf_dyn    = htp_fusa_iova32_mbuf_cap(512ul * MiB, opt_dma64);
+    opt_mbuf_static = htp_fusa_iova32_mbuf_cap(1024ul * MiB, opt_dma64);
     if (str_budget) {
         opt_op_budget_ms = atof(str_budget);
     }

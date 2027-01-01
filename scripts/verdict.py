@@ -78,7 +78,7 @@ COMPARE_ABBA = {"mtp", "lora"}
 # known-failures.txt allows these a larger error with the default GGML_HEXAGON_MM_FWHT=1, so their run without
 # FWHT (device-tests.sh: <op>_FWHT0) has to be there.
 FWHT_OPS = ("MUL_MAT", "MUL_MAT_ID", "MUL_MAT_GLU", "MUL_MAT_ADD_RESIDUAL", "NORM_MUL_MAT", "MUL_MAT_FUSION", "MUL_MAT_ADD",
-            "MUL_MAT_ID_SHARED")
+            "MUL_MAT_ID_SHARED", "MUL_MAT_EPILOGUE", "MUL_MAT_GROUP")
 
 
 def read_lines(path, errors="replace"):

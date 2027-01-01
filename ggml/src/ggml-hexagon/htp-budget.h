@@ -31,6 +31,8 @@ static inline bool htp_mm_can_reuse_kernel(htp_op_code opcode, const struct ggml
 
 // Null if the op has a supported kernel and fits the time budget.
 const char * htp_kparams_reject_reason(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op);
+bool htp_mm_nx_within_budget(int kernel_type, const ggml_tensor * const * weights, size_t n_weights,
+                             const ggml_tensor * act, const ggml_tensor * ids);
 bool htp_ssm_conv_fused_within_budget(const struct ggml_hexagon_session * sess, const struct htp_opnode & node);
 
 #endif // HTP_BUDGET_H

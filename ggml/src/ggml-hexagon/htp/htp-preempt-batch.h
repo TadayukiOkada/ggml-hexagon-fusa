@@ -13,8 +13,8 @@
 //     host may have sent them before it knew, they read what is missing, and a peer would take that for good.
 //     An error that only the host has seen comes with the request (failed). The host does not drop the batches
 //     of a failed session: only the DSP can publish the error in the right order, and for every kind of sync.
-//   - Every request that was read is answered once. After a fatal error the main thread stays on its queue
-//     until the stop and answers what the host still sends with a failure, without VTCM, HMX or workers.
+//   - Every request that was read is answered once. After a fatal error the main thread answers pending
+//     requests with a failure, without VTCM, HMX or workers, until stop or a broken queue.
 
 #include "allreduce-ops.h"
 #include "htp-ctx.h"
@@ -31,9 +31,7 @@ static int  proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * buf
 static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_req * req,
                             const struct dspqueue_buffer * dbuf);
 
-static inline bool htp_vtcm_held(struct htp_context * ctx) {
-    return atomic_load_explicit(&ctx->preempt.vtcm_held, memory_order_acquire) != 0u;
-}
+#include "htp-preempt-batch-start.h"
 
 // Before polling for requests. VTCM is not held here, so a release request can only be a late callback of
 // an earlier hold; left set, it would end the poll loop before the request is read, over and over.
@@ -44,71 +42,9 @@ static void htp_batch_poll_begin(struct htp_context * ctx) {
     }
 }
 
-// In place of prep_op_bufs(). The queues are suspended and flushed since the end of the previous batch.
-static void htp_batch_prep_bufs(struct htp_context * ctx, struct htp_buf_desc * bufs, uint32_t n_bufs) {
-    ctx->preempt.unmapped_bufs = NULL;
-    if (htp_vtcm_held(ctx)) {
-        uint64_t m_reuse = 0;
-        bool     missing = false;
-        for (uint32_t i = 0; i < n_bufs; i++) {
-            missing |= !reuse_buf(ctx, &m_reuse, &bufs[i]);  // leaves base 0 if there is no mapping
-        }
-        if (!missing) {
-            return;
-        }
-        if (vtcm_release(ctx) != AEE_SUCCESS) {
-            ctx->preempt.unmapped_bufs = bufs;  // the session is quarantined, htp_batch_begin() refuses the batch
-            return;
-        }
-        if (ctx->preempt.hstate) {
-            atomic_fetch_add_explicit(&ctx->preempt.hstate->map_releases, 1u, memory_order_relaxed);
-        }
-    }
-    if (!prep_op_bufs(ctx, bufs, n_bufs)) {
-        ctx->preempt.unmapped_bufs = bufs;
-        FARF(ERROR, "ggml-hex: a buffer of this batch cannot be mapped, the batch fails");
-        if (ctx->preempt.hstate) {
-            atomic_fetch_add_explicit(&ctx->preempt.hstate->map_errors, 1u, memory_order_relaxed);
-            htp_preempt_record_first_error(ctx->preempt.hstate, HTP_PREEMPT_STAGE_MAP, (uint32_t) AEE_ENOMEMORY);
-        }
-    }
-}
-
 static inline bool htp_batch_is_mapped(const struct htp_context * ctx, const struct htp_tensor * t) {
     const struct htp_buf_desc * bufs = (const struct htp_buf_desc *) ctx->preempt.unmapped_bufs;
     return !bufs || (t && bufs[t->bi].base != 0);
-}
-
-// After the buffers are mapped. The wait is taken out of the batch time in *start_ticks: it is time that
-// other clients used, and it was outside the batch when the acquire came before the request.
-static void htp_batch_begin(struct htp_context * ctx, uint64_t * start_ticks) {
-    struct htp_preempt_rt * rt = &ctx->preempt;
-    rt->batch_err = 0u;
-    if (ctx->hmx_queue) {
-        htp_preempt_hmx_clear_error(&ctx->hmx_queue->hmx);
-        ctx->hmx_queue->hmx.measure = ctx->profiler != 0;
-    }
-
-    if (rt->session_failed != 0u && htp_vtcm_held(ctx)) {
-        (void) vtcm_release(ctx);  // nothing here needs it, and a yield would wait to get it back
-    }
-    int rc = rt->unmapped_bufs ? AEE_ENOMEMORY : AEE_EBADSTATE;
-    if (rt->session_failed == 0u && (!rt->unmapped_bufs || htp_vtcm_held(ctx))) {
-        const uint64_t t0 = HAP_perf_get_qtimer_count();
-        rc = vtcm_acquire(ctx);
-        *start_ticks += HAP_perf_get_qtimer_count() - t0;
-    }
-
-    if (rc == AEE_SUCCESS && atomic_load_explicit(&rt->fatal, memory_order_acquire) != 0u) {
-        rc = AEE_EBADSTATE;  // still held after a failed release
-    }
-    if (rc != AEE_SUCCESS) {
-        rt->batch_err = (uint32_t) rc;
-        if (ctx->hmx_queue) {
-            // WAKEUP and SUSPEND still pass through the queue: keep the worker from asking for HMX
-            htp_preempt_hmx_fail(&ctx->hmx_queue->hmx, (uint32_t) rc, HTP_PREEMPT_REASON_OK);
-        }
-    }
 }
 
 // An op of a failed batch. Sync ops need no VTCM, and the others only publish the failure.
@@ -250,6 +186,10 @@ static void htp_batch_end(struct htp_context * ctx, struct htp_ops_context * oct
 static inline bool htp_queue_is_timeout(int err) {
     // The timed waits sometimes return QuRT's own code instead of AEE_EEXPIRED (seen on v73)
     return err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT;
+}
+
+static inline bool htp_queue_permanent_error(int err) {
+    return err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM;
 }
 
 static inline bool htp_batch_stopping(struct htp_context * ctx) {
@@ -428,13 +368,34 @@ static void htp_batch_bad_request(struct htp_context * ctx) {
                               HTP_PREEMPT_REASON_BAD_REQUEST);
 }
 
-static void htp_batch_queue_error(struct htp_context * ctx, int err) {
-    FARF(ERROR, "ggml-hex: dspqueue peek or read failed: 0x%08x", (unsigned) err);
+// Only a consumed packet or a timeout resets the streak. A peek can keep
+// succeeding on the same unread packet. Never sleep here while VTCM is held.
+static bool htp_queue_retry(struct htp_context * ctx, int err, bool read, bool draining) {
+    const uint32_t count = ++ctx->preempt.queue_failures;
+    const uint32_t limit = draining ? 16u : 1000u;
+    const bool terminal = htp_queue_permanent_error(err) || count > limit;
     htp_preempt_handle_count_queue_error(ctx->preempt.hstate, (uint32_t) err);
+    if (read) {
+        ctx->diag.read_errors++;
+        ctx->diag.read_err = (uint32_t) err;
+    } else {
+        ctx->diag.peek_errors++;
+        ctx->diag.peek_err = (uint32_t) err;
+    }
+    if (terminal && !draining) {
+        htp_preempt_rt_mark_fatal(&ctx->preempt, HTP_PREEMPT_STAGE_QUEUE, (uint32_t) err,
+                                  read ? HTP_PREEMPT_REASON_READ_FAILED : HTP_PREEMPT_REASON_PEEK_FAILED);
+    }
+    if (count <= 8 || count % 100 == 0 || (terminal && count <= limit + 1)) {
+        FARF(ERROR, "dspqueue %s failed: 0x%08x (%u in a row, drain %u)",
+             read ? "read" : "peek", (unsigned) err, (unsigned) count, (unsigned) draining);
+    }
+    return !terminal;
 }
 
-// Answer what is already in the queue of a failed session. Does not wait.
-static void htp_batch_answer_pending(struct htp_context * ctx) {
+// Answer what is already in a failed session's queue. The first fatal
+// reason must survive even if reading the pending requests also fails.
+static int htp_batch_answer_pending(struct htp_context * ctx) {
     while (atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire) != 0u && !htp_batch_stopping(ctx)) {
         struct htp_opbatch_req req;
         struct dspqueue_buffer dbuf;
@@ -443,30 +404,35 @@ static void htp_batch_answer_pending(struct htp_context * ctx) {
         uint32_t flags   = 0;
         const int err = dspqueue_read_noblock(ctx->dsp_queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size,
                                               (uint8_t *) &req);
-        if (htp_queue_is_timeout(err)) {
-            return;
-        }
         if (err != 0) {
-            htp_batch_queue_error(ctx, err);
-            return;
+            return err;
         }
+        ctx->preempt.queue_failures = 0;
         if (r_size < sizeof(req) || n_dbufs != 1) {
             continue;  // already fatal
         }
         process_opbatch(ctx, &req, &dbuf);
     }
+    return 0;
 }
 
-// Main thread of a failed session, after its normal loop and before it parks for the stop.
+// Allow a failed session a short, separate retry window before parking.
+// A healthy but empty queue must still serve requests until the host stops it.
 static void htp_batch_serve_failed(struct htp_context * ctx) {
+    ctx->preempt.queue_failures = 0;
     while (atomic_load_explicit(&ctx->preempt.fatal, memory_order_acquire) != 0u && !htp_batch_stopping(ctx)) {
         uint32_t flags = 0, n_bufs = 0, size = 0;
-        const int err = dspqueue_peek(ctx->dsp_queue, &flags, &n_bufs, &size, HTP_BATCH_PEEK_US);
-        if (err == 0) {
-            htp_batch_answer_pending(ctx);
-        } else if (!htp_queue_is_timeout(err)) {
-            htp_batch_queue_error(ctx, err);
+        int err = dspqueue_peek(ctx->dsp_queue, &flags, &n_bufs, &size, HTP_BATCH_PEEK_US);
+        const bool read = err == 0;
+        if (read) {
+            err = htp_batch_answer_pending(ctx);
+        }
+        if (!err || htp_queue_is_timeout(err)) {
+            ctx->preempt.queue_failures = 0;
+        } else if (htp_queue_retry(ctx, err, read, true)) {
             qurt_sleep(HTP_BATCH_ERR_SLEEP_US);
+        } else {
+            break;
         }
     }
 }

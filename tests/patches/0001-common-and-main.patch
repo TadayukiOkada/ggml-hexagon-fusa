@@ -1,0 +1,110 @@
+diff --git a/tests/test-backend-ops/common.cpp b/tests/test-backend-ops/common.cpp
+index 843894f..25e63ec 100644
+--- a/tests/test-backend-ops/common.cpp
++++ b/tests/test-backend-ops/common.cpp
+@@ -1304,15 +1304,15 @@ test_status_t test_case::eval(ggml_backend_t backend1,
+         const char * bn1 = ggml_backend_name(ud->backend1);
+         const char * bn2 = ggml_backend_name(ud->backend2);
+ 
+-        if (t1->op == GGML_OP_NONE) {
+-            // sentinels must be unchanged
++        if (t1->op == GGML_OP_NONE || (t1->op == GGML_OP_CONT && !ud->tc->run_whole_graph())) {
++            // Sentinels and standalone contiguous copies must match byte for byte.
+             std::vector<uint8_t> t1_data(ggml_nbytes(t1));
+             std::vector<uint8_t> t2_data(ggml_nbytes(t2));
+             ggml_backend_tensor_get(t1, t1_data.data(), 0, ggml_nbytes(t1));
+             ggml_backend_tensor_get(t2, t2_data.data(), 0, ggml_nbytes(t2));
+ 
+             if (memcmp(t1_data.data(), t2_data.data(), ggml_nbytes(t1)) != 0) {
+-                printf("sentinel mismatch: %s ", t1->name);
++                printf("tensor byte mismatch: %s ", t1->name);
+                 ud->ok = false;
+                 return true;
+             }
+@@ -1561,7 +1561,8 @@ bool test_case::eval_support(ggml_backend_t backend, const char * op_names_filte
+ 
+     gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+ 
+-    ggml_tensor * out = build_graph(ctx.get());
++    ggml_context_ptr ctx_weights(use_weight_context() ? ggml_init(params) : nullptr);
++    ggml_tensor *    out = build_graph(ctx.get(), ctx_weights.get());
+     current_op_name   = op_desc(out);
+ 
+     if (!matches_filter(out, op_names_filter)) {
+@@ -1569,6 +1570,12 @@ bool test_case::eval_support(ggml_backend_t backend, const char * op_names_filte
+     }
+ 
+     bool supported = ggml_backend_supports_op(backend, out);
++    if (run_whole_graph()) {
++        // as eval: such a test runs only if every node is supported
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
++            supported = supported && ggml_backend_supports_op(backend, t);
++        }
++    }
+ 
+     std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
+     std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+diff --git a/tests/test-backend-ops/common.h b/tests/test-backend-ops/common.h
+index 7f42200..ae4a666 100644
+--- a/tests/test-backend-ops/common.h
++++ b/tests/test-backend-ops/common.h
+@@ -453,6 +453,20 @@ void add_perf_cases_recurrent(test_cases_t & test_cases);
+ void add_perf_cases_fusion   (test_cases_t & test_cases);
+ void add_perf_cases_other    (test_cases_t & test_cases);
+ 
++void add_hexagon_eval_cases_gemm     (test_cases_t & test_cases);
++void add_hexagon_eval_cases_conv     (test_cases_t & test_cases);
++void add_hexagon_eval_cases_attention(test_cases_t & test_cases);
++void add_hexagon_eval_cases_recurrent(test_cases_t & test_cases);
++void add_hexagon_eval_cases_fusion   (test_cases_t & test_cases);
++void add_hexagon_eval_cases_other    (test_cases_t & test_cases);
++
++void add_hexagon_perf_cases_gemm     (test_cases_t & test_cases);
++void add_hexagon_perf_cases_conv     (test_cases_t & test_cases);
++void add_hexagon_perf_cases_attention(test_cases_t & test_cases);
++void add_hexagon_perf_cases_recurrent(test_cases_t & test_cases);
++void add_hexagon_perf_cases_fusion   (test_cases_t & test_cases);
++void add_hexagon_perf_cases_other    (test_cases_t & test_cases);
++
+ // FA vec (Q,NE) forced-config slice on Metal, in attention.cpp
+ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter, const char * params_filter, const char * test_file_path);
+ 
+diff --git a/tests/test-backend-ops/main.cpp b/tests/test-backend-ops/main.cpp
+index 0714198..0a71e63 100644
+--- a/tests/test-backend-ops/main.cpp
++++ b/tests/test-backend-ops/main.cpp
+@@ -247,6 +247,12 @@ static test_cases_t make_test_cases_eval() {
+     add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_eval_cases_recurrent);
+     add_group_cases(test_cases, TEST_GROUP_FUSION,    add_eval_cases_fusion);
+     add_group_cases(test_cases, TEST_GROUP_OTHER,     add_eval_cases_other);
++    add_group_cases(test_cases, TEST_GROUP_GEMM,      add_hexagon_eval_cases_gemm);
++    add_group_cases(test_cases, TEST_GROUP_CONV,      add_hexagon_eval_cases_conv);
++    add_group_cases(test_cases, TEST_GROUP_ATTENTION, add_hexagon_eval_cases_attention);
++    add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_hexagon_eval_cases_recurrent);
++    add_group_cases(test_cases, TEST_GROUP_FUSION,    add_hexagon_eval_cases_fusion);
++    add_group_cases(test_cases, TEST_GROUP_OTHER,     add_hexagon_eval_cases_other);
+     return test_cases;
+ }
+ 
+@@ -259,6 +265,12 @@ static test_cases_t make_test_cases_perf() {
+     add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_perf_cases_recurrent);
+     add_group_cases(test_cases, TEST_GROUP_FUSION,    add_perf_cases_fusion);
+     add_group_cases(test_cases, TEST_GROUP_OTHER,     add_perf_cases_other);
++    add_group_cases(test_cases, TEST_GROUP_GEMM,      add_hexagon_perf_cases_gemm);
++    add_group_cases(test_cases, TEST_GROUP_CONV,      add_hexagon_perf_cases_conv);
++    add_group_cases(test_cases, TEST_GROUP_ATTENTION, add_hexagon_perf_cases_attention);
++    add_group_cases(test_cases, TEST_GROUP_RECURRENT, add_hexagon_perf_cases_recurrent);
++    add_group_cases(test_cases, TEST_GROUP_FUSION,    add_hexagon_perf_cases_fusion);
++    add_group_cases(test_cases, TEST_GROUP_OTHER,     add_hexagon_perf_cases_other);
+     return test_cases;
+ }
+ 
+@@ -352,7 +364,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+             test_cases.end());
+     }
+ 
+-    if (mode == MODE_GRAD || mode == MODE_SUPPORT) {
++    if (mode == MODE_GRAD) {
+         test_cases.erase(std::remove_if(test_cases.begin(), test_cases.end(),
+             [](const std::unique_ptr<test_case> & tc) { return tc->run_whole_graph(); }),
+             test_cases.end());
