@@ -587,12 +587,15 @@ SenseVoice-only package. All layouts include `run-sensevoice.sh`, source pins,
 patch hashes and third-party licenses, and reuse the host backend and skels
 from the same build. Both speech runtimes may be enabled together.
 
-CPU validation needs no Hexagon SDK or downloaded model. The reference test
-creates a small deterministic model and compares F32/F16 embedding inference
-against an independent NumPy SAN-M/CTC implementation; the backend test also
-checks persistent weights across graph shapes and the padded, masked attention
-against a direct computation. Packaging tests exercise all
-three layouts and argument/library routing.
+CPU validation needs no Hexagon SDK or downloaded model. Native CTest runs
+the upstream VAD frame and query embedding tests alongside the backend,
+CLI help and JSON tests. The backend test checks persistent weights across
+graph shapes and compares padded, masked attention with a direct computation.
+The Python test uses a small deterministic model and an independent NumPy
+SAN-M/CTC implementation to check F32 and F16 query embeddings. At 16 kHz,
+399 samples yield an empty result and 400 samples supply the first complete
+25 ms window. Packaging tests cover all three layouts and argument and
+library routing.
 
 ```sh
 cmake -S sensevoice -B build-sensevoice-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release

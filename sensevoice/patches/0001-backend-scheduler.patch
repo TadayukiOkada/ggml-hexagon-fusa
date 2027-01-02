@@ -1,5 +1,5 @@
 diff --git a/runtime/llama.cpp/funasr-sensevoice/funasr-sensevoice.cpp b/runtime/llama.cpp/funasr-sensevoice/funasr-sensevoice.cpp
-index 778eaee..b7cc09a 100644
+index afbf3b9..002c0e1 100644
 --- a/runtime/llama.cpp/funasr-sensevoice/funasr-sensevoice.cpp
 +++ b/runtime/llama.cpp/funasr-sensevoice/funasr-sensevoice.cpp
 @@ -9,6 +9,7 @@
@@ -10,15 +10,15 @@ index 778eaee..b7cc09a 100644
 
  #include <cmath>
  #include <cstdint>
-@@ -42,6 +43,7 @@ static std::vector<float> compute_fbank(std::vector<float> wav,int&T_out){
-   std::vector<std::vector<float>> fb(NMEL,std::vector<float>(NBIN,0.0f));
-   for(int m=0;m<NMEL;m++){float L=ml+m*dm,C=ml+(m+1)*dm,R=ml+(m+2)*dm;
-     for(int k=0;k<NBIN;k++){float mf=melf(bw*k); if(mf>L&&mf<R)fb[m][k]=mf<=C?(mf-L)/(C-L):(R-mf)/(R-C);}}
-+  if(wav.size()<WINLEN){T_out=0;return {};}
-   int N=wav.size(),T=(N-WINLEN)/SHIFT+1; std::vector<std::vector<float>> feat(T,std::vector<float>(NMEL));
-   std::vector<float> re(NFFT),im(NFFT),fr(WINLEN); const float fl=1.1920929e-07f;
-   for(int t=0;t<T;t++){const float*s=wav.data()+t*SHIFT; double mn=0; for(int i=0;i<WINLEN;i++)mn+=s[i]; mn/=WINLEN;
-@@ -62,8 +64,8 @@ struct model { cfg c; ggml_context*ctx_w=nullptr; std::map<std::string,ggml_tens
+@@ -24,7 +25,6 @@ static const float LN_EPS = 1e-5f;
+ #define FUNASR_AUDIO_IMPLEMENTATION
+ #include "funasr_audio.h"
+ #include "funasr_vad.h"     // built-in FSMN-VAD front end (--vad segmentation)
+-#include "funasr_embed.h"
+ #include <utility>
+ static const int FS=16000,WINLEN=400,SHIFT=160,NFFT=512,NMEL=80,LFR_M=7,LFR_N=6;
+ static const float PREEMPH=0.97f,LOWF=20.0f,HIGHF=8000.0f;
+@@ -64,8 +64,8 @@ struct model { cfg c; ggml_context*ctx_w=nullptr; std::map<std::string,ggml_tens
 
  static ggml_tensor* lin(ggml_context*c,ggml_tensor*w,ggml_tensor*b,ggml_tensor*x){auto y=ggml_mul_mat(c,w,x);return b?ggml_add(c,y,b):y;}
  static ggml_tensor* lnorm(ggml_context*c,ggml_tensor*x,ggml_tensor*g,ggml_tensor*b){return ggml_add(c,ggml_mul(c,ggml_norm(c,x,LN_EPS),g),b);}
@@ -29,7 +29,7 @@ index 778eaee..b7cc09a 100644
    ggml_tensor*qkv=lin(c,m.g(p+"linear_q_k_v.weight"),m.g(p+"linear_q_k_v.bias"),x); size_t nb1=qkv->nb[1];
    ggml_tensor*q=ggml_cont(c,ggml_view_2d(c,qkv,D,T,nb1,0));
    ggml_tensor*k=ggml_cont(c,ggml_view_2d(c,qkv,D,T,nb1,(size_t)D*sizeof(float)));
-@@ -71,16 +73,13 @@ static ggml_tensor* sanm_attn(ggml_context*c,model&m,const std::string&p,ggml_te
+@@ -73,16 +73,13 @@ static ggml_tensor* sanm_attn(ggml_context*c,model&m,const std::string&p,ggml_te
    const int pad=(K-1)/2; ggml_tensor*fk=m.g(p+"fsmn_block.weight");
    ggml_tensor*vp=ggml_pad_ext(c,v,0,0,pad,pad,0,0,0,0); ggml_tensor*fsmn=v;
    for(int j=0;j<K;j++){auto sl=ggml_view_2d(c,vp,D,T,vp->nb[1],(size_t)j*vp->nb[1]);
@@ -50,7 +50,7 @@ index 778eaee..b7cc09a 100644
    h=lnorm(c,x,m.g(p+"norm2.weight"),m.g(p+"norm2.bias"));
    h=lin(c,m.g(p+"feed_forward.w_1.weight"),m.g(p+"feed_forward.w_1.bias"),h); h=ggml_relu(c,h);
    h=lin(c,m.g(p+"feed_forward.w_2.weight"),m.g(p+"feed_forward.w_2.bias"),h); return ggml_add(c,r,h);
-@@ -102,18 +101,26 @@ static std::string detok_sv(const std::vector<int>&ids,const std::vector<std::st
+@@ -104,18 +101,26 @@ static std::string detok_sv(const std::vector<int>&ids,const std::vector<std::st
    return sv_trim(s);
  }
 
@@ -79,7 +79,7 @@ index 778eaee..b7cc09a 100644
    // load model
    model m; gguf_init_params gp={false,&m.ctx_w}; gguf_context*gg=gguf_init_from_file(gguf_path.c_str(),gp);
    if(!gg){fprintf(stderr,"load gguf failed\n");return 1;}
-@@ -126,48 +133,56 @@ int main(int argc,char**argv){
+@@ -128,48 +133,56 @@ int main(int argc,char**argv){
    std::vector<std::string> vocab; {int ki=gguf_find_key(gg,"sv.vocab"); if(ki>=0){int nv=gguf_get_arr_n(gg,ki); vocab.resize(nv); for(int i=0;i<nv;i++){const char*s=gguf_get_arr_str(gg,ki,i); vocab[i]=s?s:"";}}}
    for(int i=0;i<gguf_get_n_tensors(gg);i++){const char*nm=gguf_get_tensor_name(gg,i);m.t[nm]=ggml_get_tensor(m.ctx_w,nm);}
    gguf_free(gg);
@@ -90,7 +90,7 @@ index 778eaee..b7cc09a 100644
    // NOTE: SenseVoiceSmall inference() feeds the RAW log-mel fbank to the encoder;
    // it does NOT apply am.mvn CMVN (that path is unused at inference). Applying it
    // makes the encoder predict <|nospeech|>. So no CMVN here.
--  float*emb=(float*)m.g("embed.weight")->data;   // [16, 560] row-major
+-  const std::vector<float> emb=funasr_embed_f32(m.g("embed.weight"));   // [16, 560] row-major
 +  const auto *emb=m.g("embed.weight");
    // Run encoder+CTC on one fbank window [T,F]; prints greedy-CTC token IDs (no newline).
    auto run_seg=[&](const std::vector<float>& fb,int T){
@@ -156,14 +156,14 @@ index 778eaee..b7cc09a 100644
      for(auto&s:segs){ int off=(int)((int64_t)s.first*16000/1000), end=(int)((int64_t)s.second*16000/1000);
        if(end>(int)wav.size())end=wav.size(); if(end-off<WINLEN)continue;
        std::vector<float> seg(wav.begin()+off,wav.begin()+end); int t=0; auto fb=compute_fbank(seg,t); run_seg(fb,t); }
-@@ -180,12 +195,18 @@ int main(int argc,char**argv){
+@@ -183,12 +196,18 @@ int main(int argc,char**argv){
      } else {
        FILE*f=fopen(fbank_path.c_str(),"rb"); if(!f){fprintf(stderr,"open fbank\n");return 1;}
        if(fread(&T,4,1,f)!=1||fread(&Fc,4,1,f)!=1){fclose(f);return 1;}
 +      if(T<1 || Fc!=F){fclose(f);throw std::runtime_error("fbank must have positive frames and 560 features");}
        fb.resize((size_t)T*Fc); if((int)fread(fb.data(),4,fb.size(),f)!=(int)fb.size()){fclose(f);return 1;} fclose(f);
      }
-     run_seg(fb,T);
+     if(T>0)run_seg(fb,T);
    }
    printf("\n");
    fprintf(stderr,"[sensevoice] done %.2fs\n",(ggml_time_us()-t0)/1e6);

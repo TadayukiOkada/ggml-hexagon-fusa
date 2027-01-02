@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Small deterministic GGUF forward checked against independent NumPy SAN-M/CTC."""
 import argparse
+import json
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import wave
 import numpy as np
 
 
@@ -63,7 +65,10 @@ def main():
     # 9 and 37 rows; padded, masked attention (HTP only) is checked by test-sensevoice-backend.
     cases = [rng.normal(0, 0.5, (n, f)).astype(np.float32) for n in (5, 33)]
     expected = [reference(frames) for frames in cases]
-    if not all(expected):
+    # A single silent window has zero energy in every mel bin. The frontend
+    # floors it at float epsilon and repeats that frame across the LFR stack.
+    silence = reference(np.full((1, f), np.log(np.finfo(np.float32).eps), dtype=np.float32))
+    if not all(expected) or not silence:
         raise AssertionError('fixture must have nonempty CTC output')
     with tempfile.TemporaryDirectory(prefix='sensevoice-test-') as directory:
         tmp = Path(directory)
@@ -85,6 +90,16 @@ def main():
                 reply = subprocess.run(command, capture_output=True, text=True, timeout=60)
                 if reply.returncode or [int(s) for s in reply.stdout.split()] != want:
                     raise AssertionError(f'{dtype} {fb.name}: expected {want}, got {reply.stdout}: {reply.stderr}')
+            for samples, want in ((399, []), (400, silence)):
+                audio = tmp / f'silence-{samples}.wav'
+                with wave.open(str(audio), 'wb') as wav:
+                    wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                    wav.writeframes(bytes(2 * samples))
+                reply = subprocess.run([args.binary.resolve(), '-m', model, '-a', audio, '--json', '--threads', '2'],
+                                       check=True, capture_output=True, text=True, timeout=15)
+                got = json.loads(reply.stdout)['ids']
+                if got != want:
+                    raise AssertionError(f'{dtype} {audio.name}: expected {want}, got {got}')
             for extra in (['--backend','hexagon'], ['--backend','hexagon','--backend-lib',str(tmp/'missing.so')], ['--backend','unknown'], ['--threads','0']):
                 failed = subprocess.run(command + extra, capture_output=True, text=True, timeout=15)
                 if failed.returncode == 0:
@@ -94,7 +109,7 @@ def main():
         failed = subprocess.run([str(args.binary.resolve()), '-m', str(model), '-f', str(invalid)], capture_output=True, text=True, timeout=15)
         if failed.returncode == 0:
             raise AssertionError('negative frame count accepted')
-    print('SenseVoice F32/F16 embeddings match independent SAN-M/CTC reference; invalid inputs/backend checks pass')
+    print('SenseVoice F32/F16 reference, 25 ms frame boundary and invalid input/backend checks pass')
 
 
 if __name__ == '__main__':

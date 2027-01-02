@@ -42,6 +42,19 @@ target_link_libraries(test-sensevoice-backend PRIVATE ggml Threads::Threads ${CM
 add_test(NAME sensevoice-backend COMMAND test-sensevoice-backend)
 add_test(NAME sensevoice-help COMMAND llama-funasr-sensevoice --help)
 
+if(NOT CMAKE_CROSSCOMPILING)
+    # Use the upstream frame-boundary test and run its F16/F32 fixture through our CLI.
+    add_executable(test-sensevoice-vad-frontend "${SENSEVOICE_SOURCE_DIR}/tests/vad_frontend_test.cpp")
+    target_include_directories(test-sensevoice-vad-frontend PRIVATE "${SENSEVOICE_SOURCE_DIR}/funasr-common")
+    target_link_libraries(test-sensevoice-vad-frontend PRIVATE ggml Threads::Threads)
+    add_test(NAME sensevoice-vad-frontend COMMAND test-sensevoice-vad-frontend)
+
+    add_executable(test-sensevoice-query-embed "${SENSEVOICE_SOURCE_DIR}/tests/query_embed_test.cpp")
+    target_link_libraries(test-sensevoice-query-embed PRIVATE ggml Threads::Threads)
+    add_test(NAME sensevoice-query-embed
+        COMMAND test-sensevoice-query-embed $<TARGET_FILE:llama-funasr-sensevoice>)
+endif()
+
 option(GGML_HEXAGON_SENSEVOICE_HTTP "Build persistent HTTP/WebSocket server" OFF)
 if(GGML_HEXAGON_SENSEVOICE_HTTP)
     # httplib.h is the copy SenseVoice bundles in funasr-common (no download).
