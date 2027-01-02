@@ -78,6 +78,7 @@ sums() { (cd "$1" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -
 if want fusa; then
     rm -rf "$out/build-fusa" "$out/pkg" "$out/flat"
     step fusa-configure cmake --preset arm64-oe-linux-v73-fusa-asr -B "$out/build-fusa" \
+        -DGGML_HEXAGON_AUTOPREEMPT=ON \
         -DGGML_HEXAGON_SENSEVOICE=ON -DGGML_HEXAGON_ASR_HTTP=ON -DGGML_HEXAGON_SENSEVOICE_HTTP=ON \
         -DLLAMA_BUILD_TESTS=$tests
     step fusa-build cmake --build "$out/build-fusa" -j "$jobs"

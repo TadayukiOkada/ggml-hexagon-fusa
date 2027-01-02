@@ -267,6 +267,10 @@ YAML
         kill -TERM $npid $spid; i=0
         while [ $i -lt 30 ] && { kill -0 $npid 2> /dev/null || kill -0 $spid 2> /dev/null; }; do sleep 1; i=$((i + 1)); done
         log "servers stopped after ${i}s alive=$(kill -0 $npid 2> /dev/null && echo nemo)$(kill -0 $spid 2> /dev/null && echo sv)" ;;
+    ap-parity)
+        sh "$here/ap-parity.sh" "$new" "$kit" "$out/ap_parity" ${AP_PARITY_STEPS:-llm prefill asr sv} > "$out/ap_parity.out" 2>&1
+        rc=$?
+        log "ap-parity rc=$rc $(tail -1 "$out/ap_parity/summary.txt" 2>/dev/null || echo failed)" ;;
     *) log "unknown step $step"; exit 2 ;;
     esac
 done
