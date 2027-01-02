@@ -17,11 +17,18 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hex_sources})
 find_package(Git QUIET)
 set(_hex_git "nogit")
 if (GIT_FOUND)
-    execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty --abbrev=9
+    execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short=9 HEAD
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE _hex_git_out
         OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _hex_git_rc)
-    if (_hex_git_rc EQUAL 0)
-        set(_hex_git "${_hex_git_out}")
+    if (_hex_git_rc EQUAL 0 AND NOT _hex_git_out STREQUAL "")
+        execute_process(COMMAND ${GIT_EXECUTABLE} status --porcelain --untracked-files=no
+            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE _hex_dirty_out
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _hex_dirty_rc)
+        if (_hex_dirty_rc EQUAL 0 AND NOT _hex_dirty_out STREQUAL "")
+            set(_hex_git "${_hex_git_out}-dirty")
+        else()
+            set(_hex_git "${_hex_git_out}")
+        endif()
     endif()
 endif()
 

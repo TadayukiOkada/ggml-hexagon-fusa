@@ -70,6 +70,7 @@ COMPARE_LINES = {
     "servers": (0, 4),
     "asr300":  (0, 1),
     "vlm":     (0, 2),
+    "ap-parity": (0, 1),
 }
 # Steps that compare-packages.sh runs in the order old, new, new, old when there is an old package:
 # twice the lines per version.

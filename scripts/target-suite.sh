@@ -112,7 +112,7 @@ for g in $groups; do
     long)
         doms=cdsp probe=1 run long long sh "$here/device-tests.sh" "$new" "$out/long" --long --leak ;;
     compare)
-        for s in ${STEPS:-leak llm bench mtp lora prefill asr sv servers vlm}; do
+        for s in ${STEPS:-leak llm bench mtp lora prefill asr sv servers vlm ap-parity}; do
             case $s in prefill|asr|servers) p=1 d=cdsp ;; vlm) p=1 d="cdsp cdsp1" ;; *) p=0 d=cdsp ;; esac
             doms=$d probe=$p run compare "$s" sh "$here/compare-packages.sh" "$new" "$old" "$kit" "$out/compare" "$s"
             if grep -Eq 'rc=-?[1-9]|alive=(nemo|sv)' "$out/compare/summary.txt"; then
