@@ -55,13 +55,22 @@ The DSP side includes a few ggml headers by paths relative to
 
 ## SenseVoice runtime
 
-`SenseVoice/` pins QwenAudio/SenseVoice at
-`586bbdb2b052f4fe19322581825228b6810a9fb3`. Its official `runtime/llama.cpp`
+`SenseVoice/` pins QwenAudio/SenseVoice at [v2026.12.27](https://github.com/QwenAudio/SenseVoice/releases/tag/v2026.12.27)
+(`4b6dcb6793b756d56de7b5d092535d0a9725d682`). Its official `runtime/llama.cpp`
 implementation is exported and patched by `sensevoice/CMakeLists.txt`, without
 changing the submodule. It uses this repository's pinned llama.cpp/ggml instead
 of downloading another revision. When updating the SenseVoice pin, refresh
 `sensevoice/patches/`, run the CPU reference and packaging tests documented in
 README.md, then validate recognition and schedule placement on the target HTP.
+
+- Use upstream's `funasr_vad_impl::num_frames` in the shared runtime so the
+  encoder and VAD both require a complete 400-sample window at 16 kHz.
+- Keep `funasr::embedding_row` for F16 and F32 query embeddings. It checks
+  the shape and token index and reads rows through the ggml backend API.
+- The optional server uses the patched runtime and the bundled `httplib.h`.
+  The header still identifies itself as 0.53.0 and now includes the WebSocket
+  read mutex backported from 0.62. The CPU CI job checks REST and WebSocket
+  responses against the CLI using the same generated models.
 
 ## v1.0.0 import: what was kept, replaced and removed
 

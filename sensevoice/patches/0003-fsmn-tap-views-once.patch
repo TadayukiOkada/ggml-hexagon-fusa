@@ -1,5 +1,5 @@
 diff --git a/runtime/llama.cpp/funasr-sensevoice/sensevoice_runtime.cpp b/runtime/llama.cpp/funasr-sensevoice/sensevoice_runtime.cpp
-index f622940..d92d4ce 100644
+index 4ec4ae6..9d92737 100644
 --- a/runtime/llama.cpp/funasr-sensevoice/sensevoice_runtime.cpp
 +++ b/runtime/llama.cpp/funasr-sensevoice/sensevoice_runtime.cpp
 @@ -59,7 +59,9 @@ static std::vector<float> compute_fbank(std::vector<float> wav,int&T_out){
