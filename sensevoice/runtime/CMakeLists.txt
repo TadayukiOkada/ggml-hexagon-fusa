@@ -51,8 +51,11 @@ if(NOT CMAKE_CROSSCOMPILING)
 
     add_executable(test-sensevoice-query-embed "${SENSEVOICE_SOURCE_DIR}/tests/query_embed_test.cpp")
     target_link_libraries(test-sensevoice-query-embed PRIVATE ggml Threads::Threads)
+    add_dependencies(test-sensevoice-query-embed llama-funasr-sensevoice)
     add_test(NAME sensevoice-query-embed
-        COMMAND test-sensevoice-query-embed $<TARGET_FILE:llama-funasr-sensevoice>)
+        COMMAND "${CMAKE_COMMAND}" "-DTEST=$<TARGET_FILE:test-sensevoice-query-embed>"
+                "-DCLI=$<TARGET_FILE:llama-funasr-sensevoice>"
+                -P "${FUSA_SENSEVOICE_DIR}/tests/run_query_embed.cmake")
 endif()
 
 option(GGML_HEXAGON_SENSEVOICE_HTTP "Build persistent HTTP/WebSocket server" OFF)

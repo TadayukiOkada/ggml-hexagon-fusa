@@ -590,21 +590,30 @@ from the same build. Both speech runtimes may be enabled together.
 CPU validation needs no Hexagon SDK or downloaded model. Native CTest runs
 the upstream VAD frame and query embedding tests alongside the backend,
 CLI help and JSON tests. The backend test checks persistent weights across
-graph shapes and compares padded, masked attention with a direct computation.
+graph shapes and compares both the upstream and flash attention graphs
+with a direct computation on the CPU.
 The Python test uses a small deterministic model and an independent NumPy
 SAN-M/CTC implementation to check F32 and F16 query embeddings. At 16 kHz,
 399 samples yield an empty result and 400 samples supply the first complete
-25 ms window. Packaging tests cover all three layouts and argument and
-library routing.
+25 ms window. With `--server`, the test compares REST and WebSocket results
+for both inputs with the CLI and checks cancellation, reconnection and the
+HTTP 503 response while a session is active. Packaging tests cover all three
+layouts and argument and library routing.
 
 ```sh
-cmake -S sensevoice -B build-sensevoice-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+git submodule update --init llama.cpp SenseVoice NeMo-Speech.cpp
+cmake -S sensevoice -B build-sensevoice-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HEXAGON_SENSEVOICE_HTTP=ON
 cmake --build build-sensevoice-cpu -j 2
-ctest --test-dir build-sensevoice-cpu/sensevoice-build --output-on-failure
-# Python tests require numpy and PyYAML (CI pins 1.26.4 and 6.0.2).
-python3 sensevoice/tests/test_cli.py --binary build-sensevoice-cpu/sensevoice-build/bin/llama-funasr-sensevoice --llama llama.cpp
+ctest --test-dir build-sensevoice-cpu/sensevoice-build --output-on-failure --no-tests=error
+# CI uses numpy 1.26.4, PyYAML 6.0.2 and websocket-client 1.8.0.
+bin=build-sensevoice-cpu/sensevoice-build/bin
+python3 sensevoice/tests/test_cli.py --binary "$bin/llama-funasr-sensevoice" --llama llama.cpp --server "$bin/sensevoice-server"
 python3 sensevoice/tests/test_package.py
 ```
+
+For CLI-only validation, omit the HTTP option and `--server`. Only the server
+needs the JSON implementation from `NeMo-Speech.cpp` and only its Python
+test needs `websocket-client`.
 
 CI builds the Android/Linux ARM64 integration and runs these CPU tests. HTP
 execution and real speech accuracy still require validation on the target:

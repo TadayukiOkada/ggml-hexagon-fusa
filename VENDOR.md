@@ -68,7 +68,9 @@ README.md, then validate recognition and schedule placement on the target HTP.
 - Keep `funasr::embedding_row` for F16 and F32 query embeddings. It checks
   the shape and token index and reads rows through the ggml backend API.
 - The optional server uses the patched runtime and the bundled `httplib.h`.
-  Check its REST and WebSocket paths separately from the upstream server.
+  The header still identifies itself as 0.53.0 and now includes the WebSocket
+  read mutex backported from 0.62. The CPU CI job checks REST and WebSocket
+  responses against the CLI using the same generated models.
 
 ## v1.0.0 import: what was kept, replaced and removed
 
